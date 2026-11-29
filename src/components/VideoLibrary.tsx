@@ -1,0 +1,131 @@
+import { useState } from "react";
+import { Clapperboard, Download, Film, Trash2 } from "lucide-react";
+import type { RecordedVideo } from "../types";
+
+type Props = {
+  recordings: RecordedVideo[];
+  isCaptureBusy: boolean;
+  onOpenInStudio: (recordingId: string) => void;
+  onExport: (recording: RecordedVideo) => void;
+  onDelete: (recordingId: string) => void;
+  onCreateRecording: () => void;
+};
+
+function getRecordingFormat(recording: RecordedVideo) {
+  return recording.blob.type.toLowerCase().includes("mp4") ? "MP4" : "WebM";
+}
+
+function getRecordingDate(recording: RecordedVideo) {
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
+    .format(new Date(recording.createdAt));
+}
+
+type RecordingCardProps = {
+  recording: RecordedVideo;
+  index: number;
+  total: number;
+  isCaptureBusy: boolean;
+  onOpenInStudio: (recordingId: string) => void;
+  onExport: (recording: RecordedVideo) => void;
+  onDelete: (recordingId: string) => void;
+};
+
+function RecordingCard({
+  recording,
+  index,
+  total,
+  isCaptureBusy,
+  onOpenInStudio,
+  onExport,
+  onDelete,
+}: RecordingCardProps) {
+  const [previewError, setPreviewError] = useState(false);
+  const date = getRecordingDate(recording);
+  const format = getRecordingFormat(recording);
+
+  return (
+    <article className="recording-card">
+      <div className="recording-card-preview">
+        <video
+          src={recording.previewUrl}
+          controls
+          playsInline
+          preload="metadata"
+          aria-label={`Preview recording ${index + 1}`}
+          onError={(event) => {
+            if (event.currentTarget.currentSrc === recording.previewUrl) setPreviewError(true);
+          }}
+        />
+        {previewError && <span className="recording-preview-error" role="status">Preview unavailable in this browser</span>}
+        <span className="recording-format-badge">{format}</span>
+      </div>
+      <div className="recording-card-info">
+        <h2>Recording {total - index}</h2>
+        <p>{date} <span aria-hidden="true">·</span> {format}</p>
+      </div>
+      <div className="recording-card-actions">
+        <button type="button" className="library-open-button" onClick={() => onOpenInStudio(recording.id)}>
+          <Clapperboard size={14} /> Open in studio
+        </button>
+        <button type="button" className="library-icon-button" onClick={() => onExport(recording)} aria-label={`Export recording ${index + 1} as ${format}`} title={`Export ${format}`}>
+          <Download size={15} />
+        </button>
+        <button type="button" className="library-icon-button library-delete-button" disabled={isCaptureBusy} onClick={() => onDelete(recording.id)} aria-label={`Delete recording ${index + 1}`} title="Delete recording">
+          <Trash2 size={15} />
+        </button>
+      </div>
+    </article>
+  );
+}
+
+export function VideoLibrary({
+  recordings,
+  isCaptureBusy,
+  onOpenInStudio,
+  onExport,
+  onDelete,
+  onCreateRecording,
+}: Props) {
+  return (
+    <section className="video-library" aria-labelledby="video-library-title">
+      <header className="video-library-header">
+        <div>
+          <div className="eyebrow page-eyebrow"><span className="eyebrow-mark"><Film size={12} /></span> YOUR CREATIONS</div>
+          <h1 id="video-library-title" tabIndex={-1}>Your recordings</h1>
+          <p>Every clip is here when you’re ready to preview, export, or delete it.</p>
+        </div>
+        <div className="video-library-summary" aria-live="polite">
+          <span>{recordings.length}</span> {recordings.length === 1 ? "video" : "videos"} in this tab
+        </div>
+      </header>
+
+      {recordings.length === 0 ? (
+        <div className="video-library-empty">
+          <span className="video-library-empty-icon"><Film size={21} /></span>
+          <h2>No recordings yet</h2>
+          <p>Videos you record will appear here. You can come back to Studio whenever you’re ready.</p>
+          <button type="button" className="library-primary-button" onClick={onCreateRecording}>
+            <Clapperboard size={15} /> Open studio
+          </button>
+        </div>
+      ) : (
+        <div className="recording-grid" aria-label="Recorded videos">
+          {recordings.map((recording, index) => {
+            return (
+              <RecordingCard
+                key={recording.id}
+                recording={recording}
+                index={index}
+                total={recordings.length}
+                isCaptureBusy={isCaptureBusy}
+                onOpenInStudio={onOpenInStudio}
+                onExport={onExport}
+                onDelete={onDelete}
+              />
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}

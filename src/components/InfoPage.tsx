@@ -1,0 +1,61 @@
+import { ArrowRight, Camera, CircleHelp, Globe2, LockKeyhole, Settings2 } from "lucide-react";
+import type { AppView } from "../lib/routes";
+
+type Props = {
+  page: "Help" | "Settings";
+  onNavigate: (view: AppView) => void;
+};
+
+const pageContent = {
+  Help: {
+    icon: CircleHelp,
+    eyebrow: "HERE WHEN YOU NEED IT",
+    title: "Help center",
+    description: "A few quick answers to help you get from recording to export.",
+    cards: [
+      { icon: Camera, title: "Camera and microphone", text: "Allow camera and microphone access when your browser asks. If capture is unavailable, you can import a video and add captions in Studio." },
+      { icon: Globe2, title: "Captions and translation", text: "Speech recognition depends on browser support. Translation is optional and sends caption text to MyMemory when enabled." },
+      { icon: LockKeyhole, title: "Where are my videos?", text: "Recorded videos are kept in memory in this tab. Export a copy before closing or reloading the page." },
+    ],
+  },
+  Settings: {
+    icon: Settings2,
+    eyebrow: "YOUR WORKSPACE",
+    title: "Settings",
+    description: "This local studio keeps its current settings and recordings in this browser tab.",
+    cards: [
+      { icon: LockKeyhole, title: "Privacy", text: "There is no SpeakyTrans account or media backend. Recordings stay in this tab until you export or delete them." },
+      { icon: Globe2, title: "Languages", text: "Choose a spoken language and optional translation target from the Studio editing panel." },
+      { icon: Camera, title: "Recording formats", text: "Available video formats depend on your browser. Choose a format in Studio before starting a recording." },
+    ],
+  },
+} as const;
+
+export function InfoPage({ page, onNavigate }: Props) {
+  const content = pageContent[page];
+  const PageIcon = content.icon;
+
+  return (
+    <section className="route-page info-page" aria-labelledby="info-page-title">
+      <header className="route-page-header">
+        <div>
+          <div className="eyebrow page-eyebrow"><span className="eyebrow-mark"><PageIcon size={12} /></span> {content.eyebrow}</div>
+          <h1 id="info-page-title">{content.title}</h1>
+          <p>{content.description}</p>
+        </div>
+      </header>
+      <div className="info-card-grid">
+        {content.cards.map(({ icon: Icon, title, text }) => (
+          <article className="info-card" key={title}>
+            <span className="route-card-icon"><Icon size={17} /></span>
+            <h2>{title}</h2>
+            <p>{text}</p>
+          </article>
+        ))}
+      </div>
+      <button type="button" className="route-primary-action info-studio-action" onClick={() => onNavigate("Studio")}>
+        Open Studio <ArrowRight size={14} />
+      </button>
+    </section>
+  );
+}

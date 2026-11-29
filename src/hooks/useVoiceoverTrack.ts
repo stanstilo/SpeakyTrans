@@ -1,0 +1,141 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { VoiceoverTrack } from "../types";
+
+function getAudioMimeType(): string | undefined {
+  if (typeof MediaRecorder === "undefined") return undefined;
+  return ["audio/webm;codecs=opus", "audio/mp4", "audio/webm"]
+    .find((mimeType) => MediaRecorder.isTypeSupported(mimeType));
+}
+
+export function useVoiceoverTrack() {
+  const [track, setTrack] = useState<VoiceoverTrack | null>(null);
+  const [isRecording, setIsRecording] = useState(false);
+  const [error, setError] = useState("");
+  const trackRef = useRef<VoiceoverTrack | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const startedAtRef = useRef(0);
+  const timelineStartRef = useRef(0);
+  const chunksRef = useRef<BlobPart[]>([]);
+
+  const replaceTrack = useCallback((next: VoiceoverTrack) => {
+    if (trackRef.current) URL.revokeObjectURL(trackRef.current.previewUrl);
+    trackRef.current = next;
+    setTrack(next);
+  }, []);
+
+  const startRecording = useCallback(async (start: number) => {
+    if (recorderRef.current?.state === "recording") return;
+    setError("");
+    if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setError("Voiceover recording is not supported in this browser.");
+      return;
+    }
+
+    let stream: MediaStream | null = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+      const mimeType = getAudioMimeType();
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      recorderRef.current = recorder;
+      chunksRef.current = [];
+      timelineStartRef.current = Math.max(0, start);
+      startedAtRef.current = performance.now();
+      recorder.ondataavailable = (event) => {
+        if (event.data.size) chunksRef.current.push(event.data);
+      };
+      recorder.onerror = () => setError("The browser could not record this voiceover. Check microphone permissions and try again.");
+      recorder.onstop = () => {
+        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        const duration = Math.max(0, (performance.now() - startedAtRef.current) / 1000);
+        chunksRef.current = [];
+        stream?.getTracks().forEach((audioTrack) => audioTrack.stop());
+        streamRef.current = null;
+        recorderRef.current = null;
+        setIsRecording(false);
+        if (!blob.size || duration < 0.15) {
+          setError("The voiceover was too short to save. Record a little longer and try again.");
+          return;
+        }
+        replaceTrack({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          blob,
+          previewUrl: URL.createObjectURL(blob),
+          name: "Recorded voiceover",
+          start: timelineStartRef.current,
+          duration,
+        });
+      };
+      recorder.start(250);
+      setIsRecording(true);
+    } catch (caught) {
+      stream?.getTracks().forEach((audioTrack) => audioTrack.stop());
+      streamRef.current = null;
+      recorderRef.current = null;
+      setIsRecording(false);
+      setError(caught instanceof Error
+        ? caught.name === "NotAllowedError"
+          ? "Microphone permission was denied. Allow microphone access to record a voiceover."
+          : `Could not start voiceover recording: ${caught.message}`
+        : "Could not start voiceover recording.");
+    }
+  }, [replaceTrack]);
+
+  const stopRecording = useCallback(() => {
+    const recorder = recorderRef.current;
+    if (recorder?.state === "recording") recorder.stop();
+  }, []);
+
+  const uploadAudio = useCallback(async (file: File, start: number) => {
+    setError("");
+    if (!file.type.startsWith("audio/")) {
+      setError("Choose a supported audio file for your voiceover.");
+      return;
+    }
+
+    const previewUrl = URL.createObjectURL(file);
+    try {
+      const duration = await new Promise<number>((resolve, reject) => {
+        const audio = new Audio();
+        audio.preload = "metadata";
+        audio.onloadedmetadata = () => resolve(audio.duration);
+        audio.onerror = () => reject(new Error("This audio file could not be opened."));
+        audio.src = previewUrl;
+      });
+      if (!Number.isFinite(duration) || duration <= 0) throw new Error("This audio file has no playable duration.");
+      replaceTrack({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        blob: file,
+        previewUrl,
+        name: file.name,
+        start: Math.max(0, start),
+        duration,
+      });
+    } catch (caught) {
+      URL.revokeObjectURL(previewUrl);
+      setError(caught instanceof Error ? caught.message : "Could not load this voiceover file.");
+    }
+  }, [replaceTrack]);
+
+  const deleteTrack = useCallback(() => {
+    if (trackRef.current) URL.revokeObjectURL(trackRef.current.previewUrl);
+    trackRef.current = null;
+    setTrack(null);
+  }, []);
+
+  const updateTrackStart = useCallback((start: number) => {
+    if (!Number.isFinite(start) || !trackRef.current) return;
+    const updated = { ...trackRef.current, start: Math.max(0, start) };
+    trackRef.current = updated;
+    setTrack(updated);
+  }, []);
+
+  useEffect(() => () => {
+    if (recorderRef.current?.state === "recording") recorderRef.current.stop();
+    streamRef.current?.getTracks().forEach((audioTrack) => audioTrack.stop());
+    if (trackRef.current) URL.revokeObjectURL(trackRef.current.previewUrl);
+  }, []);
+
+  return { track, isRecording, error, setError, startRecording, stopRecording, uploadAudio, deleteTrack, updateTrackStart };
+}
