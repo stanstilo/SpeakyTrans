@@ -1,4 +1,4 @@
-# SpeakyTrans Studio
+# SpeakyTrans
 
 ## Design direction
 
