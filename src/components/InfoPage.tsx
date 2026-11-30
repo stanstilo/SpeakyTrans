@@ -15,16 +15,16 @@ const pageContent = {
     cards: [
       { icon: Camera, title: "Camera and microphone", text: "Allow camera and microphone access when your browser asks. If capture is unavailable, you can import a video and add captions in Studio." },
       { icon: Globe2, title: "Captions and translation", text: "Speech recognition depends on browser support. Translation is optional and sends caption text to MyMemory when enabled." },
-      { icon: LockKeyhole, title: "Where are my videos?", text: "Recorded videos are kept in memory in this tab. Export a copy before closing or reloading the page." },
+      { icon: LockKeyhole, title: "Where are my videos?", text: "Recordings are stored in this browser across refreshes. Clearing browser data or deleting a video removes the local copy. Choosing Share uploads a separate public copy." },
     ],
   },
   Settings: {
     icon: Settings2,
     eyebrow: "YOUR WORKSPACE",
     title: "Settings",
-    description: "This local studio keeps its current settings and recordings in this browser tab.",
+    description: "The studio keeps recordings in this browser and current editing work in this tab.",
     cards: [
-      { icon: LockKeyhole, title: "Privacy", text: "There is no SpeakyTrans account or media backend. Recordings stay in this tab until you export or delete them." },
+      { icon: LockKeyhole, title: "Privacy", text: "Recordings are stored locally in this browser unless you share one. Sharing uploads a separate public copy; anyone with the link can watch it. Revoke a link from its share panel." },
       { icon: Globe2, title: "Languages", text: "Choose a spoken language and optional translation target from the Studio editing panel." },
       { icon: Camera, title: "Recording formats", text: "Available video formats depend on your browser. Choose a format in Studio before starting a recording." },
     ],

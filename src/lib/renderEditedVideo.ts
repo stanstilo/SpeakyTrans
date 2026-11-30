@@ -1,10 +1,15 @@
-import type { Caption, CaptionStyle, VideoFilter, VoiceoverTrack } from "../types";
+import type { Caption, CaptionStyle, VideoFilter, VideoSegment, VoiceoverTrack } from "../types";
+import { outputSize } from "./screenCapture";
+import { findCaptionAt, findVoiceClipAt, outputDuration } from "./timeline";
 import { getSupportedRecordingFormats, type VideoFormat } from "./videoFormats";
 
 type RenderEditedVideoOptions = {
   sourceUrl: string;
-  trimStart: number;
-  trimEnd: number;
+  /** Kept ranges of the source video, in order. Everything outside them is cut. */
+  segments: VideoSegment[];
+  originalVolume: number;
+  /** Keep the source's own shape (screen recordings) instead of cropping to 9:16. */
+  keepSourceShape?: boolean;
   captions: Caption[];
   translationEnabled: boolean;
   targetLanguage: string;
@@ -35,7 +40,42 @@ function waitForVideoMetadata(video: HTMLVideoElement): Promise<void> {
   });
 }
 
-function waitForSeek(video: HTMLVideoElement, targetTime: number): Promise<void> {
+/** MediaRecorder WebM files often report an Infinity duration until the browser scans to the end. */
+export async function resolveMediaDuration(media: HTMLMediaElement): Promise<number> {
+  if (Number.isFinite(media.duration) && media.duration > 0) return media.duration;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      media.removeEventListener("durationchange", onChange);
+      media.removeEventListener("timeupdate", onChange);
+      media.removeEventListener("seeked", onChange);
+      let duration = Number.isFinite(media.duration) ? media.duration : 0;
+      // Fallbacks for files that never report a duration: the seekable range, or where the seek landed.
+      if (duration <= 0 && media.seekable.length > 0) {
+        const end = media.seekable.end(media.seekable.length - 1);
+        if (Number.isFinite(end) && end > 0 && end < 1e6) duration = end;
+      }
+      if (duration <= 0 && Number.isFinite(media.currentTime) && media.currentTime > 0 && media.currentTime < 1e6) {
+        duration = media.currentTime;
+      }
+      media.currentTime = 0;
+      resolve(duration);
+    };
+    const onChange = (event?: Event) => {
+      if ((Number.isFinite(media.duration) && media.duration > 0) || event?.type === "seeked") finish();
+    };
+    const timeout = window.setTimeout(finish, 8000);
+    media.addEventListener("durationchange", onChange);
+    media.addEventListener("timeupdate", onChange);
+    media.addEventListener("seeked", onChange);
+    media.currentTime = 1e7;
+  });
+}
+
+function waitForSeek(video: HTMLMediaElement, targetTime: number): Promise<void> {
   if (Math.abs(video.currentTime - targetTime) < 0.02 && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const onSeeked = () => {
@@ -44,7 +84,7 @@ function waitForSeek(video: HTMLVideoElement, targetTime: number): Promise<void>
     };
     const onError = () => {
       video.removeEventListener("seeked", onSeeked);
-      reject(new Error("Could not seek to the selected trim point."));
+      reject(new Error("Could not seek to the selected part of the video."));
     };
     video.addEventListener("seeked", onSeeked, { once: true });
     video.addEventListener("error", onError, { once: true });
@@ -90,20 +130,14 @@ function drawCaption(
   width: number,
   height: number,
 ) {
-  const activeCaptions = captions.filter((item) => (
-    time >= item.start
-    && time <= item.end
-    && (translationEnabled
-      ? item.translationLanguage === targetLanguage && item.translation?.trim()
-      : item.text.trim())
-  ));
-  if (activeCaptions.length === 0) return;
-  const text = activeCaptions
-    .map((item) => (translationEnabled ? item.translation : item.text)?.trim())
-    .filter((line): line is string => Boolean(line))
-    .join("\n");
-  const fontSize = Math.round(width * 0.044);
-  const maxWidth = width * 0.82;
+  const active = findCaptionAt(captions, time);
+  const text = (translationEnabled
+    ? active?.translationLanguage === targetLanguage ? active.translation : ""
+    : active?.text)?.trim();
+  if (!text) return;
+  const landscape = width > height;
+  const fontSize = Math.round(Math.min(width, height) * 0.044);
+  const maxWidth = width * (landscape ? 0.7 : 0.82);
   context.font = `700 ${fontSize}px Arial, sans-serif`;
   context.textAlign = "center";
   context.textBaseline = "middle";
@@ -119,7 +153,7 @@ function drawCaption(
   const boxHeight = lines.length * lineHeight + 24;
   const boxWidth = Math.min(maxWidth + 26, width - 32);
   const boxX = (width - boxWidth) / 2;
-  const boxY = height * 0.78 - boxHeight / 2;
+  const boxY = height * (landscape ? 0.85 : 0.78) - boxHeight / 2;
   if (style !== "minimal") {
     context.fillStyle = style === "highlight" ? "#b8a4ff" : "rgba(12, 12, 14, .78)";
     context.beginPath();
@@ -146,16 +180,20 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   video.src = sourceUrl;
   await waitForVideoMetadata(video);
 
-  const duration = video.duration;
+  const duration = await resolveMediaDuration(video);
   if (!Number.isFinite(duration) || duration <= 0) throw new Error("This video has no playable duration.");
-  const trimStart = Math.max(0, Math.min(options.trimStart, duration));
-  const trimEnd = Math.max(trimStart + 0.1, Math.min(options.trimEnd || duration, duration));
-  if (trimEnd - trimStart < 0.1) throw new Error("Choose a video trim range of at least 0.1 seconds.");
-  if (trimStart > 0) await waitForSeek(video, trimStart);
+  const segments = options.segments
+    .map((segment) => ({ ...segment, start: Math.max(0, segment.start), end: Math.min(duration, segment.end) }))
+    .filter((segment) => segment.end - segment.start >= 0.05)
+    .sort((first, second) => first.start - second.start);
+  if (segments.length === 0) throw new Error("Keep at least one part of the video before exporting.");
+  const totalDuration = outputDuration(segments);
 
   const canvas = document.createElement("canvas");
-  canvas.width = 720;
-  canvas.height = 1280;
+  const keepSourceShape = Boolean(options.keepSourceShape);
+  const size = outputSize(video.videoWidth, video.videoHeight, keepSourceShape);
+  canvas.width = size.width;
+  canvas.height = size.height;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("This browser could not create the video rendering canvas.");
   const outputStream = canvas.captureStream(30);
@@ -167,19 +205,21 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   const audioContext = new AudioContextConstructor();
   const audioDestination = audioContext.createMediaStreamDestination();
   const sourceAudio = audioContext.createMediaElementSource(video);
-  sourceAudio.connect(audioDestination);
+  const sourceGain = audioContext.createGain();
+  sourceGain.gain.value = Math.max(0, Math.min(1, options.originalVolume));
+  sourceAudio.connect(sourceGain).connect(audioDestination);
+
   let voiceAudio: HTMLAudioElement | null = null;
   let voiceGain: GainNode | null = null;
-
-  if (voiceover) {
+  const voiceClips = voiceover?.clips ?? [];
+  if (voiceover && voiceClips.length > 0) {
     voiceAudio = document.createElement("audio");
     voiceAudio.src = voiceover.previewUrl;
     voiceAudio.preload = "auto";
     await waitForAudioMetadata(voiceAudio);
-    voiceAudio.currentTime = Math.max(0, trimStart - voiceover.start);
     const voiceSource = audioContext.createMediaElementSource(voiceAudio);
     voiceGain = audioContext.createGain();
-    voiceGain.gain.value = trimStart >= voiceover.start ? 1 : 0;
+    voiceGain.gain.value = 0;
     voiceSource.connect(voiceGain).connect(audioDestination);
   }
 
@@ -187,8 +227,9 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   const recorder = new MediaRecorder(outputStream, { mimeType: recordingFormat.mimeType });
   const chunks: BlobPart[] = [];
   let animationId = 0;
-  let voiceStarted = trimStart >= (voiceover?.start ?? Number.POSITIVE_INFINITY);
+  let cancelled = false;
   const cleanup = () => {
+    cancelled = true;
     cancelAnimationFrame(animationId);
     video.pause();
     voiceAudio?.pause();
@@ -197,6 +238,61 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     video.removeAttribute("src");
     video.load();
   };
+
+  const drawFrame = (videoTime: number) => {
+    context.fillStyle = "#19191c";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
+      const scale = keepSourceShape
+        ? Math.min(canvas.width / video.videoWidth, canvas.height / video.videoHeight)
+        : Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
+      const drawnWidth = video.videoWidth * scale;
+      const drawnHeight = video.videoHeight * scale;
+      context.filter = applyFilter(videoFilter);
+      context.drawImage(video, (canvas.width - drawnWidth) / 2, (canvas.height - drawnHeight) / 2, drawnWidth, drawnHeight);
+      context.filter = "none";
+    }
+    drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, canvas.width, canvas.height);
+  };
+
+  /** Keeps the voiceover element playing whichever clip sits under `videoTime`, and silent elsewhere. */
+  const syncVoice = (videoTime: number, playing: boolean) => {
+    if (!voiceAudio || !voiceGain || !voiceover) return;
+    const clip = findVoiceClipAt(voiceClips, videoTime);
+    if (!clip) {
+      voiceGain.gain.value = 0;
+      if (!voiceAudio.paused) voiceAudio.pause();
+      return;
+    }
+    const desired = clip.offset + (videoTime - clip.start);
+    if (Math.abs(voiceAudio.currentTime - desired) > 0.2) voiceAudio.currentTime = desired;
+    voiceGain.gain.value = voiceover.volume;
+    if (playing && voiceAudio.paused) void voiceAudio.play().catch(() => undefined);
+  };
+
+  const playSegment = (segment: VideoSegment, completedBefore: number) => new Promise<void>((resolve, reject) => {
+    const tick = () => {
+      if (cancelled) {
+        resolve();
+        return;
+      }
+      const videoTime = video.currentTime;
+      drawFrame(videoTime);
+      syncVoice(videoTime, true);
+      const done = Math.max(0, Math.min(segment.end, videoTime) - segment.start);
+      onProgress(Math.min(99, Math.max(0, ((completedBefore + done) / totalDuration) * 100)));
+      if (videoTime >= segment.end - 0.01 || video.ended) {
+        video.pause();
+        voiceAudio?.pause();
+        resolve();
+        return;
+      }
+      animationId = requestAnimationFrame(tick);
+    };
+    video.play().then(() => {
+      animationId = requestAnimationFrame(tick);
+    }, (error: unknown) => reject(error instanceof Error ? error : new Error("Could not play this video for rendering.")));
+  });
 
   return new Promise<Blob>((resolve, reject) => {
     recorder.ondataavailable = (event) => {
@@ -216,53 +312,30 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       }
     };
 
-    const drawFrame = () => {
-      const videoTime = video.currentTime;
-      context.fillStyle = "#19191c";
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
-        const scale = Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
-        const drawnWidth = video.videoWidth * scale;
-        const drawnHeight = video.videoHeight * scale;
-        context.filter = applyFilter(videoFilter);
-        context.drawImage(video, (canvas.width - drawnWidth) / 2, (canvas.height - drawnHeight) / 2, drawnWidth, drawnHeight);
-        context.filter = "none";
-      }
-      drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, canvas.width, canvas.height);
-      if (voiceGain && voiceover) {
-        const inRange = videoTime >= voiceover.start && videoTime <= voiceover.start + voiceover.duration;
-        voiceGain.gain.value = inRange ? 1 : 0;
-        if (inRange && !voiceStarted) {
-          voiceStarted = true;
-          if (voiceAudio && voiceAudio.currentTime < videoTime - voiceover.start) {
-            voiceAudio.currentTime = videoTime - voiceover.start;
-          }
-        }
-      }
-      onProgress(Math.min(99, Math.max(0, ((videoTime - trimStart) / (trimEnd - trimStart)) * 100)));
-      if (videoTime >= trimEnd || video.ended) {
-        if (recorder.state === "recording") recorder.stop();
-        return;
-      }
-      animationId = requestAnimationFrame(drawFrame);
-    };
-
     void (async () => {
       try {
         await audioContext.resume();
-        await video.play();
-        if (voiceAudio && voiceover && trimEnd > voiceover.start) {
-          if (trimStart < voiceover.start) voiceAudio.currentTime = 0;
-          await voiceAudio.play();
+        let completed = 0;
+        for (const [index, segment] of segments.entries()) {
+          await waitForSeek(video, segment.start);
+          drawFrame(segment.start);
+          syncVoice(segment.start, false);
+          // Record only while a kept segment plays; pausing across cuts joins the segments seamlessly.
+          if (index === 0) recorder.start(250);
+          else if (recorder.state === "paused") recorder.resume();
+          await playSegment(segment, completed);
+          if (cancelled) return;
+          if (recorder.state === "recording" && index < segments.length - 1) recorder.pause();
+          completed += segment.end - segment.start;
         }
-        recorder.start(250);
-        animationId = requestAnimationFrame(drawFrame);
+        if (recorder.state !== "inactive") recorder.stop();
       } catch (error) {
-        if (recorder.state === "recording") recorder.stop();
-        else {
-          cleanup();
-          reject(error instanceof Error ? error : new Error("Could not play this video for rendering."));
+        if (recorder.state !== "inactive") {
+          recorder.onstop = null;
+          recorder.stop();
         }
+        cleanup();
+        reject(error instanceof Error ? error : new Error("Could not play this video for rendering."));
       }
     })();
   });

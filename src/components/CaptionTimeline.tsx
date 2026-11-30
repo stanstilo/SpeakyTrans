@@ -1,360 +1,835 @@
-import { Pause, Play, Plus, Scissors, Trash2, Volume2, X } from "lucide-react";
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent } from "react";
-import type { Caption, VoiceoverTrack } from "../types";
+import {
+  ArrowLeftToLine, ArrowRightToLine, AudioLines, ChevronLeft, ChevronRight, Film, Keyboard,
+  Magnet, Minus, Pause, Play, Plus, Redo2, Scissors, Trash2, Undo2, X,
+} from "lucide-react";
+import {
+  useEffect, useLayoutEffect, useRef, useState,
+  type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent,
+} from "react";
+import {
+  clamp, createId, findCaptionAt, formatTimecode, FRAME_STEP, MIN_CAPTION_DURATION, MIN_SEGMENT_DURATION,
+  MIN_VOICE_CLIP_DURATION, outputDuration, parseTimecode, pickRulerStep, snapTime, sortCaptions,
+} from "../lib/timeline";
+import type { Caption, VideoSegment, VoiceoverClip, VoiceoverTrack } from "../types";
+
+export type TimelineSelection =
+  | { kind: "caption"; id: number }
+  | { kind: "video"; id: string }
+  | { kind: "voice"; id: string }
+  | null;
 
 type Props = {
   captions: Caption[];
+  interimCaption: Caption | null;
   currentTime: number;
   durationSeconds: number;
   isCaptureActive: boolean;
   canPlayback: boolean;
   isPlaying: boolean;
   hasVideo: boolean;
-  trimStart: number;
-  trimEnd: number;
+  segments: VideoSegment[];
   voiceoverTrack: VoiceoverTrack | null;
+  selection: TimelineSelection;
+  focusCaptionId: number | null;
+  shortcutsEnabled: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  /** Saves an undo point. Called once before each drag or committed edit. */
+  onCheckpoint: () => void;
+  onNotify: (message: string) => void;
+  onSelectionChange: (selection: TimelineSelection) => void;
   onAddCaption: () => void;
   onSeek: (seconds: number) => void;
   onTogglePlayback: () => void;
-  onTrimChange: (start: number, end: number) => void;
-  onVoiceoverTimingChange: (start: number) => void;
+  onSegmentsChange: (segments: VideoSegment[]) => void;
+  onVoiceClipsChange: (clips: VoiceoverClip[]) => void;
+  onVoiceVolumeChange: (volume: number) => void;
   onCaptionChange: (id: number, text: string) => void;
   onCaptionTimingChange: (id: number, start: number, end: number) => void;
   onSplitCaption: (id: number, at: number) => void;
   onDeleteCaption: (id: number) => void;
 };
 
-function stamp(seconds: number): string {
-  const minutes = Math.floor(seconds / 60);
-  const remaining = Math.floor(seconds % 60);
-  return `${String(minutes).padStart(2, "0")}:${String(remaining).padStart(2, "0")}`;
+type EdgeMode = "move" | "start" | "end";
+type DragBase = { pointerId: number; startX: number; moved: boolean; bounds: [number, number]; snaps: number[] };
+type DragState =
+  | { type: "scrub"; pointerId: number }
+  | (DragBase & { type: "caption"; id: number; mode: EdgeMode; start: number; end: number })
+  | (DragBase & { type: "segment"; id: string; edge: "start" | "end"; start: number; end: number })
+  | (DragBase & { type: "voice"; id: string; mode: EdgeMode; clip: VoiceoverClip });
+
+const SNAP_PIXELS = 8;
+const DRAG_THRESHOLD_PIXELS = 3;
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 24;
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null;
+  if (!element) return false;
+  return element.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName);
 }
 
-export function CaptionTimeline({
-  captions,
-  currentTime,
-  durationSeconds,
-  isCaptureActive,
-  canPlayback,
-  isPlaying,
-  hasVideo,
-  trimStart,
-  trimEnd,
-  voiceoverTrack,
-  onAddCaption,
-  onSeek,
-  onTogglePlayback,
-  onTrimChange,
-  onVoiceoverTimingChange,
-  onCaptionChange,
-  onCaptionTimingChange,
-  onSplitCaption,
-  onDeleteCaption,
-}: Props) {
-  const laneRef = useRef<HTMLDivElement>(null);
-  const voiceLaneRef = useRef<HTMLDivElement>(null);
-  const pointerId = useRef<number | null>(null);
-  const clipDragRef = useRef<{ pointerId: number; id: number; startX: number; start: number; end: number; mode: "move" | "start" | "end" } | null>(null);
-  const voiceDragRef = useRef<{ pointerId: number; startX: number; start: number } | null>(null);
-  const [selectedCaptionId, setSelectedCaptionId] = useState<number | null>(null);
-  const [startDraft, setStartDraft] = useState("");
-  const [endDraft, setEndDraft] = useState("");
-  const maxCaptionEnd = captions.reduce((latest, item) => Math.max(latest, item.end), 0);
-  const voiceoverEnd = voiceoverTrack ? voiceoverTrack.start + voiceoverTrack.duration : 0;
-  const timelineDuration = Math.max(10, Math.ceil(Math.max(durationSeconds, maxCaptionEnd, voiceoverEnd, currentTime) / 10) * 10);
-  const rulerTicks = Array.from({ length: 7 }, (_, index) => (timelineDuration / 6) * index);
-  const orderedCaptions = [...captions].sort((first, second) => first.start - second.start);
-  const selectedCaption = orderedCaptions.find((item) => item.id === selectedCaptionId) ?? null;
-  const playheadPosition = Math.min(99.5, Math.max(0, (currentTime / timelineDuration) * 100));
+/** Snaps a moving clip by whichever of its edges is closest to a snap point. */
+function snapMovingRange(start: number, duration: number, snap: (value: number) => number): number {
+  const byStart = snap(start);
+  const byEnd = snap(start + duration) - duration;
+  const startMoved = byStart !== start;
+  const endMoved = Math.abs(byEnd - start) > 1e-9;
+  if (startMoved && (!endMoved || Math.abs(byStart - start) <= Math.abs(byEnd - start))) return byStart;
+  if (endMoved) return byEnd;
+  return start;
+}
+
+type TimecodeFieldProps = {
+  label: string;
+  value: number;
+  disabled?: boolean;
+  onCommit: (seconds: number) => void;
+};
+
+/** A time input that accepts `12.5` or `00:12.50`, commits on Enter/blur, and nudges with ↑/↓ (Shift = 1s). */
+function TimecodeField({ label, value, disabled, onCommit }: TimecodeFieldProps) {
+  const [draft, setDraft] = useState(formatTimecode(value));
+  const [editing, setEditing] = useState(false);
+  const skipCommit = useRef(false);
 
   useEffect(() => {
-    setStartDraft(selectedCaption ? selectedCaption.start.toFixed(1) : "");
-    setEndDraft(selectedCaption ? selectedCaption.end.toFixed(1) : "");
-  }, [selectedCaption?.id, selectedCaption?.start, selectedCaption?.end]);
+    if (!editing) setDraft(formatTimecode(value));
+  }, [value, editing]);
 
-  function seekFromPointer(clientX: number) {
-    const lane = laneRef.current;
-    if (!lane || isCaptureActive) return;
-    const bounds = lane.getBoundingClientRect();
-    const fraction = Math.min(1, Math.max(0, (clientX - bounds.left) / bounds.width));
-    onSeek(fraction * timelineDuration);
+  const commit = () => {
+    const parsed = parseTimecode(draft);
+    if (parsed === null) setDraft(formatTimecode(value));
+    else if (Math.abs(parsed - value) > 1e-4) onCommit(parsed);
+    else setDraft(formatTimecode(value));
+  };
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.currentTarget.blur();
+    } else if (event.key === "Escape") {
+      skipCommit.current = true;
+      setDraft(formatTimecode(value));
+      event.currentTarget.blur();
+    } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+      event.preventDefault();
+      const step = (event.shiftKey ? 1 : 0.1) * (event.key === "ArrowUp" ? 1 : -1);
+      onCommit(Math.max(0, value + step));
+    }
+  };
+
+  return (
+    <label className="timecode-field">
+      <span>{label}</span>
+      <input
+        type="text"
+        inputMode="decimal"
+        spellCheck={false}
+        value={draft}
+        disabled={disabled}
+        onFocus={(event) => {
+          setEditing(true);
+          event.currentTarget.select();
+        }}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => {
+          setEditing(false);
+          if (skipCommit.current) skipCommit.current = false;
+          else commit();
+        }}
+        onKeyDown={handleKeyDown}
+        aria-label={`${label} time, minutes and seconds`}
+        title="Type seconds (12.5) or mm:ss.cc. Use ↑/↓ to nudge by 0.1s, Shift for 1s."
+      />
+    </label>
+  );
+}
+
+export function CaptionTimeline(props: Props) {
+  const {
+    captions, interimCaption, currentTime, durationSeconds, isCaptureActive, canPlayback, isPlaying, hasVideo, segments,
+    voiceoverTrack, selection, focusCaptionId, shortcutsEnabled, canUndo, canRedo, onUndo, onRedo, onCheckpoint,
+    onNotify, onSelectionChange, onAddCaption, onSeek, onTogglePlayback, onSegmentsChange, onVoiceClipsChange,
+    onVoiceVolumeChange, onCaptionChange, onCaptionTimingChange, onSplitCaption, onDeleteCaption,
+  } = props;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const captionTextRef = useRef<HTMLTextAreaElement>(null);
+  const dragRef = useRef<DragState | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(600);
+  const [zoom, setZoom] = useState(1);
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+
+  const orderedCaptions = sortCaptions(captions);
+  const voiceClips = voiceoverTrack?.clips ?? [];
+  const maxCaptionEnd = captions.reduce((latest, item) => Math.max(latest, item.end), 0);
+  const voiceEnd = voiceClips.reduce((latest, clip) => Math.max(latest, clip.start + clip.duration), 0);
+  const contentEnd = Math.max(durationSeconds, maxCaptionEnd, voiceEnd, currentTime, 5);
+  const timelineDuration = contentEnd + Math.max(1, contentEnd * 0.04);
+  const contentWidth = Math.max(1, viewportWidth * zoom);
+  const pixelsPerSecond = contentWidth / timelineDuration;
+  const rulerStep = pickRulerStep(pixelsPerSecond);
+  const rulerTicks = Array.from({ length: Math.floor(timelineDuration / rulerStep) + 1 }, (_, index) => index * rulerStep);
+  const percent = (seconds: number) => `${(seconds / timelineDuration) * 100}%`;
+  const selectedCaption = selection?.kind === "caption" ? captions.find((item) => item.id === selection.id) ?? null : null;
+  const selectedSegment = selection?.kind === "video" ? segments.find((item) => item.id === selection.id) ?? null : null;
+  const selectedVoiceClip = selection?.kind === "voice" ? voiceClips.find((item) => item.id === selection.id) ?? null : null;
+  const keptDuration = hasVideo ? outputDuration(segments) : 0;
+  const hasCuts = hasVideo && Math.abs(keptDuration - durationSeconds) > 0.05;
+  const cutRanges = hasVideo ? (() => {
+    const ranges: { start: number; end: number }[] = [];
+    let cursor = 0;
+    segments.forEach((segment) => {
+      if (segment.start - cursor > 0.01) ranges.push({ start: cursor, end: segment.start });
+      cursor = Math.max(cursor, segment.end);
+    });
+    if (durationSeconds - cursor > 0.01) ranges.push({ start: cursor, end: durationSeconds });
+    return ranges;
+  })() : [];
+
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const update = () => setViewportWidth(element.clientWidth || 600);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  // Keep the playhead visible while playing or after zooming.
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element || zoom <= 1) return;
+    const x = (currentTime / timelineDuration) * contentWidth;
+    if (x < element.scrollLeft + 24 || x > element.scrollLeft + element.clientWidth - 24) {
+      element.scrollLeft = Math.max(0, x - element.clientWidth * (isPlaying ? 0.15 : 0.5));
+    }
+  }, [currentTime, zoom, contentWidth, timelineDuration, isPlaying]);
+
+  useEffect(() => {
+    if (focusCaptionId === null || selectedCaption?.id !== focusCaptionId) return;
+    const textarea = captionTextRef.current;
+    if (!textarea) return;
+    textarea.focus();
+    textarea.select();
+  }, [focusCaptionId, selectedCaption?.id]);
+
+  function timeFromClientX(clientX: number): number {
+    const content = contentRef.current;
+    if (!content) return 0;
+    const bounds = content.getBoundingClientRect();
+    return clamp(((clientX - bounds.left) / bounds.width) * timelineDuration, 0, timelineDuration);
   }
 
-  function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (isCaptureActive || event.button !== 0 || (event.target as HTMLElement).closest(".caption-clip, .voiceover-clip")) return;
-    pointerId.current = event.pointerId;
+  function collectSnapPoints(excludeKey: string): number[] {
+    const points = [0, currentTime];
+    if (hasVideo) points.push(durationSeconds);
+    captions.forEach((item) => {
+      if (`caption:${item.id}` !== excludeKey) points.push(item.start, item.end);
+    });
+    segments.forEach((item) => {
+      if (`video:${item.id}` !== excludeKey) points.push(item.start, item.end);
+    });
+    voiceClips.forEach((item) => {
+      if (`voice:${item.id}` !== excludeKey) points.push(item.start, item.start + item.duration);
+    });
+    return points;
+  }
+
+  function captionBounds(item: Caption): [number, number] {
+    const others = captions.filter((other) => other.id !== item.id);
+    const previousEnd = others.filter((other) => other.start <= item.start).reduce((latest, other) => Math.max(latest, other.end), 0);
+    const nextStart = others.filter((other) => other.start > item.start).reduce((earliest, other) => Math.min(earliest, other.start), Number.POSITIVE_INFINITY);
+    // Existing overlaps are tolerated rather than forcing a jump.
+    return [Math.min(previousEnd, item.start), Math.max(nextStart, item.end)];
+  }
+
+  function segmentBounds(item: VideoSegment): [number, number] {
+    const index = segments.findIndex((segment) => segment.id === item.id);
+    return [segments[index - 1]?.end ?? 0, segments[index + 1]?.start ?? durationSeconds];
+  }
+
+  function voiceBounds(item: VoiceoverClip): [number, number] {
+    const index = voiceClips.findIndex((clip) => clip.id === item.id);
+    const previous = voiceClips[index - 1];
+    const next = voiceClips[index + 1];
+    return [
+      Math.min(previous ? previous.start + previous.duration : 0, item.start),
+      Math.max(next ? next.start : Number.POSITIVE_INFINITY, item.start + item.duration),
+    ];
+  }
+
+  function edgeFromEvent(event: ReactPointerEvent<HTMLElement>): EdgeMode {
+    const edge = (event.target as HTMLElement).closest<HTMLElement>("[data-edge]")?.dataset.edge;
+    return edge === "start" || edge === "end" ? edge : "move";
+  }
+
+  function beginDrag(event: ReactPointerEvent<HTMLElement>, next: DragState) {
+    event.stopPropagation();
+    dragRef.current = next;
     event.currentTarget.setPointerCapture(event.pointerId);
-    seekFromPointer(event.clientX);
+  }
+
+  function handleContentPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (isCaptureActive || event.button !== 0) return;
+    if ((event.target as HTMLElement).closest(".tl-lane")) onSelectionChange(null);
+    dragRef.current = { type: "scrub", pointerId: event.pointerId };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    onSeek(timeFromClientX(event.clientX));
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    const voiceDrag = voiceDragRef.current;
-    if (voiceDrag?.pointerId === event.pointerId) {
-      const lane = voiceLaneRef.current;
-      if (!lane) return;
-      const delta = ((event.clientX - voiceDrag.startX) / lane.getBoundingClientRect().width) * timelineDuration;
-      onVoiceoverTimingChange(Math.max(0, voiceDrag.start + delta));
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.type === "scrub") {
+      onSeek(timeFromClientX(event.clientX));
       return;
     }
-    const drag = clipDragRef.current;
-    if (drag?.pointerId === event.pointerId) {
-      const lane = laneRef.current;
-      const item = captions.find((caption) => caption.id === drag.id);
-      if (!lane || !item) return;
-      const delta = ((event.clientX - drag.startX) / lane.getBoundingClientRect().width) * timelineDuration;
+    const deltaPixels = event.clientX - drag.startX;
+    if (!drag.moved) {
+      if (Math.abs(deltaPixels) < DRAG_THRESHOLD_PIXELS) return;
+      drag.moved = true;
+      onCheckpoint();
+    }
+    const delta = deltaPixels / pixelsPerSecond;
+    const threshold = snapEnabled && !event.altKey ? SNAP_PIXELS / pixelsPerSecond : 0;
+    const snap = (value: number) => (threshold > 0 ? snapTime(value, drag.snaps, threshold) : value);
+    const [low, high] = drag.bounds;
+
+    if (drag.type === "caption") {
       if (drag.mode === "move") {
-        const start = Math.max(0, drag.start + delta);
-        const duration = drag.end - drag.start;
-        onCaptionTimingChange(item.id, start, start + duration);
+        const length = drag.end - drag.start;
+        const start = clamp(snapMovingRange(drag.start + delta, length, snap), low, high - length);
+        onCaptionTimingChange(drag.id, start, start + length);
       } else if (drag.mode === "start") {
-        onCaptionTimingChange(item.id, Math.max(0, Math.min(drag.end - 0.25, drag.start + delta)), drag.end);
+        onCaptionTimingChange(drag.id, clamp(snap(drag.start + delta), low, drag.end - MIN_CAPTION_DURATION), drag.end);
       } else {
-        onCaptionTimingChange(item.id, drag.start, Math.max(drag.start + 0.25, drag.end + delta));
+        onCaptionTimingChange(drag.id, drag.start, clamp(snap(drag.end + delta), drag.start + MIN_CAPTION_DURATION, high));
       }
       return;
     }
-    if (pointerId.current === event.pointerId) seekFromPointer(event.clientX);
+
+    if (drag.type === "segment") {
+      const updated = segments.map((segment) => {
+        if (segment.id !== drag.id) return segment;
+        if (drag.edge === "start") return { ...segment, start: clamp(snap(drag.start + delta), low, drag.end - MIN_SEGMENT_DURATION) };
+        return { ...segment, end: clamp(snap(drag.end + delta), drag.start + MIN_SEGMENT_DURATION, high) };
+      });
+      onSegmentsChange(updated);
+      const edited = updated.find((segment) => segment.id === drag.id);
+      if (edited) onSeek(drag.edge === "start" ? edited.start : Math.max(edited.start, edited.end - FRAME_STEP));
+      return;
+    }
+
+    const { clip } = drag;
+    const clipEnd = clip.start + clip.duration;
+    let next: VoiceoverClip;
+    if (drag.mode === "move") {
+      const start = clamp(snapMovingRange(clip.start + delta, clip.duration, snap), Math.max(0, low), high - clip.duration);
+      next = { ...clip, start };
+    } else if (drag.mode === "start") {
+      const minimum = Math.max(low, clip.start - clip.offset);
+      const start = clamp(snap(clip.start + delta), minimum, clipEnd - MIN_VOICE_CLIP_DURATION);
+      next = { ...clip, start, offset: clip.offset + (start - clip.start), duration: clipEnd - start };
+    } else {
+      const sourceDuration = voiceoverTrack?.sourceDuration ?? clip.offset + clip.duration;
+      const maximum = Math.min(high, clip.start + (sourceDuration - clip.offset));
+      const end = clamp(snap(clipEnd + delta), clip.start + MIN_VOICE_CLIP_DURATION, maximum);
+      next = { ...clip, duration: end - clip.start };
+    }
+    onVoiceClipsChange(voiceClips.map((item) => (item.id === clip.id ? next : item)));
   }
 
   function handlePointerEnd(event: ReactPointerEvent<HTMLDivElement>) {
-    if (voiceDragRef.current?.pointerId === event.pointerId) {
-      voiceDragRef.current = null;
-      return;
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    const target = event.target as HTMLElement;
+    if (target.hasPointerCapture?.(event.pointerId)) target.releasePointerCapture(event.pointerId);
+    if (drag.type === "caption" && !drag.moved && event.type === "pointerup") {
+      // A plain click on a caption previews it, unless the playhead is already inside it.
+      const item = captions.find((caption) => caption.id === drag.id);
+      if (item && (currentTime < item.start || currentTime >= item.end)) onSeek(item.start);
     }
-    if (clipDragRef.current?.pointerId === event.pointerId) {
-      clipDragRef.current = null;
-      return;
-    }
-    if (pointerId.current !== event.pointerId) return;
-    pointerId.current = null;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   }
 
-  function handlePlayheadKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+  function splitAtPlayhead() {
     if (isCaptureActive) return;
-    let nextTime = currentTime;
-    if (event.key === "ArrowLeft" || event.key === "ArrowDown") nextTime -= 0.5;
-    else if (event.key === "ArrowRight" || event.key === "ArrowUp") nextTime += 0.5;
-    else if (event.key === "Home") nextTime = 0;
-    else if (event.key === "End") nextTime = timelineDuration;
-    else return;
-    event.preventDefault();
-    onSeek(Math.max(0, Math.min(timelineDuration, nextTime)));
+    const time = currentTime;
+    if (selection?.kind === "caption") {
+      const captionToSplit = captions.find((item) => item.id === selection.id);
+      if (captionToSplit && time > captionToSplit.start + 0.05 && time < captionToSplit.end - 0.05) onSplitCaption(captionToSplit.id, time);
+      else onNotify("Move the playhead inside the selected caption to split it.");
+      return;
+    }
+    if (selection?.kind === "voice") {
+      const clip = voiceClips.find((item) => item.id === selection.id);
+      if (!clip || time <= clip.start + MIN_VOICE_CLIP_DURATION || time >= clip.start + clip.duration - MIN_VOICE_CLIP_DURATION) {
+        onNotify("Move the playhead inside the selected voiceover clip to split it.");
+        return;
+      }
+      onCheckpoint();
+      const firstDuration = time - clip.start;
+      onVoiceClipsChange(voiceClips.flatMap((item) => (item.id === clip.id
+        ? [
+            { ...item, duration: firstDuration },
+            { id: createId(), start: time, offset: item.offset + firstDuration, duration: item.duration - firstDuration },
+          ]
+        : [item])));
+      return;
+    }
+    const segment = hasVideo
+      ? segments.find((item) => time > item.start + MIN_SEGMENT_DURATION && time < item.end - MIN_SEGMENT_DURATION)
+      : undefined;
+    if (segment) {
+      onCheckpoint();
+      const secondId = createId();
+      onSegmentsChange(segments.flatMap((item) => (item.id === segment.id
+        ? [{ ...item, end: time }, { id: secondId, start: time, end: item.end }]
+        : [item])));
+      onSelectionChange({ kind: "video", id: secondId });
+      return;
+    }
+    const caption = findCaptionAt(captions, time);
+    if (caption && time > caption.start + 0.05 && time < caption.end - 0.05) {
+      onSplitCaption(caption.id, time);
+      return;
+    }
+    onNotify(hasVideo ? "Move the playhead over a clip to split it." : "Load a video or select a caption to split.");
   }
+
+  function deleteSelection() {
+    if (isCaptureActive || !selection) return;
+    if (selection.kind === "caption") {
+      onDeleteCaption(selection.id);
+      onSelectionChange(null);
+    } else if (selection.kind === "video") {
+      if (segments.length <= 1) {
+        onNotify("Keep at least one video clip. Drag its edges to trim it instead.");
+        return;
+      }
+      onCheckpoint();
+      onSegmentsChange(segments.filter((item) => item.id !== selection.id));
+      onSelectionChange(null);
+    } else {
+      onCheckpoint();
+      onVoiceClipsChange(voiceClips.filter((item) => item.id !== selection.id));
+      onSelectionChange(null);
+    }
+  }
+
+  function selectNeighbourCaption(direction: 1 | -1) {
+    const index = selectedCaption ? orderedCaptions.findIndex((item) => item.id === selectedCaption.id) : -1;
+    const next = orderedCaptions[index + direction];
+    if (!next) return;
+    onSelectionChange({ kind: "caption", id: next.id });
+    onSeek(next.start);
+  }
+
+  function changeZoom(next: number) {
+    setZoom(clamp(Math.round(next * 100) / 100, MIN_ZOOM, MAX_ZOOM));
+  }
+
+  function commitCaptionTiming(item: Caption, start: number, end: number) {
+    const [low, high] = captionBounds(item);
+    const safeStart = clamp(start, low, Math.max(low, high - MIN_CAPTION_DURATION));
+    const safeEnd = clamp(end, safeStart + MIN_CAPTION_DURATION, high);
+    if (safeStart !== start || safeEnd !== end) onNotify("Captions can't overlap, so the time was fitted between its neighbours.");
+    onCheckpoint();
+    onCaptionTimingChange(item.id, safeStart, safeEnd);
+  }
+
+  function commitSegmentEdge(item: VideoSegment, edge: "start" | "end", value: number) {
+    const [low, high] = segmentBounds(item);
+    onCheckpoint();
+    onSegmentsChange(segments.map((segment) => (segment.id !== item.id ? segment : edge === "start"
+      ? { ...segment, start: clamp(value, low, segment.end - MIN_SEGMENT_DURATION) }
+      : { ...segment, end: clamp(value, segment.start + MIN_SEGMENT_DURATION, high) })));
+  }
+
+  function commitVoiceStart(item: VoiceoverClip, start: number) {
+    const [low, high] = voiceBounds(item);
+    onCheckpoint();
+    onVoiceClipsChange(voiceClips.map((clip) => (clip.id === item.id
+      ? { ...clip, start: clamp(start, Math.max(0, low), high - clip.duration) }
+      : clip)));
+  }
+
+  // Keyboard shortcuts, read through a ref so the listener always sees fresh props.
+  const shortcutHandler = useRef<(event: KeyboardEvent) => void>(() => undefined);
+  shortcutHandler.current = (event: KeyboardEvent) => {
+    if (!shortcutsEnabled || isCaptureActive || event.defaultPrevented || isTypingTarget(event.target)) return;
+    const modifier = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    if (modifier && key === "z") {
+      event.preventDefault();
+      if (event.shiftKey) onRedo();
+      else onUndo();
+    } else if (modifier && key === "y") {
+      event.preventDefault();
+      onRedo();
+    } else if ((modifier && key === "b") || (!modifier && key === "s")) {
+      event.preventDefault();
+      splitAtPlayhead();
+    } else if (!modifier && (event.key === "Delete" || event.key === "Backspace")) {
+      if (!selection) return;
+      event.preventDefault();
+      deleteSelection();
+    } else if (!modifier && event.key === " ") {
+      if (!canPlayback) return;
+      event.preventDefault();
+      onTogglePlayback();
+    } else if (!modifier && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      const step = (event.shiftKey ? 1 : FRAME_STEP) * (event.key === "ArrowLeft" ? -1 : 1);
+      onSeek(clamp(currentTime + step, 0, timelineDuration));
+    } else if (!modifier && event.key === "Home") {
+      event.preventDefault();
+      onSeek(hasVideo && segments[0] ? segments[0].start : 0);
+    } else if (!modifier && event.key === "End") {
+      event.preventDefault();
+      onSeek(hasVideo && segments.length ? segments[segments.length - 1].end : contentEnd);
+    } else if (event.key === "Escape") {
+      onSelectionChange(null);
+    } else if (!modifier && (event.key === "=" || event.key === "+")) {
+      changeZoom(zoom * 1.5);
+    } else if (!modifier && event.key === "-") {
+      changeZoom(zoom / 1.5);
+    }
+  };
+
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => shortcutHandler.current(event);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
+  // Ctrl/⌘ + wheel zooms the timeline around the pointer, like most video editors.
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const onWheel = (event: WheelEvent) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      setZoom((current) => clamp(current * (event.deltaY < 0 ? 1.2 : 1 / 1.2), MIN_ZOOM, MAX_ZOOM));
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => element.removeEventListener("wheel", onWheel);
+  }, []);
+
+  const playheadLeft = percent(clamp(currentTime, 0, timelineDuration));
+  const canSplit = !isCaptureActive && (hasVideo || captions.length > 0 || voiceClips.length > 0);
 
   return (
-    <section className="timeline-section" aria-label="Caption timeline">
+    <section className="timeline-section" aria-label="Video editing timeline">
       <div className="timeline-header">
-        <div className="timeline-title"><span>Timeline</span><span className="timeline-divider" /><span className="timeline-subtitle">Captions</span></div>
+        <div className="timeline-title">
+          <span>Timeline</span><span className="timeline-divider" />
+          <span className="timeline-clock" aria-live="off"><span className="clock-dot" /><strong>{formatTimecode(currentTime)}</strong> / {formatTimecode(hasVideo ? durationSeconds : contentEnd)}</span>
+          {hasCuts && <span className="timeline-output-length" title="Length after trims and cuts">Output {formatTimecode(keptDuration, 1)}</span>}
+        </div>
         <div className="timeline-actions">
-          <span className="timeline-clock"><span className="clock-dot" />{stamp(currentTime)}</span>
+          <button className="tl-tool" type="button" onClick={onUndo} disabled={!canUndo || isCaptureActive} aria-label="Undo" title="Undo (Ctrl+Z)"><Undo2 size={13} /></button>
+          <button className="tl-tool" type="button" onClick={onRedo} disabled={!canRedo || isCaptureActive} aria-label="Redo" title="Redo (Ctrl+Shift+Z)"><Redo2 size={13} /></button>
+          <span className="timeline-divider" />
+          <button className="tl-tool" type="button" onClick={splitAtPlayhead} disabled={!canSplit} aria-label="Split at playhead" title="Split at playhead (S or Ctrl+B)"><Scissors size={13} /></button>
+          <button className="tl-tool" type="button" onClick={deleteSelection} disabled={!selection || isCaptureActive} aria-label="Delete selected clip" title="Delete selected (Del)"><Trash2 size={13} /></button>
           <button
             className="timeline-playback-control"
             type="button"
             onClick={onTogglePlayback}
             disabled={!canPlayback}
             aria-label={isPlaying ? "Pause preview" : "Play preview"}
-            title={!canPlayback ? "Upload or select a video to play" : isPlaying ? "Pause preview" : "Play preview"}
+            title={!canPlayback ? "Upload or select a video to play" : isPlaying ? "Pause (Space)" : "Play (Space)"}
           >
             {isPlaying ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
           </button>
-          <span className="timeline-track-type" aria-label="Caption track"><Volume2 size={14} /></span>
-          <button className="timeline-tool add-clip" onClick={onAddCaption} type="button"><Plus size={14} /><span>Add line</span></button>
+          <span className="timeline-divider" />
+          <button className="tl-tool" type="button" onClick={() => setSnapEnabled((value) => !value)} aria-pressed={snapEnabled} aria-label="Snap to clips and playhead" title="Snapping (hold Alt while dragging to bypass)"><Magnet size={13} /></button>
+          <button className="tl-tool" type="button" onClick={() => changeZoom(zoom / 1.5)} disabled={zoom <= MIN_ZOOM} aria-label="Zoom out" title="Zoom out (-)"><Minus size={12} /></button>
+          <input className="tl-zoom" type="range" min={MIN_ZOOM} max={MAX_ZOOM} step={0.1} value={zoom} onChange={(event) => changeZoom(Number(event.target.value))} aria-label="Timeline zoom" />
+          <button className="tl-tool" type="button" onClick={() => changeZoom(zoom * 1.5)} disabled={zoom >= MAX_ZOOM} aria-label="Zoom in" title="Zoom in (+, or Ctrl+scroll)"><Plus size={12} /></button>
+          <button className="tl-tool" type="button" onClick={() => setShowShortcuts((value) => !value)} aria-pressed={showShortcuts} aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><Keyboard size={13} /></button>
+          <button className="timeline-tool add-clip" onClick={onAddCaption} type="button" title="Add a caption at the playhead"><Plus size={14} /><span>Add caption</span></button>
         </div>
       </div>
-      <div className="timeline-ruler" aria-hidden="true">
-        {rulerTicks.map((time) => <span key={time}>{stamp(time)}</span>)}
-      </div>
-      <div className="video-trim-controls" aria-label="Video trim range">
-        <strong>Trim video</strong>
-        <label>In
-          <input
-            type="number"
-            min="0"
-            max={hasVideo ? durationSeconds : undefined}
-            step="0.1"
-            value={trimStart.toFixed(1)}
-            disabled={!hasVideo || isCaptureActive}
-            onChange={(event) => {
-              const start = Number(event.target.value);
-              if (Number.isFinite(start)) onTrimChange(Math.max(0, Math.min(trimEnd - 0.1, start)), trimEnd);
-            }}
-          />
-          <span>s</span>
-        </label>
-        <label>Out
-          <input
-            type="number"
-            min={Math.min(durationSeconds, trimStart + 0.1)}
-            max={durationSeconds}
-            step="0.1"
-            value={trimEnd.toFixed(1)}
-            disabled={!hasVideo || isCaptureActive}
-            onChange={(event) => {
-              const end = Number(event.target.value);
-              if (Number.isFinite(end)) onTrimChange(trimStart, Math.max(trimStart + 0.1, Math.min(durationSeconds, end)));
-            }}
-          />
-          <span>s</span>
-        </label>
-        <span className="trim-duration">{hasVideo ? `${Math.max(0, trimEnd - trimStart).toFixed(1)} sec selected` : "Load a video to set its trim"}</span>
-      </div>
-      <div className="timeline-track" role="group" aria-label={`${captions.length} caption clips across ${stamp(timelineDuration)}`}>
-        <span className="track-label" aria-label="Caption track">CC</span>
-        <div
-          ref={laneRef}
-          className={`track-lane${isCaptureActive ? " live" : ""}`}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerEnd}
-          onPointerCancel={handlePointerEnd}
-          onLostPointerCapture={handlePointerEnd}
-        >
-          {hasVideo && <div className="trim-range" style={{ left: `${(trimStart / timelineDuration) * 100}%`, width: `${Math.max(0, ((trimEnd - trimStart) / timelineDuration) * 100)}%` }} />}
-          <div
-            className="playhead"
-            role="slider"
-            tabIndex={isCaptureActive ? -1 : 0}
-            aria-label="Timeline playhead"
-            aria-disabled={isCaptureActive}
-            aria-valuemin={0}
-            aria-valuemax={timelineDuration}
-            aria-valuenow={Math.round(currentTime * 10) / 10}
-            aria-valuetext={`${stamp(currentTime)} of ${stamp(timelineDuration)}`}
-            onKeyDown={handlePlayheadKeyDown}
-            style={{ left: `${playheadPosition}%` }}
-          />
-          {captions.length === 0 ? (
-            <div className="empty-track">Drag the playhead or click to choose a time <span>+ Add a line above</span></div>
-          ) : orderedCaptions.map((item) => {
-            const left = Math.min(99.5, Math.max(0, (item.start / timelineDuration) * 100));
-            const width = Math.max(0, ((item.end - item.start) / timelineDuration) * 100);
-                const beginClipDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
-                  if (isCaptureActive || event.button !== 0) return;
-                  event.stopPropagation();
-                  const edge = (event.target as HTMLElement).closest<HTMLElement>("[data-edge]")?.dataset.edge;
-                  clipDragRef.current = {
-                    pointerId: event.pointerId,
-                    id: item.id,
-                    startX: event.clientX,
-                    start: item.start,
-                    end: item.end,
-                    mode: edge === "start" || edge === "end" ? edge : "move",
-                  };
-                  event.currentTarget.setPointerCapture(event.pointerId);
-                };
-            return (
-              <button
-                className="caption-clip"
-                key={item.id}
-                type="button"
-                aria-pressed={selectedCaptionId === item.id}
-                style={{ left: `${left}%`, width: `${width}%` }}
-                    onPointerDown={beginClipDrag}
-                onClick={() => {
-                  setSelectedCaptionId(item.id);
-                  if (!isCaptureActive) onSeek(item.start);
-                }}
-                title={`${stamp(item.start)}-${stamp(item.end)} · ${item.text}`}
-                aria-label={`Caption from ${stamp(item.start)} to ${stamp(item.end)}: ${item.text}`}
-              >
-                <i className="caption-trim-handle left" data-edge="start" aria-hidden="true" />
-                <span>{stamp(item.start)}</span><strong>{item.text}</strong>
-                <i className="caption-trim-handle right" data-edge="end" aria-hidden="true" />
-              </button>
-            );
-          })}
+
+      {showShortcuts && (
+        <div className="tl-shortcuts" role="note">
+          <span><kbd>Space</kbd> Play/pause</span>
+          <span><kbd>S</kbd>/<kbd>Ctrl+B</kbd> Split</span>
+          <span><kbd>Del</kbd> Delete</span>
+          <span><kbd>Ctrl+Z</kbd> Undo</span>
+          <span><kbd>Ctrl+Shift+Z</kbd> Redo</span>
+          <span><kbd>←</kbd>/<kbd>→</kbd> Frame step (Shift = 1s)</span>
+          <span><kbd>+</kbd>/<kbd>-</kbd> Zoom</span>
+          <span><kbd>Alt</kbd> while dragging: no snap</span>
         </div>
-      </div>
-      {voiceoverTrack && (
-          <div className="timeline-track voiceover-timeline-track" role="group" aria-label="Voiceover audio track">
-            <span className="track-label" aria-label="Voiceover track"><Volume2 size={14} /></span>
-            <div
-              ref={voiceLaneRef}
-              className="track-lane voiceover-lane"
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerEnd}
-              onPointerCancel={handlePointerEnd}
-              onLostPointerCapture={handlePointerEnd}
-            >
-              <div className="playhead voiceover-playhead" style={{ left: `${playheadPosition}%` }} />
-              <button
-                type="button"
-                className="voiceover-clip"
-                style={{ left: `${Math.min(99, (voiceoverTrack.start / timelineDuration) * 100)}%`, width: `${Math.min(100, (voiceoverTrack.duration / timelineDuration) * 100)}%` }}
-                onPointerDown={(event) => {
-                  if (event.button !== 0) return;
-                  event.stopPropagation();
-                  voiceDragRef.current = { pointerId: event.pointerId, startX: event.clientX, start: voiceoverTrack.start };
-                  event.currentTarget.setPointerCapture(event.pointerId);
-                }}
-                aria-label={`Voiceover ${voiceoverTrack.name}, starts at ${stamp(voiceoverTrack.start)}, duration ${voiceoverTrack.duration.toFixed(1)} seconds. Drag to reposition.`}
-                title={`${voiceoverTrack.name} · drag to reposition`}
-              >
-                <span className="voiceover-waveform" aria-hidden="true">{Array.from({ length: 34 }, (_, index) => <i key={index} />)}</span>
-                <strong>{voiceoverTrack.name}</strong>
-              </button>
-            </div>
-          </div>
       )}
+
+      <div className="tl-body">
+        <div className="tl-labels" aria-hidden="true">
+          <span className="tl-label-ruler" />
+          <span className="tl-label"><Film size={12} /></span>
+          <span className="tl-label">CC</span>
+          {voiceoverTrack && <span className="tl-label voice"><AudioLines size={12} /></span>}
+        </div>
+        <div className="tl-scroll" ref={scrollRef}>
+          <div
+            ref={contentRef}
+            className={`tl-content${isCaptureActive ? " live" : ""}`}
+            style={{ width: `${zoom * 100}%` }}
+            onPointerDown={handleContentPointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerEnd}
+            onPointerCancel={handlePointerEnd}
+            onLostPointerCapture={handlePointerEnd}
+          >
+            <div className="tl-ruler" aria-hidden="true">
+              {rulerTicks.map((time) => (
+                <span key={time} className="tl-tick" style={{ left: percent(time) }}>
+                  {formatTimecode(time, rulerStep < 1 ? 1 : 0)}
+                </span>
+              ))}
+            </div>
+
+            <div className="tl-lane tl-video-lane" role="group" aria-label="Video track">
+              {!hasVideo ? (
+                isCaptureActive && durationSeconds > 0 ? (
+                  // Live clip that grows while recording; it becomes an editable clip when you stop.
+                  <div className="tl-clip tl-video-clip tl-recording-clip" style={{ left: 0, width: percent(durationSeconds) }} aria-label={`Recording, ${formatTimecode(durationSeconds, 1)}`}>
+                    <span className="tl-filmstrip" aria-hidden="true" />
+                    <span className="tl-rec-dot" aria-hidden="true" />
+                    <strong>Recording</strong>
+                    <small>{formatTimecode(durationSeconds, 1)}</small>
+                  </div>
+                ) : (
+                  <div className="tl-empty">{isCaptureActive ? "Recording… the clip appears here in a moment." : "Import or record a video to trim and cut it."}</div>
+                )
+              ) : (
+                <>
+                  {cutRanges.map((range) => (
+                    <div key={`cut-${range.start}`} className="tl-cut" style={{ left: percent(range.start), width: percent(range.end - range.start) }} title={`Cut ${formatTimecode(range.start)}–${formatTimecode(range.end)}`}>
+                      {(range.end - range.start) * pixelsPerSecond > 34 && <span>Cut</span>}
+                    </div>
+                  ))}
+                  {segments.map((segment, index) => (
+                    <button
+                      type="button"
+                      key={segment.id}
+                      className="tl-clip tl-video-clip"
+                      aria-pressed={selection?.kind === "video" && selection.id === segment.id}
+                      style={{ left: percent(segment.start), width: percent(segment.end - segment.start) }}
+                      onPointerDown={(event) => {
+                        if (isCaptureActive || event.button !== 0) return;
+                        onSelectionChange({ kind: "video", id: segment.id });
+                        const edge = edgeFromEvent(event);
+                        if (edge === "move") {
+                          // Clicking a video clip body selects it and moves the playhead there.
+                          event.stopPropagation();
+                          dragRef.current = { type: "scrub", pointerId: event.pointerId };
+                          contentRef.current?.setPointerCapture(event.pointerId);
+                          onSeek(clamp(timeFromClientX(event.clientX), segment.start, segment.end));
+                          return;
+                        }
+                        beginDrag(event, {
+                          type: "segment", pointerId: event.pointerId, startX: event.clientX, moved: false,
+                          id: segment.id, edge, start: segment.start, end: segment.end,
+                          bounds: segmentBounds(segment), snaps: collectSnapPoints(`video:${segment.id}`),
+                        });
+                      }}
+                      aria-label={`Video clip ${index + 1}, ${formatTimecode(segment.start)} to ${formatTimecode(segment.end)}. Drag the edges to trim.`}
+                      title={`Clip ${index + 1} · ${formatTimecode(segment.start)}–${formatTimecode(segment.end)} · drag edges to trim`}
+                    >
+                      <i className="tl-handle left" data-edge="start" aria-hidden="true" />
+                      <span className="tl-filmstrip" aria-hidden="true" />
+                      <strong>Clip {index + 1}</strong>
+                      <small>{(segment.end - segment.start).toFixed(1)}s</small>
+                      <i className="tl-handle right" data-edge="end" aria-hidden="true" />
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
+
+            <div className="tl-lane tl-caption-lane" role="group" aria-label={`Caption track, ${captions.length} captions`}>
+              {captions.length === 0 && !interimCaption && <div className="tl-empty">Captions appear here as you speak — or press “Add caption”.</div>}
+              {orderedCaptions.map((item) => (
+                <button
+                  className="tl-clip caption-clip"
+                  key={item.id}
+                  type="button"
+                  aria-pressed={selection?.kind === "caption" && selection.id === item.id}
+                  style={{ left: percent(item.start), width: percent(item.end - item.start) }}
+                  onPointerDown={(event) => {
+                    if (isCaptureActive || event.button !== 0) return;
+                    onSelectionChange({ kind: "caption", id: item.id });
+                    beginDrag(event, {
+                      type: "caption", pointerId: event.pointerId, startX: event.clientX, moved: false,
+                      id: item.id, mode: edgeFromEvent(event), start: item.start, end: item.end,
+                      bounds: captionBounds(item), snaps: collectSnapPoints(`caption:${item.id}`),
+                    });
+                  }}
+                  title={`${formatTimecode(item.start)}–${formatTimecode(item.end)} · ${item.text}`}
+                  aria-label={`Caption from ${formatTimecode(item.start)} to ${formatTimecode(item.end)}: ${item.text}`}
+                >
+                  <i className="tl-handle left" data-edge="start" aria-hidden="true" />
+                  <strong>{item.text || "Empty caption"}</strong>
+                  <i className="tl-handle right" data-edge="end" aria-hidden="true" />
+                </button>
+              ))}
+              {isCaptureActive && interimCaption && (
+                <div
+                  className="tl-clip caption-clip tl-live-caption"
+                  style={{ left: percent(interimCaption.start), width: percent(interimCaption.end - interimCaption.start) }}
+                  aria-label={`Live caption: ${interimCaption.text}`}
+                  aria-live="polite"
+                >
+                  <strong>{interimCaption.text}</strong>
+                </div>
+              )}
+            </div>
+
+            {voiceoverTrack && (
+              <div className="tl-lane tl-voice-lane" role="group" aria-label="Voiceover track">
+                {voiceClips.length === 0 && <div className="tl-empty">All voiceover clips were removed. Undo or record a new take.</div>}
+                {voiceClips.map((clip) => (
+                  <button
+                    type="button"
+                    key={clip.id}
+                    className="tl-clip voiceover-clip"
+                    aria-pressed={selection?.kind === "voice" && selection.id === clip.id}
+                    style={{ left: percent(clip.start), width: percent(clip.duration) }}
+                    onPointerDown={(event) => {
+                      if (isCaptureActive || event.button !== 0) return;
+                      onSelectionChange({ kind: "voice", id: clip.id });
+                      beginDrag(event, {
+                        type: "voice", pointerId: event.pointerId, startX: event.clientX, moved: false,
+                        id: clip.id, mode: edgeFromEvent(event), clip,
+                        bounds: voiceBounds(clip), snaps: collectSnapPoints(`voice:${clip.id}`),
+                      });
+                    }}
+                    aria-label={`Voiceover clip at ${formatTimecode(clip.start)}, ${clip.duration.toFixed(1)} seconds. Drag to move, drag edges to trim.`}
+                    title={`${voiceoverTrack.name} · ${formatTimecode(clip.start)} · ${clip.duration.toFixed(1)}s`}
+                  >
+                    <i className="tl-handle left" data-edge="start" aria-hidden="true" />
+                    <span className="voiceover-waveform" aria-hidden="true">{Array.from({ length: 24 }, (_, index) => <i key={index} />)}</span>
+                    <strong>{voiceoverTrack.name}</strong>
+                    <i className="tl-handle right" data-edge="end" aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div
+              className="playhead"
+              role="slider"
+              tabIndex={isCaptureActive ? -1 : 0}
+              aria-label="Timeline playhead"
+              aria-disabled={isCaptureActive}
+              aria-valuemin={0}
+              aria-valuemax={Math.round(timelineDuration * 100) / 100}
+              aria-valuenow={Math.round(currentTime * 100) / 100}
+              aria-valuetext={formatTimecode(currentTime)}
+              style={{ left: playheadLeft }}
+            />
+          </div>
+        </div>
+      </div>
+
       {selectedCaption && (
         <div className="timeline-caption-editor">
           <div className="timeline-caption-editor-heading">
-            <label htmlFor="timeline-caption-text">Edit caption</label>
+            <label htmlFor="timeline-caption-text">Edit caption <small>{orderedCaptions.findIndex((item) => item.id === selectedCaption.id) + 1} of {orderedCaptions.length}</small></label>
             <div>
-              <button type="button" onClick={() => onSplitCaption(selectedCaption.id, currentTime)} disabled={currentTime <= selectedCaption.start || currentTime >= selectedCaption.end} aria-label="Split caption at playhead" title="Split at playhead"><Scissors size={13} /></button>
-              <button type="button" onClick={() => { onDeleteCaption(selectedCaption.id); setSelectedCaptionId(null); }} aria-label="Delete selected caption" title="Delete caption"><Trash2 size={13} /></button>
-              <button type="button" onClick={() => setSelectedCaptionId(null)} aria-label="Close caption editor"><X size={13} /></button>
+              <button type="button" onClick={() => selectNeighbourCaption(-1)} disabled={orderedCaptions[0]?.id === selectedCaption.id} aria-label="Previous caption" title="Previous caption"><ChevronLeft size={13} /></button>
+              <button type="button" onClick={() => selectNeighbourCaption(1)} disabled={orderedCaptions[orderedCaptions.length - 1]?.id === selectedCaption.id} aria-label="Next caption" title="Next caption"><ChevronRight size={13} /></button>
+              <button type="button" onClick={() => onSplitCaption(selectedCaption.id, currentTime)} disabled={currentTime <= selectedCaption.start + 0.05 || currentTime >= selectedCaption.end - 0.05} aria-label="Split caption at playhead" title="Split at playhead (S)"><Scissors size={13} /></button>
+              <button type="button" onClick={() => { onDeleteCaption(selectedCaption.id); onSelectionChange(null); }} aria-label="Delete selected caption" title="Delete caption (Del)"><Trash2 size={13} /></button>
+              <button type="button" onClick={() => onSelectionChange(null)} aria-label="Close caption editor" title="Close (Esc)"><X size={13} /></button>
             </div>
           </div>
           <textarea
+            ref={captionTextRef}
             id="timeline-caption-text"
             rows={2}
             value={selectedCaption.text}
+            placeholder="Type the caption text"
             onChange={(event) => onCaptionChange(selectedCaption.id, event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") event.currentTarget.blur();
+            }}
           />
           <div className="timeline-time-fields">
-            <label>
-              Start (seconds)
-              <input
-                type="number"
-                min="0"
-                step="0.1"
-                value={startDraft}
-                onChange={(event) => setStartDraft(event.target.value)}
-                onBlur={() => {
-                  if (!startDraft.trim()) {
-                    setStartDraft(selectedCaption.start.toFixed(1));
-                    return;
-                  }
-                  const start = Number(startDraft);
-                  if (Number.isFinite(start)) {
-                    onCaptionTimingChange(selectedCaption.id, Math.max(0, start), Math.max(selectedCaption.end, start + 0.25));
-                  } else setStartDraft(selectedCaption.start.toFixed(1));
-                }}
-              />
-            </label>
-            <label>
-              End (seconds)
-              <input
-                type="number"
-                min={(selectedCaption.start + 0.25).toFixed(1)}
-                step="0.1"
-                value={endDraft}
-                onChange={(event) => setEndDraft(event.target.value)}
-                onBlur={() => {
-                  if (!endDraft.trim()) {
-                    setEndDraft(selectedCaption.end.toFixed(1));
-                    return;
-                  }
-                  const end = Number(endDraft);
-                  if (Number.isFinite(end)) {
-                    onCaptionTimingChange(selectedCaption.id, selectedCaption.start, Math.max(selectedCaption.start + 0.25, end));
-                  } else setEndDraft(selectedCaption.end.toFixed(1));
-                }}
-              />
+            <TimecodeField label="Start" value={selectedCaption.start} onCommit={(start) => commitCaptionTiming(selectedCaption, start, Math.max(selectedCaption.end, start + MIN_CAPTION_DURATION))} />
+            <TimecodeField label="End" value={selectedCaption.end} onCommit={(end) => commitCaptionTiming(selectedCaption, selectedCaption.start, end)} />
+            <TimecodeField label="Duration" value={selectedCaption.end - selectedCaption.start} onCommit={(length) => commitCaptionTiming(selectedCaption, selectedCaption.start, selectedCaption.start + Math.max(MIN_CAPTION_DURATION, length))} />
+          </div>
+          <div className="timeline-quick-actions">
+            <button type="button" onClick={() => commitCaptionTiming(selectedCaption, currentTime, Math.max(selectedCaption.end, currentTime + MIN_CAPTION_DURATION))} disabled={currentTime >= selectedCaption.end - MIN_CAPTION_DURATION}><ArrowLeftToLine size={12} /> Start at playhead</button>
+            <button type="button" onClick={() => commitCaptionTiming(selectedCaption, selectedCaption.start, currentTime)} disabled={currentTime <= selectedCaption.start + MIN_CAPTION_DURATION}><ArrowRightToLine size={12} /> End at playhead</button>
+            <button type="button" onClick={() => commitCaptionTiming(selectedCaption, selectedCaption.start - 0.1, selectedCaption.end - 0.1)}>−0.1s</button>
+            <button type="button" onClick={() => commitCaptionTiming(selectedCaption, selectedCaption.start + 0.1, selectedCaption.end + 0.1)}>+0.1s</button>
+            <button type="button" onClick={() => onSeek(selectedCaption.start)}><Play size={11} /> Go to start</button>
+          </div>
+        </div>
+      )}
+
+      {selectedSegment && (
+        <div className="timeline-caption-editor">
+          <div className="timeline-caption-editor-heading">
+            <label>Video clip {segments.findIndex((item) => item.id === selectedSegment.id) + 1} <small>{(selectedSegment.end - selectedSegment.start).toFixed(2)}s kept</small></label>
+            <div>
+              <button type="button" onClick={splitAtPlayhead} disabled={currentTime <= selectedSegment.start + MIN_SEGMENT_DURATION || currentTime >= selectedSegment.end - MIN_SEGMENT_DURATION} aria-label="Split video at playhead" title="Split at playhead (S)"><Scissors size={13} /></button>
+              <button type="button" onClick={deleteSelection} disabled={segments.length <= 1} aria-label="Delete video clip" title={segments.length <= 1 ? "Keep at least one clip" : "Delete clip (Del)"}><Trash2 size={13} /></button>
+              <button type="button" onClick={() => onSelectionChange(null)} aria-label="Close clip editor"><X size={13} /></button>
+            </div>
+          </div>
+          <div className="timeline-time-fields">
+            <TimecodeField label="In" value={selectedSegment.start} onCommit={(value) => commitSegmentEdge(selectedSegment, "start", value)} />
+            <TimecodeField label="Out" value={selectedSegment.end} onCommit={(value) => commitSegmentEdge(selectedSegment, "end", value)} />
+          </div>
+          <div className="timeline-quick-actions">
+            <button type="button" onClick={() => commitSegmentEdge(selectedSegment, "start", currentTime)} disabled={currentTime >= selectedSegment.end - MIN_SEGMENT_DURATION}><ArrowLeftToLine size={12} /> Trim start to playhead</button>
+            <button type="button" onClick={() => commitSegmentEdge(selectedSegment, "end", currentTime)} disabled={currentTime <= selectedSegment.start + MIN_SEGMENT_DURATION}><ArrowRightToLine size={12} /> Trim end to playhead</button>
+            {hasCuts && (
+              <button type="button" onClick={() => {
+                onCheckpoint();
+                onSegmentsChange([{ id: createId(), start: 0, end: durationSeconds }]);
+                onSelectionChange(null);
+              }}>Reset all cuts</button>
+            )}
+          </div>
+          <p className="timeline-editor-hint">Split with <kbd>S</kbd>, then delete the parts you don’t want. Cut parts are skipped in preview and export.</p>
+        </div>
+      )}
+
+      {selectedVoiceClip && voiceoverTrack && (
+        <div className="timeline-caption-editor">
+          <div className="timeline-caption-editor-heading">
+            <label>Voiceover clip <small>{selectedVoiceClip.duration.toFixed(2)}s</small></label>
+            <div>
+              <button type="button" onClick={splitAtPlayhead} disabled={currentTime <= selectedVoiceClip.start + MIN_VOICE_CLIP_DURATION || currentTime >= selectedVoiceClip.start + selectedVoiceClip.duration - MIN_VOICE_CLIP_DURATION} aria-label="Split voiceover at playhead" title="Split at playhead (S)"><Scissors size={13} /></button>
+              <button type="button" onClick={deleteSelection} aria-label="Delete voiceover clip" title="Delete clip (Del)"><Trash2 size={13} /></button>
+              <button type="button" onClick={() => onSelectionChange(null)} aria-label="Close voiceover editor"><X size={13} /></button>
+            </div>
+          </div>
+          <div className="timeline-time-fields">
+            <TimecodeField label="Starts at" value={selectedVoiceClip.start} onCommit={(value) => commitVoiceStart(selectedVoiceClip, value)} />
+            <label className="timecode-field volume-field">
+              <span>Voiceover volume · {Math.round(voiceoverTrack.volume * 100)}%</span>
+              <input type="range" min={0} max={1} step={0.01} value={voiceoverTrack.volume} onChange={(event) => onVoiceVolumeChange(Number(event.target.value))} aria-label="Voiceover volume" />
             </label>
           </div>
+          <div className="timeline-quick-actions">
+            <button type="button" onClick={() => commitVoiceStart(selectedVoiceClip, currentTime)}><ArrowLeftToLine size={12} /> Move to playhead</button>
+          </div>
+          <p className="timeline-editor-hint">Drag the clip to move it, drag its edges to trim. Split with <kbd>S</kbd> and delete the parts you don’t need.</p>
         </div>
       )}
     </section>

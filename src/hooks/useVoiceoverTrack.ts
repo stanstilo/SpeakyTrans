@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { VoiceoverTrack } from "../types";
+import type { VoiceoverClip, VoiceoverTrack } from "../types";
+import { createId } from "../lib/timeline";
+import { resolveMediaDuration } from "../lib/renderEditedVideo";
 
 function getAudioMimeType(): string | undefined {
   if (typeof MediaRecorder === "undefined") return undefined;
@@ -59,12 +61,13 @@ export function useVoiceoverTrack() {
           return;
         }
         replaceTrack({
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          id: createId(),
           blob,
           previewUrl: URL.createObjectURL(blob),
           name: "Recorded voiceover",
-          start: timelineStartRef.current,
-          duration,
+          sourceDuration: duration,
+          volume: 1,
+          clips: [{ id: createId(), start: timelineStartRef.current, offset: 0, duration }],
         });
       };
       recorder.start(250);
@@ -96,21 +99,25 @@ export function useVoiceoverTrack() {
 
     const previewUrl = URL.createObjectURL(file);
     try {
-      const duration = await new Promise<number>((resolve, reject) => {
-        const audio = new Audio();
-        audio.preload = "metadata";
-        audio.onloadedmetadata = () => resolve(audio.duration);
+      const audio = new Audio();
+      audio.preload = "metadata";
+      await new Promise<void>((resolve, reject) => {
+        audio.onloadedmetadata = () => resolve();
         audio.onerror = () => reject(new Error("This audio file could not be opened."));
         audio.src = previewUrl;
       });
+      // Browser-recorded WebM/Opus reports Infinity until scanned to the end.
+      const duration = await resolveMediaDuration(audio);
+      audio.removeAttribute("src");
       if (!Number.isFinite(duration) || duration <= 0) throw new Error("This audio file has no playable duration.");
       replaceTrack({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        id: createId(),
         blob: file,
         previewUrl,
         name: file.name,
-        start: Math.max(0, start),
-        duration,
+        sourceDuration: duration,
+        volume: 1,
+        clips: [{ id: createId(), start: Math.max(0, start), offset: 0, duration }],
       });
     } catch (caught) {
       URL.revokeObjectURL(previewUrl);
@@ -124,9 +131,19 @@ export function useVoiceoverTrack() {
     setTrack(null);
   }, []);
 
-  const updateTrackStart = useCallback((start: number) => {
-    if (!Number.isFinite(start) || !trackRef.current) return;
-    const updated = { ...trackRef.current, start: Math.max(0, start) };
+  /** Replaces the clip layout (move, trim, split, delete). The audio stays loaded so edits can be undone. */
+  const setClips = useCallback((clips: VoiceoverClip[]) => {
+    const current = trackRef.current;
+    if (!current) return;
+    const updated = { ...current, clips: [...clips].sort((first, second) => first.start - second.start) };
+    trackRef.current = updated;
+    setTrack(updated);
+  }, []);
+
+  const setVolume = useCallback((volume: number) => {
+    const current = trackRef.current;
+    if (!current || !Number.isFinite(volume)) return;
+    const updated = { ...current, volume: Math.min(1, Math.max(0, volume)) };
     trackRef.current = updated;
     setTrack(updated);
   }, []);
@@ -137,5 +154,5 @@ export function useVoiceoverTrack() {
     if (trackRef.current) URL.revokeObjectURL(trackRef.current.previewUrl);
   }, []);
 
-  return { track, isRecording, error, setError, startRecording, stopRecording, uploadAudio, deleteTrack, updateTrackStart };
+  return { track, isRecording, error, setError, startRecording, stopRecording, uploadAudio, deleteTrack, setClips, setVolume };
 }

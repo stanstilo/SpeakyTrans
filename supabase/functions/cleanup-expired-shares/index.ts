@@ -1,0 +1,91 @@
+type ExpiredShare = {
+  id: string;
+  video_path: string;
+  thumbnail_path: string;
+};
+
+function jsonResponse(body: Record<string, unknown>, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+Deno.serve(async (request) => {
+  if (request.method !== "POST") {
+    return jsonResponse({ error: "Method not allowed." }, 405);
+  }
+
+  const expectedSecret = Deno.env.get("SPEAKYTRANS_CLEANUP_SECRET");
+  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  const projectUrl = Deno.env.get("SUPABASE_URL");
+  if (!expectedSecret || !serviceRoleKey || !projectUrl) {
+    console.error("Expired-share cleanup is missing required server configuration.");
+    return jsonResponse({ error: "Cleanup is not configured." }, 500);
+  }
+  if (request.headers.get("authorization") !== `Bearer ${expectedSecret}`) {
+    return jsonResponse({ error: "Unauthorized." }, 401);
+  }
+
+  const headers = {
+    apikey: serviceRoleKey,
+    authorization: `Bearer ${serviceRoleKey}`,
+  };
+  try {
+    let deleted = 0;
+    let remaining = false;
+    for (let batch = 0; batch < 10; batch += 1) {
+      const expiresBefore = new Date().toISOString();
+      const expiredUrl = new URL("/rest/v1/video_shares", projectUrl);
+      expiredUrl.searchParams.set("expires_at", `lt.${expiresBefore}`);
+      expiredUrl.searchParams.set("select", "id,video_path,thumbnail_path");
+      expiredUrl.searchParams.set("order", "expires_at.asc");
+      expiredUrl.searchParams.set("limit", "100");
+
+      const expiredResponse = await fetch(expiredUrl, { headers });
+      if (!expiredResponse.ok) {
+        console.error("Could not load expired share records:", await expiredResponse.text());
+        return jsonResponse({ error: "Could not load expired shares." }, 502);
+      }
+
+      const shares = await expiredResponse.json() as ExpiredShare[];
+      if (shares.length === 0) break;
+
+      const storageResponse = await fetch(
+        new URL("/storage/v1/object/speakytrans-shares", projectUrl),
+        {
+          method: "DELETE",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({
+            prefixes: shares.flatMap((share) => [share.video_path, share.thumbnail_path]),
+          }),
+        },
+      );
+      if (!storageResponse.ok) {
+        console.error("Could not remove expired share files:", await storageResponse.text());
+        return jsonResponse({ error: "Could not remove expired share files." }, 502);
+      }
+
+      const deleteUrl = new URL("/rest/v1/video_shares", projectUrl);
+      deleteUrl.searchParams.set("id", `in.(${shares.map((share) => share.id).join(",")})`);
+      deleteUrl.searchParams.set("expires_at", `lt.${new Date().toISOString()}`);
+      const metadataResponse = await fetch(deleteUrl, {
+        method: "DELETE",
+        headers: { ...headers, prefer: "return=minimal" },
+      });
+      if (!metadataResponse.ok) {
+        console.error("Could not remove expired share records:", await metadataResponse.text());
+        return jsonResponse({ error: "Files were removed, but expired share records could not be removed." }, 502);
+      }
+
+      deleted += shares.length;
+      remaining = shares.length === 100 && batch === 9;
+      if (shares.length < 100) break;
+    }
+
+    return jsonResponse({ deleted, remaining });
+  } catch (error) {
+    console.error("Expired-share cleanup failed:", error);
+    return jsonResponse({ error: "Expired-share cleanup failed." }, 500);
+  }
+});

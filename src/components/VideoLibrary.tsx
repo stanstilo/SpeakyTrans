@@ -1,12 +1,18 @@
 import { useState } from "react";
-import { Clapperboard, Download, Film, Trash2 } from "lucide-react";
+import { Clapperboard, Download, Film, Share2, Trash2 } from "lucide-react";
 import type { RecordedVideo } from "../types";
 
 type Props = {
   recordings: RecordedVideo[];
+  isRecordingsLoading: boolean;
+  recordingsLoadError: string;
+  recordingsSaveError: string;
+  onRetryLoadRecordings: () => void;
   isCaptureBusy: boolean;
   onOpenInStudio: (recordingId: string) => void;
   onExport: (recording: RecordedVideo) => void;
+  onShare: (recording: RecordedVideo) => void;
+  sharingRecordingId: string | null;
   onDelete: (recordingId: string) => void;
   onCreateRecording: () => void;
 };
@@ -27,6 +33,8 @@ type RecordingCardProps = {
   isCaptureBusy: boolean;
   onOpenInStudio: (recordingId: string) => void;
   onExport: (recording: RecordedVideo) => void;
+  onShare: (recording: RecordedVideo) => void;
+  sharingRecordingId: string | null;
   onDelete: (recordingId: string) => void;
 };
 
@@ -37,6 +45,8 @@ function RecordingCard({
   isCaptureBusy,
   onOpenInStudio,
   onExport,
+  onShare,
+  sharingRecordingId,
   onDelete,
 }: RecordingCardProps) {
   const [previewError, setPreviewError] = useState(false);
@@ -67,6 +77,9 @@ function RecordingCard({
         <button type="button" className="library-open-button" onClick={() => onOpenInStudio(recording.id)}>
           <Clapperboard size={14} /> Open in studio
         </button>
+        <button type="button" className="library-icon-button" onClick={() => onShare(recording)} disabled={sharingRecordingId !== null} aria-label={`Share recording ${total - index}`} aria-busy={sharingRecordingId === recording.id} title={sharingRecordingId === recording.id ? "Uploading video" : "Create a public share link"}>
+          <Share2 size={15} />
+        </button>
         <button type="button" className="library-icon-button" onClick={() => onExport(recording)} aria-label={`Export recording ${index + 1} as ${format}`} title={`Export ${format}`}>
           <Download size={15} />
         </button>
@@ -80,9 +93,15 @@ function RecordingCard({
 
 export function VideoLibrary({
   recordings,
+  isRecordingsLoading,
+  recordingsLoadError,
+  recordingsSaveError,
+  onRetryLoadRecordings,
   isCaptureBusy,
   onOpenInStudio,
   onExport,
+  onShare,
+  sharingRecordingId,
   onDelete,
   onCreateRecording,
 }: Props) {
@@ -92,14 +111,26 @@ export function VideoLibrary({
         <div>
           <div className="eyebrow page-eyebrow"><span className="eyebrow-mark"><Film size={12} /></span> YOUR CREATIONS</div>
           <h1 id="video-library-title" tabIndex={-1}>Your recordings</h1>
-          <p>Every clip is here when you’re ready to preview, export, or delete it.</p>
+          <p>Every clip is here when you’re ready to preview, share, export, or delete it.</p>
         </div>
         <div className="video-library-summary" aria-live="polite">
-          <span>{recordings.length}</span> {recordings.length === 1 ? "video" : "videos"} in this tab
+          <span>{recordings.length}</span> {recordings.length === 1 ? "video" : "videos"} saved locally
         </div>
       </header>
 
-      {recordings.length === 0 ? (
+      {recordingsSaveError && <p className="recording-storage-warning" role="alert">{recordingsSaveError}</p>}
+      {recordingsLoadError && (
+        <div className="recording-storage-error" role="alert">
+          <p>{recordingsLoadError}</p>
+          <button type="button" className="library-primary-button" onClick={onRetryLoadRecordings} disabled={isRecordingsLoading}>
+            {isRecordingsLoading ? "Loading…" : "Try again"}
+          </button>
+        </div>
+      )}
+      {isRecordingsLoading && recordings.length === 0 && !recordingsLoadError && (
+        <div className="route-empty-state recordings-loading-note" role="status">Loading saved videos…</div>
+      )}
+      {recordings.length === 0 && !isRecordingsLoading && !recordingsLoadError ? (
         <div className="video-library-empty">
           <span className="video-library-empty-icon"><Film size={21} /></span>
           <h2>No recordings yet</h2>
@@ -108,7 +139,7 @@ export function VideoLibrary({
             <Clapperboard size={15} /> Open studio
           </button>
         </div>
-      ) : (
+      ) : recordings.length > 0 ? (
         <div className="recording-grid" aria-label="Recorded videos">
           {recordings.map((recording, index) => {
             return (
@@ -120,12 +151,14 @@ export function VideoLibrary({
                 isCaptureBusy={isCaptureBusy}
                 onOpenInStudio={onOpenInStudio}
                 onExport={onExport}
+                onShare={onShare}
+                sharingRecordingId={sharingRecordingId}
                 onDelete={onDelete}
               />
             );
           })}
         </div>
-      )}
+      ) : null}
     </section>
   );
 }

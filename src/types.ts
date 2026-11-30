@@ -19,7 +19,27 @@ export type RecordedVideo = {
   captions?: Caption[];
   captionStyle?: CaptionStyle;
   videoFilter?: VideoFilter;
+  /** Length measured while recording; used when the browser can't report the file's duration. */
+  durationSeconds?: number;
+  /** What was recorded; screen recordings keep their own shape instead of the 9:16 camera frame. */
+  recordingSource?: "camera" | "screen" | "screen-camera";
+  orientation?: "portrait" | "landscape";
   createdAt: number;
+};
+
+/** A kept range of the source video, in source-time seconds. Gaps between segments are cut out of the export. */
+export type VideoSegment = {
+  id: string;
+  start: number;
+  end: number;
+};
+
+/** A piece of the voiceover audio placed on the timeline. `offset` is where the clip begins inside the audio file. */
+export type VoiceoverClip = {
+  id: string;
+  start: number;
+  offset: number;
+  duration: number;
 };
 
 export type VoiceoverTrack = {
@@ -27,8 +47,9 @@ export type VoiceoverTrack = {
   blob: Blob;
   previewUrl: string;
   name: string;
-  start: number;
-  duration: number;
+  sourceDuration: number;
+  volume: number;
+  clips: VoiceoverClip[];
 };
 
 export type SpeechRecognitionAlternative = {

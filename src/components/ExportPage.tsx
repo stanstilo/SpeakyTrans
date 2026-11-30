@@ -1,10 +1,12 @@
-import { ArrowDownToLine, FileText, Film, Subtitles, Video } from "lucide-react";
+import { ArrowDownToLine, FileText, Film, Share2, Subtitles, Video } from "lucide-react";
 import type { RecordedVideo } from "../types";
 
 type Props = {
   recordings: RecordedVideo[];
   captionCount: number;
   onExportVideo: (recording: RecordedVideo) => void;
+  onShareVideo: (recording: RecordedVideo) => void;
+  sharingRecordingId: string | null;
   onExportTranscript: () => void;
   onExportSubtitles: () => void;
 };
@@ -17,6 +19,8 @@ export function ExportPage({
   recordings,
   captionCount,
   onExportVideo,
+  onShareVideo,
+  sharingRecordingId,
   onExportTranscript,
   onExportSubtitles,
 }: Props) {
@@ -26,7 +30,8 @@ export function ExportPage({
         <div>
           <div className="eyebrow page-eyebrow"><span className="eyebrow-mark"><ArrowDownToLine size={12} /></span> YOUR FILES, YOUR CHOICE</div>
           <h1 id="export-page-title">Export your work</h1>
-          <p>Download a recorded video, transcript, or timed subtitles whenever you’re ready.</p>
+          <p>Download your files or create a public link to share a recording.</p>
+          <p className="share-privacy-note">Sharing uploads a copy to public video storage. Anyone with the link can watch it; revoke access from the share panel.</p>
         </div>
       </header>
 
@@ -81,6 +86,9 @@ export function ExportPage({
                     <h3>Recording {recordings.length - index}</h3>
                     <p>{date} · {format} · {Math.max(1, Math.round(recording.blob.size / 1024))} KB</p>
                   </div>
+                  <button type="button" className="route-secondary-action" onClick={() => onShareVideo(recording)} disabled={sharingRecordingId !== null} aria-label={`Share recording ${recordings.length - index}`} aria-busy={sharingRecordingId === recording.id}>
+                    <Share2 size={14} /> {sharingRecordingId === recording.id ? "Uploading…" : "Share"}
+                  </button>
                   <button type="button" className="route-primary-action" onClick={() => onExportVideo(recording)}>
                     <ArrowDownToLine size={14} /> Export {format}
                   </button>

@@ -9,8 +9,21 @@ import type {
   VideoFilter,
 } from "../types";
 import { getSupportedRecordingFormats, type VideoFormat } from "../lib/videoFormats";
+import { findCaptionAt, MIN_CAPTION_DURATION } from "../lib/timeline";
+import {
+  CaptureError, createFrameTicker, isScreenCaptureSupported, openCaptureSession, outputSize,
+  type CameraCorner, type CaptureSession, type RecordingSource, type VideoOrientation,
+} from "../lib/screenCapture";
+import {
+  deleteSavedRecording, loadSavedRecordings, revokeRecordingUrls, saveRecording,
+} from "../lib/recordingStorage";
 
 type CaptureState = "idle" | "starting" | "recording" | "stopping";
+type DeleteRecordingResult = { ok: true } | { ok: false; message: string };
+
+function describeStorageError(error: unknown) {
+  return error instanceof Error ? error.message : "The browser did not provide more details.";
+}
 
 function getRecognitionConstructor(): SpeechRecognitionConstructor | undefined {
   const browser = window as Window & {
@@ -23,6 +36,11 @@ function getRecognitionConstructor(): SpeechRecognitionConstructor | undefined {
 function elapsedSince(startedAt: number): number {
   return startedAt ? Math.max(0, (performance.now() - startedAt) / 1000) : 0;
 }
+
+/** Browser speech recognition reports the first interim word a little after it was spoken. */
+const RECOGNITION_ONSET_LATENCY = 0.35;
+/** How long a finished caption line stays visible after speech ends (unless the next line starts sooner). */
+const CAPTION_HOLD_SECONDS = 1.5;
 
 function estimateSpeechDuration(text: string): number {
   return Math.max(0.5, text.trim().split(/\s+/).length * 0.32);
@@ -38,6 +56,10 @@ export function useMediaStudio() {
   const elapsedTimer = useRef<number | null>(null);
   const recordingStartedAt = useRef(0);
   const recordingActive = useRef(false);
+  const recordedDuration = useRef(0);
+  const captureSessionRef = useRef<CaptureSession | null>(null);
+  const drawTickerStop = useRef<(() => void) | null>(null);
+  const stopRecordingRef = useRef<() => void>(() => undefined);
   const recognitionEnabled = useRef(false);
   const recognitionRestartTimer = useRef<number | null>(null);
   const recognitionRetryAttempt = useRef(0);
@@ -53,7 +75,10 @@ export function useMediaStudio() {
     ?? "webm";
 
   const [captureState, setCaptureState] = useState<CaptureState>("idle");
+  const [liveCaptionsEnabled, setLiveCaptionsEnabledState] = useState(recognitionSupported);
+  const liveCaptionsEnabledRef = useRef(recognitionSupported);
   const [caption, setCaption] = useState("");
+  const [interimCaption, setInterimCaption] = useState<Caption | null>(null);
   const [captions, setCaptions] = useState<Caption[]>([]);
   const [sourceLanguage, setSourceLanguage] = useState("en-US");
   const sourceLanguageRef = useRef(sourceLanguage);
@@ -63,7 +88,64 @@ export function useMediaStudio() {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [mediaError, setMediaError] = useState("");
   const [recordings, setRecordings] = useState<RecordedVideo[]>([]);
+  const [isRecordingsLoading, setIsRecordingsLoading] = useState(true);
+  const [recordingsLoadError, setRecordingsLoadError] = useState("");
+  const [recordingsSaveError, setRecordingsSaveError] = useState("");
+  const recordingsLoadGeneration = useRef(0);
   const [recordingFormat, setRecordingFormat] = useState<VideoFormat>(preferredFormat);
+  const [recordingSource, setRecordingSource] = useState<RecordingSource>("camera");
+  const [cameraCorner, setCameraCornerState] = useState<CameraCorner>("bottom-right");
+  const cameraCornerRef = useRef<CameraCorner>("bottom-right");
+  const [captureOrientation, setCaptureOrientation] = useState<VideoOrientation>("portrait");
+  const screenCaptureSupported = isScreenCaptureSupported();
+  const setCameraCorner = useCallback((corner: CameraCorner) => {
+    cameraCornerRef.current = corner;
+    setCameraCornerState(corner);
+  }, []);
+
+  const loadPersistedRecordings = useCallback(async () => {
+    const generation = ++recordingsLoadGeneration.current;
+    setIsRecordingsLoading(true);
+    setRecordingsLoadError("");
+    let restored: RecordedVideo[] = [];
+
+    try {
+      restored = await loadSavedRecordings();
+      if (generation !== recordingsLoadGeneration.current) {
+        restored.forEach(revokeRecordingUrls);
+        return;
+      }
+
+      const currentIds = new Set(recordingsRef.current.map((recording) => recording.id));
+      const newRecordings = restored.filter((recording) => {
+        if (currentIds.has(recording.id)) {
+          revokeRecordingUrls(recording);
+          return false;
+        }
+        return true;
+      });
+      const combined = [...newRecordings, ...recordingsRef.current]
+        .sort((first, second) => second.createdAt - first.createdAt);
+      recordingsRef.current = combined;
+      setRecordings(combined);
+      setMediaError((current) => current.startsWith("Could not restore saved videos:") ? "" : current);
+    } catch (error) {
+      if (generation === recordingsLoadGeneration.current) {
+        const message = `Could not restore saved videos: ${describeStorageError(error)}`;
+        setRecordingsLoadError(message);
+        setMediaError(message);
+      }
+    } finally {
+      if (generation === recordingsLoadGeneration.current) setIsRecordingsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPersistedRecordings();
+    return () => {
+      recordingsLoadGeneration.current += 1;
+    };
+  }, [loadPersistedRecordings]);
 
   const captionsRef = useRef(captions);
   const currentCaptionRef = useRef(caption);
@@ -75,18 +157,51 @@ export function useMediaStudio() {
   captionStyleRef.current = captionStyle;
   videoFilterRef.current = videoFilter;
 
-  const addCaption = useCallback((text: string, start: number, end: number) => {
+  const addCaption = useCallback((text: string, start: number, end: number): number | null => {
     const cleanText = text.trim();
-    if (!cleanText) return;
+    if (!cleanText || !Number.isFinite(start) || !Number.isFinite(end)) return null;
+    const id = Date.now() + Math.random();
+    const safeStart = Math.max(0, start);
     setCaptions((current) => [
       ...current,
-      { id: Date.now() + Math.random(), text: cleanText, start, end: Math.max(start + 0.25, end) },
+      { id, text: cleanText, start: safeStart, end: Math.max(safeStart + MIN_CAPTION_DURATION, end) },
     ]);
+    return id;
+  }, []);
+
+  /**
+   * Adds a finished live caption. Each line is held on screen for a moment after speech ends so it can be
+   * read (and doesn't vanish the instant the recognizer finalizes it); the hold is cut short when the
+   * next line begins, so lines never overlap.
+   */
+  const addRecognizedCaption = useCallback((text: string, start: number, end: number) => {
+    const cleanText = text.trim();
+    if (!cleanText) return;
+    setCaptions((current) => {
+      const ordered = [...current].sort((first, second) => first.start - second.start);
+      const previous = ordered[ordered.length - 1];
+      let safeStart = Math.max(0, start);
+      const updated = [...current];
+      if (previous && previous.end > safeStart) {
+        if (safeStart - previous.start >= MIN_CAPTION_DURATION) {
+          // Trim the previous line's on-screen hold so the new line starts on time.
+          const index = updated.findIndex((item) => item.id === previous.id);
+          updated[index] = { ...previous, end: safeStart };
+        } else {
+          safeStart = previous.end;
+        }
+      }
+      const spokenEnd = Math.max(end, safeStart + Math.min(estimateSpeechDuration(cleanText), 1));
+      updated.push({ id: Date.now() + Math.random(), text: cleanText, start: safeStart, end: spokenEnd + CAPTION_HOLD_SECONDS });
+      return updated;
+    });
   }, []);
 
   const stopDrawLoop = useCallback(() => {
     if (animationRef.current !== null) cancelAnimationFrame(animationRef.current);
     animationRef.current = null;
+    drawTickerStop.current?.();
+    drawTickerStop.current = null;
   }, []);
 
   const startRecognition = useCallback(() => {
@@ -121,6 +236,7 @@ export function useMediaStudio() {
       recognition.continuous = true;
       recognition.interimResults = true;
       recognition.onresult = (event: SpeechRecognitionEvent) => {
+        if (!recognitionEnabled.current) return;
         const interim: string[] = [];
         let interimStart: number | null = null;
         let interimEnd: number | null = null;
@@ -135,13 +251,13 @@ export function useMediaStudio() {
               finalizedResults.add(index);
               const end = resultUpdatedAt.get(index) ?? observedAt;
               const start = resultStartedAt.get(index) ?? Math.max(0, end - estimateSpeechDuration(text));
-              addCaption(text, start, end);
+              addRecognizedCaption(text, start, end);
               resultStartedAt.delete(index);
               resultUpdatedAt.delete(index);
               receivedFinal = true;
             }
           } else {
-            const start = resultStartedAt.get(index) ?? observedAt;
+            const start = resultStartedAt.get(index) ?? Math.max(0, observedAt - RECOGNITION_ONSET_LATENCY);
             resultStartedAt.set(index, start);
             if (index >= event.resultIndex || !resultUpdatedAt.has(index)) resultUpdatedAt.set(index, observedAt);
             interimStart = interimStart === null ? start : Math.min(interimStart, start);
@@ -153,7 +269,16 @@ export function useMediaStudio() {
         pendingRecognitionText.current = interim.join(" ").trim();
         pendingRecognitionStart.current = interimStart;
         pendingRecognitionEnd.current = interimEnd;
-        setCaption(pendingRecognitionText.current);
+        const interimText = pendingRecognitionText.current;
+        setCaption(interimText);
+        setInterimCaption(interimText && interimStart !== null
+          ? {
+              id: -1,
+              text: interimText,
+              start: interimStart,
+              end: Math.max(interimStart + MIN_CAPTION_DURATION, interimEnd ?? observedAt),
+            }
+          : null);
         if (receivedFinal || pendingRecognitionText.current) recognitionRetryAttempt.current = 0;
         if (recognitionErrorShown.current && (receivedFinal || pendingRecognitionText.current)) {
           recognitionErrorShown.current = false;
@@ -176,6 +301,8 @@ export function useMediaStudio() {
         recognitionErrorShown.current = true;
         if (message) {
           recognitionEnabled.current = false;
+          liveCaptionsEnabledRef.current = false;
+          setLiveCaptionsEnabledState(false);
           if (recognitionRestartTimer.current !== null) {
             window.clearTimeout(recognitionRestartTimer.current);
             recognitionRestartTimer.current = null;
@@ -188,11 +315,12 @@ export function useMediaStudio() {
         if (unfinishedText) {
           const end = pendingRecognitionEnd.current ?? elapsedSince(recordingStartedAt.current);
           const start = pendingRecognitionStart.current ?? Math.max(0, end - estimateSpeechDuration(unfinishedText));
-          addCaption(unfinishedText, start, end);
+          addRecognizedCaption(unfinishedText, start, end);
           pendingRecognitionText.current = "";
           pendingRecognitionStart.current = null;
           pendingRecognitionEnd.current = null;
           setCaption("");
+          setInterimCaption(null);
         }
         if (recordingActive.current && recognitionEnabled.current) scheduleRestart(startSession);
       };
@@ -209,24 +337,62 @@ export function useMediaStudio() {
     };
 
     startSession();
-  }, [addCaption]);
+  }, [addRecognizedCaption]);
 
-  const drawCaptionFrame = useCallback(() => {
+  const setLiveCaptionsEnabled = useCallback((enabled: boolean) => {
+    if (enabled && !recognitionSupported) {
+      setMediaError("Live captions are not supported in this browser. Try a recent version of Chrome or Edge.");
+      return;
+    }
+    liveCaptionsEnabledRef.current = enabled;
+    setLiveCaptionsEnabledState(enabled);
+    if (!recordingActive.current) return;
+
+    if (enabled) {
+      startRecognition();
+      return;
+    }
+
+    recognitionEnabled.current = false;
+    if (recognitionRestartTimer.current !== null) {
+      window.clearTimeout(recognitionRestartTimer.current);
+      recognitionRestartTimer.current = null;
+    }
+    const unfinishedText = pendingRecognitionText.current.trim();
+    if (unfinishedText) {
+      const end = pendingRecognitionEnd.current ?? elapsedSince(recordingStartedAt.current);
+      const start = pendingRecognitionStart.current ?? Math.max(0, end - estimateSpeechDuration(unfinishedText));
+      addRecognizedCaption(unfinishedText, start, end);
+    }
+    pendingRecognitionText.current = "";
+    pendingRecognitionStart.current = null;
+    pendingRecognitionEnd.current = null;
+    setCaption("");
+    setInterimCaption(null);
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    recognition?.stop();
+  }, [addRecognizedCaption, recognitionSupported, startRecognition]);
+
+  /** Builds the captioned output canvas: 720×1280 cover for camera, the source's own shape for screen recordings. */
+  const drawCaptionFrame = useCallback((keepSourceShape: boolean) => {
     const video = videoRef.current;
     const canvas = document.createElement("canvas");
     const context = canvas.getContext("2d");
     if (!context) throw new Error("This browser could not create a video export canvas.");
 
-    const width = 720;
-    const height = 1280;
+    const { width, height } = outputSize(video?.videoWidth ?? 0, video?.videoHeight ?? 0, keepSourceShape);
     canvas.width = width;
     canvas.height = height;
+    const landscape = width > height;
 
     const renderFrame = () => {
       context.fillStyle = "#19191c";
       context.fillRect(0, 0, width, height);
       if (video && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-        const scale = Math.max(width / video.videoWidth, height / video.videoHeight);
+        const scale = keepSourceShape
+          ? Math.min(width / video.videoWidth, height / video.videoHeight)
+          : Math.max(width / video.videoWidth, height / video.videoHeight);
         const drawnWidth = video.videoWidth * scale;
         const drawnHeight = video.videoHeight * scale;
         const filter = videoFilterRef.current;
@@ -242,22 +408,20 @@ export function useMediaStudio() {
       }
 
       const currentTime = elapsedSince(recordingStartedAt.current);
-      let activeCaption: Caption | undefined;
-      captionsRef.current.forEach((item) => {
-        if (currentTime >= item.start && currentTime <= item.end) activeCaption = item;
-      });
+      const activeCaption = findCaptionAt(captionsRef.current, currentTime);
       const translationOverlay = captionTranslationOverlayRef.current;
       const text = translationOverlay.enabled
         ? translationOverlay.text
         : currentCaptionRef.current || activeCaption?.text || "";
       if (!text.trim()) return;
-      const scaleFactor = width / 1280;
+      const shortSide = Math.min(width, height);
+      const scaleFactor = shortSide / 1280;
       const style = captionStyleRef.current;
-      const fontSize = Math.max(20, Math.round(width * 0.044));
+      const fontSize = Math.max(20, Math.round(shortSide * 0.044));
       context.textAlign = "center";
       context.textBaseline = "middle";
       context.font = `700 ${fontSize}px Arial, sans-serif`;
-      const maxWidth = width * 0.82;
+      const maxWidth = width * (landscape ? 0.7 : 0.82);
       const words = text.split(/\s+/);
       const lines: string[] = [];
       let line = "";
@@ -273,7 +437,7 @@ export function useMediaStudio() {
       const boxWidth = Math.min(maxWidth + 44 * scaleFactor, width - 32);
       const boxHeight = lines.length * lineHeight + 24 * scaleFactor;
       const boxX = (width - boxWidth) / 2;
-      const boxY = height * 0.78 - boxHeight / 2;
+      const boxY = height * (landscape ? 0.85 : 0.78) - boxHeight / 2;
 
       if (style !== "minimal") {
         context.fillStyle = style === "highlight" ? "#b8a4ff" : "rgba(12, 12, 14, .78)";
@@ -302,10 +466,17 @@ export function useMediaStudio() {
 
     let composedStream: MediaStream | null = null;
     let sourceStream: MediaStream | null = null;
+    const source = recordingSource;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      const session = await openCaptureSession(source, () => cameraCornerRef.current);
+      captureSessionRef.current = session;
+      const stream = session.stream;
       sourceStream = stream;
       streamRef.current = stream;
+      setCaptureOrientation(session.orientation);
+      if (session.warning) setMediaError(session.warning);
+      // Ending the share from the browser's own "Stop sharing" bar finishes the recording.
+      session.screenTrack?.addEventListener("ended", () => stopRecordingRef.current(), { once: true });
       const sourceChunks: BlobPart[] = [];
       let resolveSourceRecording: (blob: Blob) => void = () => undefined;
       const sourceRecording = new Promise<Blob>((resolve) => {
@@ -316,24 +487,20 @@ export function useMediaStudio() {
       sourceRecorder.ondataavailable = (event) => {
         if (event.data.size) sourceChunks.push(event.data);
       };
-      sourceRecorder.onerror = () => setMediaError("The browser could not preserve the clean camera source for editing.");
+      sourceRecorder.onerror = () => setMediaError("The browser could not preserve the clean source video for editing.");
       sourceRecorder.onstop = () => {
         resolveSourceRecording(new Blob(sourceChunks, { type: sourceRecorder.mimeType || format.mimeType }));
         sourceRecorderRef.current = null;
       };
-      sourceRecorder.start(500);
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
       }
 
-      const { canvas, renderFrame } = drawCaptionFrame();
+      const { canvas, renderFrame } = drawCaptionFrame(source !== "camera");
       renderFrame();
-      const loop = () => {
-        renderFrame();
-        animationRef.current = requestAnimationFrame(loop);
-      };
-      animationRef.current = requestAnimationFrame(loop);
+      // A worker-driven ticker keeps drawing while you're in another tab or window.
+      drawTickerStop.current = createFrameTicker(30, renderFrame);
 
       const outputStream = canvas.captureStream(30);
       composedStream = outputStream;
@@ -361,10 +528,21 @@ export function useMediaStudio() {
             captions: [...captionsRef.current],
             captionStyle: captionStyleRef.current,
             videoFilter: videoFilterRef.current,
+            durationSeconds: recordedDuration.current,
+            recordingSource: source,
+            orientation: source === "camera" ? "portrait" : session.orientation,
             createdAt: Date.now(),
           };
           recordingsRef.current = [savedRecording, ...recordingsRef.current];
           setRecordings(recordingsRef.current);
+          try {
+            await saveRecording(savedRecording);
+            setRecordingsSaveError("");
+          } catch (error) {
+            const message = `This recording is available for this tab, but could not be saved for future visits: ${describeStorageError(error)}`;
+            setRecordingsSaveError(message);
+            setMediaError(message);
+          }
         } else {
           setMediaError("The browser produced an empty recording. Try another format or browser.");
         }
@@ -373,23 +551,28 @@ export function useMediaStudio() {
         setCaption("");
       };
 
-      recordingStartedAt.current = performance.now();
+      // Start both recorders and the caption clock together so caption times match the editable source video.
+      sourceRecorder.start(500);
       recorder.start(500);
+      recordingStartedAt.current = performance.now();
       recordingActive.current = true;
       pendingRecognitionText.current = "";
       pendingRecognitionStart.current = null;
       pendingRecognitionEnd.current = null;
       setCaptions([]);
       setCaption("");
+      setInterimCaption(null);
       setElapsedSeconds(0);
       setCaptureState("recording");
-      startRecognition();
+      if (liveCaptionsEnabledRef.current) startRecognition();
       if (elapsedTimer.current !== null) window.clearInterval(elapsedTimer.current);
       elapsedTimer.current = window.setInterval(() => {
         if (recordingActive.current) setElapsedSeconds(elapsedSince(recordingStartedAt.current));
       }, 100);
     } catch (error) {
       stopDrawLoop();
+      captureSessionRef.current?.stop();
+      captureSessionRef.current = null;
       composedStream?.getTracks().forEach((track) => track.stop());
       if (sourceRecorderRef.current?.state === "recording") sourceRecorderRef.current.stop();
       streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -405,18 +588,21 @@ export function useMediaStudio() {
         elapsedTimer.current = null;
       }
       setMediaError(
-        error instanceof Error
+        error instanceof CaptureError
+          ? error.message
+          : error instanceof Error
           ? error.name === "NotAllowedError"
             ? "Camera or microphone permission was denied. Allow access in your browser and try again."
             : `Could not start recording: ${error.message}`
           : "Could not start recording.",
       );
     }
-  }, [drawCaptionFrame, recordingFormat, startRecognition, stopDrawLoop]);
+  }, [drawCaptionFrame, recordingFormat, recordingSource, startRecognition, stopDrawLoop]);
 
   const stopRecording = useCallback(() => {
     recordingActive.current = false;
-    setElapsedSeconds(elapsedSince(recordingStartedAt.current));
+    recordedDuration.current = elapsedSince(recordingStartedAt.current);
+    setElapsedSeconds(recordedDuration.current);
     if (elapsedTimer.current !== null) {
       window.clearInterval(elapsedTimer.current);
       elapsedTimer.current = null;
@@ -437,7 +623,11 @@ export function useMediaStudio() {
     if (sourceRecorderRef.current?.state === "recording") sourceRecorderRef.current.stop();
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
+    // Releases the screen share, camera, microphone, audio mixer and compositor.
+    captureSessionRef.current?.stop();
+    captureSessionRef.current = null;
   }, []);
+  stopRecordingRef.current = stopRecording;
 
   const updateCaptionText = useCallback((id: number, text: string) => {
     setCaptions((current) => current.map((item) => (
@@ -454,7 +644,7 @@ export function useMediaStudio() {
   const updateCaptionTiming = useCallback((id: number, start: number, end: number) => {
     if (!Number.isFinite(start) || !Number.isFinite(end)) return;
     const safeStart = Math.max(0, start);
-    const safeEnd = Math.max(safeStart + 0.25, end);
+    const safeEnd = Math.max(safeStart + MIN_CAPTION_DURATION, end);
     setCaptions((current) => current.map((item) => (
       item.id === id ? { ...item, start: safeStart, end: safeEnd } : item
     )));
@@ -463,21 +653,21 @@ export function useMediaStudio() {
   const splitCaption = useCallback((id: number, at: number) => {
     const target = captionsRef.current.find((item) => item.id === id);
     if (!target || at <= target.start || at >= target.end) return;
-    const words = target.text.trim().split(/\s+/);
-    if (words.length < 2) {
-      setMediaError("Add at least two words before splitting a caption.");
-      return;
-    }
+    if (at - target.start < 0.05 || target.end - at < 0.05) return;
+    const words = target.text.trim().split(/\s+/).filter(Boolean);
     const fraction = (at - target.start) / (target.end - target.start);
     const splitAt = Math.max(1, Math.min(words.length - 1, Math.round(words.length * fraction)));
-    const firstText = words.slice(0, splitAt).join(" ");
-    const secondText = words.slice(splitAt).join(" ");
+    // Single-word captions are duplicated on both sides of the cut, like a text clip split.
+    const firstText = words.length < 2 ? target.text : words.slice(0, splitAt).join(" ");
+    const secondText = words.length < 2 ? target.text : words.slice(splitAt).join(" ");
+    const secondId = Date.now() + Math.random();
     setCaptions((current) => current.flatMap((item) => item.id === id
       ? [
           { ...item, text: firstText, end: at, translation: undefined, translationLanguage: undefined },
-          { id: Date.now() + Math.random(), text: secondText, start: at, end: target.end },
+          { id: secondId, text: secondText, start: at, end: target.end },
         ]
       : [item]));
+    return secondId;
   }, []);
 
   const updateCaptionTranslation = useCallback((id: number, translation: string, language: string) => {
@@ -498,20 +688,28 @@ export function useMediaStudio() {
     setCaptions((current) => current.filter((item) => item.id !== id));
   }, []);
 
-  const deleteRecording = useCallback((recordingId: string) => {
+  const deleteRecording = useCallback(async (recordingId: string): Promise<DeleteRecordingResult> => {
     if (captureState !== "idle") {
-      setMediaError("Stop recording before deleting the saved video.");
-      return;
+      const message = "Stop recording before deleting the saved video.";
+      setMediaError(message);
+      return { ok: false, message };
     }
     const recording = recordingsRef.current.find((item) => item.id === recordingId);
-    if (!recording) return;
-    window.setTimeout(() => URL.revokeObjectURL(recording.previewUrl), 0);
-    if (recording.sourcePreviewUrl) {
-      const sourcePreviewUrl = recording.sourcePreviewUrl;
-      window.setTimeout(() => URL.revokeObjectURL(sourcePreviewUrl), 0);
+    if (!recording) return { ok: false, message: "This recording is no longer available." };
+    try {
+      await deleteSavedRecording(recordingId);
+    } catch (error) {
+      const message = `Could not delete the saved recording: ${describeStorageError(error)}`;
+      setRecordingsSaveError(message);
+      setMediaError(message);
+      return { ok: false, message };
     }
+    window.setTimeout(() => revokeRecordingUrls(recording), 0);
     recordingsRef.current = recordingsRef.current.filter((item) => item.id !== recordingId);
     setRecordings(recordingsRef.current);
+    setRecordingsSaveError("");
+    setMediaError((current) => current.startsWith("Could not delete the saved recording:") ? "" : current);
+    return { ok: true };
   }, [captureState]);
 
   useEffect(
@@ -541,6 +739,7 @@ export function useMediaStudio() {
       });
       recordingsRef.current = [];
       streamRef.current?.getTracks().forEach((track) => track.stop());
+      captureSessionRef.current?.stop();
       stopDrawLoop();
     },
     [stopDrawLoop],
@@ -551,6 +750,7 @@ export function useMediaStudio() {
     captureState,
     captions,
     caption,
+    interimCaption,
     sourceLanguage,
     setSourceLanguage: (language: string) => {
       setSourceLanguage(language);
@@ -565,8 +765,20 @@ export function useMediaStudio() {
     mediaError,
     setMediaError,
     recordings,
+    isRecordingsLoading,
+    recordingsLoadError,
+    recordingsSaveError,
+    loadPersistedRecordings,
     recordingFormat,
+    liveCaptionsEnabled,
+    setLiveCaptionsEnabled,
     setRecordingFormat,
+    recordingSource,
+    setRecordingSource,
+    cameraCorner,
+    setCameraCorner,
+    captureOrientation,
+    screenCaptureSupported,
     availableRecordingFormats,
     recognitionSupported,
     startRecording,

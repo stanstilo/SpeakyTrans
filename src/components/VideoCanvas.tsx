@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Aperture, Captions, Maximize2, Mic2, Pause, Play, Shrink, Upload } from "lucide-react";
 import type { CaptionStyle, VideoFilter } from "../types";
 import type { TemplatePreset } from "../lib/templates";
+import { resolveMediaDuration } from "../lib/renderEditedVideo";
 
 type Props = {
   videoRef: React.RefObject<HTMLVideoElement>;
@@ -12,14 +13,15 @@ type Props = {
   template: TemplatePreset | null;
   captionStyle: CaptionStyle;
   videoFilter: VideoFilter;
-  trimStart: number;
-  trimEnd: number;
+  volume: number;
+  orientation: "portrait" | "landscape";
   isCapturing: boolean;
   isRecording: boolean;
   showCaptionOverlay: boolean;
   onTimeChange: (seconds: number) => void;
   onDurationChange: (seconds: number) => void;
   onPlaybackChange: (isPlaying: boolean) => void;
+  onTogglePlayback: () => void;
   onUpload: (file: File) => void;
   onError: (message: string) => void;
 };
@@ -33,14 +35,15 @@ export function VideoCanvas({
   template,
   captionStyle,
   videoFilter,
-  trimStart,
-  trimEnd,
+  volume,
+  orientation,
   isCapturing,
   isRecording,
   showCaptionOverlay,
   onTimeChange,
   onDurationChange,
   onPlaybackChange,
+  onTogglePlayback,
   onUpload,
   onError,
 }: Props) {
@@ -48,6 +51,11 @@ export function VideoCanvas({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
+  const resolvingDuration = useRef(false);
+
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.volume = Math.min(1, Math.max(0, volume));
+  }, [videoRef, volume, mediaUrl]);
 
   useEffect(() => {
     const updateFullscreen = () => setIsFullscreen(document.fullscreenElement === frameRef.current);
@@ -69,28 +77,6 @@ export function VideoCanvas({
     onDurationChange(0);
   }, [mediaUrl, onDurationChange, onPlaybackChange, onTimeChange, videoRef]);
 
-  async function togglePlayback() {
-    const video = videoRef.current;
-    if (!video) return;
-    if (video.paused) {
-      try {
-        if (video.ended || video.currentTime < trimStart || video.currentTime >= trimEnd) {
-          video.currentTime = trimStart;
-        }
-        await video.play();
-        setPlaying(true);
-        onPlaybackChange(true);
-      } catch (error) {
-        setPlaying(false);
-        onError(error instanceof Error ? `Could not play this video: ${error.message}` : "Could not play this video.");
-      }
-    } else {
-      video.pause();
-      setPlaying(false);
-      onPlaybackChange(false);
-    }
-  }
-
   async function toggleFullscreen() {
     try {
       if (document.fullscreenElement) await document.exitFullscreen();
@@ -108,11 +94,7 @@ export function VideoCanvas({
   const filterClass = `filter-${videoFilter}`;
 
   function handleTimeUpdate(video: HTMLVideoElement) {
-    onTimeChange(video.currentTime);
-    if (!isCapturing && playing && trimEnd > trimStart && video.currentTime >= trimEnd) {
-      video.pause();
-      video.currentTime = trimEnd;
-    }
+    if (!resolvingDuration.current) onTimeChange(video.currentTime);
   }
 
   return (
@@ -147,7 +129,7 @@ export function VideoCanvas({
 
       <div className="preview-stage">
         <div className="stage-glow" aria-hidden="true" />
-        <div ref={frameRef} className={`video-frame ${filterClass}`} data-style={captionStyle} data-template={template?.id}>
+        <div ref={frameRef} className={`video-frame ${filterClass}`} data-style={captionStyle} data-template={template?.id} data-orientation={orientation}>
           <video
             ref={videoRef}
             className={`preview-video${mediaUrl || isCapturing ? " visible" : ""}`}
@@ -170,6 +152,15 @@ export function VideoCanvas({
               const video = event.currentTarget;
               onTimeChange(video.currentTime);
               if (Number.isFinite(video.duration)) onDurationChange(video.duration);
+              else if (mediaUrl && !isCapturing) {
+                // Browser-recorded WebM has no duration until scanned; resolve it so trim/cut/export work.
+                resolvingDuration.current = true;
+                void resolveMediaDuration(video).then((duration) => {
+                  resolvingDuration.current = false;
+                  if (duration > 0) onDurationChange(duration);
+                  onTimeChange(0);
+                });
+              }
             }}
             onDurationChange={(event) => {
               const duration = event.currentTarget.duration;
@@ -193,7 +184,7 @@ export function VideoCanvas({
           {!isCapturing && !mediaUrl && <span className="sample-label"><Aperture size={12} /> Sample preview</span>}
           {showCaptionOverlay && previewText && <div className={`caption-overlay caption-${captionStyle}`} aria-live="polite">{previewText}</div>}
           {mediaUrl && !isCapturing && (
-            <button type="button" className="video-play-button" onClick={togglePlayback} aria-label={playing ? "Pause video" : "Play video"}>
+            <button type="button" className="video-play-button" onClick={onTogglePlayback} aria-label={playing ? "Pause video" : "Play video"}>
               {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
             </button>
           )}
@@ -202,7 +193,9 @@ export function VideoCanvas({
       </div>
 
       <div className="preview-footer">
-        <div className="preview-footer-left"><span className="resolution-badge">9:16</span><span>Vertical · 720 × 1280</span></div>
+        <div className="preview-footer-left">{orientation === "landscape"
+          ? <><span className="resolution-badge">16:9</span><span>Screen · original shape</span></>
+          : <><span className="resolution-badge">9:16</span><span>Vertical · 720 × 1280</span></>}</div>
         <span className="preview-footer-right">{isRecording ? "Captions appear as you speak" : template ? `Ready to record · ${template.name}` : "Ready to create"}</span>
       </div>
     </section>
