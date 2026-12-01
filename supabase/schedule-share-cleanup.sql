@@ -4,7 +4,7 @@ where jobname = 'speakytrans-expired-share-cleanup';
 
 select cron.schedule(
   'speakytrans-expired-share-cleanup',
-  '*/15 * * * *',
+  '*/60 * * * *',
   $cron$
     select net.http_post(
       url := (

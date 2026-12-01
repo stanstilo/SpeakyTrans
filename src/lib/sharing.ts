@@ -1,7 +1,6 @@
-import { Upload } from "tus-js-client";
 import type { RecordedVideo } from "../types";
 import { createVideoThumbnail } from "./videoThumbnail";
-import { SHARE_BUCKET, supabase } from "./supabase";
+import { supabase } from "./supabase";
 
 export type HostedVideoLink = {
   id: string;
@@ -13,15 +12,24 @@ export type HostedVideoLink = {
   expiresAt: string;
 };
 
-export const MAX_SHARE_FILE_SIZE = 250 * 1024 * 1024;
+type MultipartUpload = {
+  uploadId: string;
+};
 
-function getStorageUploadEndpoint(projectUrl: string) {
-  const url = new URL(projectUrl);
-  const projectRef = /^([a-z0-9]+)\.supabase\.co$/i.exec(url.hostname)?.[1];
-  const storageOrigin = projectRef
-    ? `${url.protocol}//${projectRef}.storage.supabase.co`
-    : url.origin;
-  return `${storageOrigin}/storage/v1/upload/resumable`;
+type UploadedPart = {
+  partNumber: number;
+  etag: string;
+};
+
+export const MAX_SHARE_FILE_SIZE = 250 * 1024 * 1024;
+const UPLOAD_PART_SIZE = 8 * 1024 * 1024;
+
+function getWorkerUrl(path: string) {
+  const workerUrl = import.meta.env.VITE_R2_WORKER_URL?.trim();
+  if (!workerUrl) {
+    throw new Error("R2 sharing is not configured. Set VITE_R2_WORKER_URL to your Cloudflare Worker URL.");
+  }
+  return new URL(path, `${workerUrl.replace(/\/+$/, "")}/`);
 }
 
 function getVideoFormat(recording: RecordedVideo) {
@@ -48,37 +56,80 @@ async function getUploadSession() {
   return data.session;
 }
 
-function uploadWithProgress(
-  file: File,
+async function workerRequest(path: string, accessToken: string, init: RequestInit = {}) {
+  const headers = new Headers(init.headers);
+  headers.set("authorization", `Bearer ${accessToken}`);
+  const url = getWorkerUrl(path);
+  let response: Response;
+  try {
+    response = await fetch(url, { ...init, headers });
+  } catch {
+    throw new Error(`Could not reach the media server (${url.host}). Your network may be blocking it, or the app's origin isn't allowed by the Worker.`);
+  }
+  if (!response.ok) {
+    let message = `Media service returned ${response.status}.`;
+    const text = await response.text();
+    try {
+      const body = JSON.parse(text) as { error?: string };
+      if (body.error) message = body.error;
+    } catch {
+      if (text) message = text;
+    }
+    throw new Error(message);
+  }
+  return response;
+}
+
+async function workerJson<T>(path: string, accessToken: string, init: RequestInit = {}) {
+  const response = await workerRequest(path, accessToken, init);
+  return await response.json() as T;
+}
+
+function uploadPartWithProgress(
   path: string,
   accessToken: string,
-  projectUrl: string,
-  anonKey: string,
-  onProgress: (progress: number) => void,
-) {
-  return new Promise<void>((resolve, reject) => {
-    const upload = new Upload(file, {
-      endpoint: getStorageUploadEndpoint(projectUrl),
-      headers: {
-        apikey: anonKey,
-        authorization: `Bearer ${accessToken}`,
-      },
-      metadata: {
-        bucketName: SHARE_BUCKET,
-        objectName: path,
-        contentType: file.type,
-        cacheControl: "3600",
-      },
-      chunkSize: 6 * 1024 * 1024,
-      retryDelays: [0, 3000, 5000, 10000, 20000],
-      uploadDataDuringCreation: true,
-      removeFingerprintOnSuccess: true,
-      onProgress: (uploaded, total) => onProgress(total > 0 ? Math.round((uploaded / total) * 100) : 0),
-      onError: (error) => reject(new Error(`Video upload failed: ${error.message}`)),
-      onSuccess: () => resolve(),
-    });
+  part: Blob,
+  onProgress: (loaded: number) => void,
+): Promise<UploadedPart> {
+  return new Promise((resolve, reject) => {
+    let url: URL;
+    try {
+      url = getWorkerUrl(path);
+    } catch (error) {
+      reject(error);
+      return;
+    }
 
-    upload.start();
+    const request = new XMLHttpRequest();
+    request.open("PUT", url);
+    request.setRequestHeader("authorization", `Bearer ${accessToken}`);
+    request.setRequestHeader("content-type", "application/octet-stream");
+    request.timeout = 120000;
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(event.loaded);
+    };
+    request.onerror = () => reject(new Error("The video part could not be uploaded. Check your connection and retry."));
+    request.ontimeout = () => reject(new Error("Uploading this video part timed out. Please try again."));
+    request.onload = () => {
+      if (request.status < 200 || request.status >= 300) {
+        let message = `Video upload failed with status ${request.status}.`;
+        try {
+          const body = JSON.parse(request.responseText) as { error?: string };
+          if (body.error) message = body.error;
+        } catch {
+          if (request.responseText) message = request.responseText;
+        }
+        reject(new Error(message));
+        return;
+      }
+
+      try {
+        resolve(JSON.parse(request.responseText) as UploadedPart);
+      } catch {
+        reject(new Error("The media service returned an invalid upload response."));
+      }
+    };
+    request.send(part);
   });
 }
 
@@ -95,28 +146,25 @@ export async function uploadRecordingForSharing(
     throw new Error("Share videos must be 250 MiB or smaller. Export a smaller file and try again.");
   }
 
-  const { mimeType, extension } = getVideoFormat(recording);
+  getWorkerUrl("/");
+  const projectUrl = import.meta.env.VITE_SUPABASE_URL?.trim();
+  if (!projectUrl) throw new Error("Hosted sharing is not configured. Set VITE_SUPABASE_URL.");
+  const { mimeType } = getVideoFormat(recording);
   const session = await getUploadSession();
   const shareId = crypto.randomUUID();
-  const fileName = `${shareId}.${extension}`;
-  const path = `${session.user.id}/${fileName}`;
-  const thumbnailPath = `${session.user.id}/${shareId}.jpg`;
-  const file = new File([recording.blob], fileName, { type: mimeType });
+  const file = new File([recording.blob], `${shareId}.${mimeType === "video/mp4" ? "mp4" : "webm"}`, { type: mimeType });
   const thumbnail = await createVideoThumbnail(recording.blob);
-  const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim();
-  const projectUrl = import.meta.env.VITE_SUPABASE_URL?.trim();
-
-  if (!anonKey || !projectUrl) {
-    throw new Error("Hosted sharing is not configured. Add the Supabase URL and anon key to your environment.");
-  }
-
-  const storage = supabase.storage.from(SHARE_BUCKET);
   const shareUrl = new URL("/functions/v1/share", projectUrl);
   shareUrl.searchParams.set("id", shareId);
+
   let shareCreated = false;
-  let reservedVideoPath = path;
-  let reservedThumbnailPath = thumbnailPath;
+  let reservationAttempted = false;
+  let videoCompleted = false;
+  let uploadId: string | null = null;
+  let videoPath = "";
+  let thumbnailPath = "";
   try {
+    reservationAttempted = true;
     const { data: reservations, error: reservationError } = await supabase.rpc("reserve_video_share", {
       p_id: shareId,
       p_title: title,
@@ -127,41 +175,89 @@ export async function uploadRecordingForSharing(
     const share = reservations?.[0];
     if (!share) throw new Error("Could not reserve a public share link. Please try again.");
     shareCreated = true;
-    reservedVideoPath = share.video_path;
-    reservedThumbnailPath = share.thumbnail_path;
+    videoPath = share.video_path;
+    thumbnailPath = share.thumbnail_path;
 
-    await uploadWithProgress(file, reservedVideoPath, session.access_token, projectUrl, anonKey, onProgress);
-
-    const { error: thumbnailError } = await storage.upload(reservedThumbnailPath, thumbnail, {
-      cacheControl: "3600",
-      contentType: "image/jpeg",
-      upsert: false,
+    const upload = await workerJson<MultipartUpload>(`/api/shares/${shareId}/video/multipart`, session.access_token, {
+      method: "POST",
     });
-    if (thumbnailError) throw new Error(`Social preview upload failed: ${thumbnailError.message}`);
+    uploadId = upload.uploadId;
+    const parts: UploadedPart[] = [];
 
-    const videoUrl = storage.getPublicUrl(reservedVideoPath).data.publicUrl;
-    const thumbnailUrl = storage.getPublicUrl(reservedThumbnailPath).data.publicUrl;
+    for (let offset = 0, partNumber = 1; offset < file.size; offset += UPLOAD_PART_SIZE, partNumber += 1) {
+      const part = file.slice(offset, Math.min(offset + UPLOAD_PART_SIZE, file.size));
+      const uploaded = await uploadPartWithProgress(
+        `/api/shares/${shareId}/video/part?uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`,
+        session.access_token,
+        part,
+        (loaded) => onProgress(Math.round(((offset + loaded) / file.size) * 96)),
+      );
+      parts.push(uploaded);
+      onProgress(Math.round((Math.min(offset + part.size, file.size) / file.size) * 96));
+    }
+
+    await workerJson(`/api/shares/${shareId}/video/complete?uploadId=${encodeURIComponent(uploadId)}`, session.access_token, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ parts }),
+    });
+    videoCompleted = true;
+
+    await workerRequest(`/api/shares/${shareId}/thumbnail`, session.access_token, {
+      method: "PUT",
+      headers: { "content-type": "image/jpeg" },
+      body: thumbnail,
+    });
+    onProgress(100);
+
+    const workerUrl = getWorkerUrl("/");
+    const videoUrl = new URL(`/media/${shareId}/video`, workerUrl).toString();
+    const thumbnailUrl = new URL(`/media/${shareId}/thumbnail`, workerUrl).toString();
     return {
       id: share.id,
-      path: reservedVideoPath,
-      thumbnailPath: reservedThumbnailPath,
+      path: videoPath,
+      thumbnailPath,
       videoUrl,
       thumbnailUrl,
       url: shareUrl.toString(),
       expiresAt: share.expires_at,
     };
   } catch (error) {
-    const { error: storageCleanupError } = await storage.remove([reservedVideoPath, reservedThumbnailPath]);
-    const { error: metadataCleanupError } = shareCreated && !storageCleanupError
-      ? await supabase.from("video_shares").delete().eq("id", shareId)
-      : { error: null };
-    if (storageCleanupError || metadataCleanupError) {
+    const cleanupErrors: string[] = [];
+    const unreachable = error instanceof Error && error.message.startsWith("Could not reach the media server");
+    if (unreachable) {
+      // Nothing reached R2; just drop the reserved share record.
+      await supabase.from("video_shares").delete().eq("id", shareId);
+      throw error;
+    }
+    if (uploadId && !videoCompleted) {
+      try {
+        await workerRequest(
+          `/api/shares/${shareId}/video/abort?uploadId=${encodeURIComponent(uploadId)}`,
+          session.access_token,
+          { method: "DELETE" },
+        );
+      } catch (cleanupError) {
+        cleanupErrors.push(`multipart upload: ${cleanupError instanceof Error ? cleanupError.message : "could not abort"}`);
+      }
+    }
+
+    if (shareCreated) {
+      try {
+        await workerRequest(`/api/shares/${shareId}/assets`, session.access_token, { method: "DELETE" });
+        const { error: metadataError } = await supabase.from("video_shares").delete().eq("id", shareId);
+        if (metadataError) cleanupErrors.push(`share record: ${metadataError.message}`);
+      } catch (cleanupError) {
+        cleanupErrors.push(`R2 files: ${cleanupError instanceof Error ? cleanupError.message : "could not remove"}`);
+      }
+    } else if (reservationAttempted) {
+      const { error: reservationCleanupError } = await supabase.from("video_shares").delete().eq("id", shareId);
+      if (reservationCleanupError) cleanupErrors.push(`share reservation: ${reservationCleanupError.message}`);
+    }
+
+    if (cleanupErrors.length > 0) {
       const message = error instanceof Error ? error.message : "The share link could not be created.";
-      const cleanupErrors = [
-        storageCleanupError && `files: ${storageCleanupError.message}; the share reservation was retained for scheduled cleanup`,
-        metadataCleanupError && `share record: ${metadataCleanupError.message}`,
-      ].filter(Boolean).join("; ");
-      throw new Error(`${message} Temporary share data could not be fully cleaned up (${cleanupErrors}).`);
+      throw new Error(`${message} Cleanup did not finish (${cleanupErrors.join("; ")}); expired media is removed by scheduled cleanup.`);
     }
     throw error;
   }
@@ -169,8 +265,15 @@ export async function uploadRecordingForSharing(
 
 export async function revokeHostedVideo(link: HostedVideoLink) {
   if (!supabase) throw new Error("Hosted sharing is not configured.");
-  const { error: storageError } = await supabase.storage.from(SHARE_BUCKET).remove([link.path, link.thumbnailPath]);
-  if (storageError) throw new Error(`Could not remove the shared video files: ${storageError.message}`);
+  const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+  if (sessionError) throw new Error(`Could not verify your session: ${sessionError.message}`);
+  if (!sessionData.session) throw new Error("Your share session has expired. Sign in again to revoke this link.");
+
+  const response = await workerRequest(`/api/shares/${link.id}/assets`, sessionData.session.access_token, {
+    method: "DELETE",
+  });
+  if (!response.ok) throw new Error("The hosted media could not be removed.");
+
   const { error: metadataError } = await supabase.from("video_shares").delete().eq("id", link.id);
-  if (metadataError) throw new Error(`The video files were removed, but the public link could not be revoked: ${metadataError.message}`);
+  if (metadataError) throw new Error(`The media files were removed, but the public link could not be revoked: ${metadataError.message}`);
 }

@@ -3,6 +3,7 @@ import type {
   Caption,
   CaptionStyle,
   RecordedVideo,
+  RecordedVideoEdits,
   SpeechRecognition,
   SpeechRecognitionConstructor,
   SpeechRecognitionEvent,
@@ -10,12 +11,14 @@ import type {
 } from "../types";
 import { getSupportedRecordingFormats, type VideoFormat } from "../lib/videoFormats";
 import { findCaptionAt, MIN_CAPTION_DURATION } from "../lib/timeline";
+import { createVoiceActivityTracker, findSpeechEnd, findSpeechStart, type VoiceActivityTracker } from "../lib/voiceActivity";
 import {
   CaptureError, createFrameTicker, isScreenCaptureSupported, openCaptureSession, outputSize,
   type CameraCorner, type CaptureSession, type RecordingSource, type VideoOrientation,
 } from "../lib/screenCapture";
 import {
   deleteSavedRecording, loadSavedRecordings, revokeRecordingUrls, saveRecording,
+  saveRecordingEdits as saveRecordingEditsToStorage,
 } from "../lib/recordingStorage";
 
 type CaptureState = "idle" | "starting" | "recording" | "stopping";
@@ -37,10 +40,11 @@ function elapsedSince(startedAt: number): number {
   return startedAt ? Math.max(0, (performance.now() - startedAt) / 1000) : 0;
 }
 
-/** Browser speech recognition reports the first interim word a little after it was spoken. */
-const RECOGNITION_ONSET_LATENCY = 0.35;
+/** Fallback when no mic level data is available: recognizers report words roughly this long after they're spoken. */
+const RECOGNITION_ONSET_LATENCY = 0.8;
+const RECOGNITION_END_LATENCY = 0.5;
 /** How long a finished caption line stays visible after speech ends (unless the next line starts sooner). */
-const CAPTION_HOLD_SECONDS = 1.5;
+const CAPTION_HOLD_SECONDS = 0.7;
 
 function estimateSpeechDuration(text: string): number {
   return Math.max(0.5, text.trim().split(/\s+/).length * 0.32);
@@ -66,6 +70,9 @@ export function useMediaStudio() {
   const pendingRecognitionText = useRef("");
   const pendingRecognitionStart = useRef<number | null>(null);
   const pendingRecognitionEnd = useRef<number | null>(null);
+  const voiceActivityRef = useRef<VoiceActivityTracker | null>(null);
+  /** Recording time up to which detected speech already belongs to a committed caption. */
+  const speechCursor = useRef(0);
   const recognitionErrorShown = useRef(false);
   const recordingsRef = useRef<RecordedVideo[]>([]);
   const recognitionSupported = Boolean(getRecognitionConstructor());
@@ -197,11 +204,33 @@ export function useMediaStudio() {
     });
   }, []);
 
+  /** When the words first reported at `observedAt` were actually spoken (from mic levels, else a latency estimate). */
+  const speechStartFor = useCallback((observedAt: number): number => {
+    const segments = voiceActivityRef.current?.segments;
+    const detected = segments ? findSpeechStart(segments, speechCursor.current, observedAt) : null;
+    return detected ?? Math.max(speechCursor.current, observedAt - RECOGNITION_ONSET_LATENCY);
+  }, []);
+
+  /** When speech for a line that began at `start` actually stopped, as of `observedAt`. */
+  const speechEndFor = useCallback((start: number, observedAt: number): number => {
+    const segments = voiceActivityRef.current?.segments;
+    const detected = segments ? findSpeechEnd(segments, start, observedAt) : null;
+    return Math.max(start + MIN_CAPTION_DURATION, detected ?? observedAt - RECOGNITION_END_LATENCY);
+  }, []);
+
+  const commitRecognizedCaption = useCallback((text: string, start: number | null, observedAt: number) => {
+    const safeStart = start ?? speechStartFor(Math.max(0, observedAt - estimateSpeechDuration(text) + RECOGNITION_ONSET_LATENCY));
+    const end = speechEndFor(safeStart, observedAt);
+    speechCursor.current = Math.max(speechCursor.current, end);
+    addRecognizedCaption(text, safeStart, end);
+  }, [addRecognizedCaption, speechEndFor, speechStartFor]);
+
   const stopDrawLoop = useCallback(() => {
     if (animationRef.current !== null) cancelAnimationFrame(animationRef.current);
     animationRef.current = null;
     drawTickerStop.current?.();
     drawTickerStop.current = null;
+    voiceActivityRef.current?.stop();
   }, []);
 
   const startRecognition = useCallback(() => {
@@ -231,7 +260,6 @@ export function useMediaStudio() {
       const recognition = new Recognition();
       const finalizedResults = new Set<number>();
       const resultStartedAt = new Map<number, number>();
-      const resultUpdatedAt = new Map<number, number>();
       recognition.lang = sourceLanguageRef.current;
       recognition.continuous = true;
       recognition.interimResults = true;
@@ -249,19 +277,15 @@ export function useMediaStudio() {
           if (result.isFinal) {
             if (!finalizedResults.has(index)) {
               finalizedResults.add(index);
-              const end = resultUpdatedAt.get(index) ?? observedAt;
-              const start = resultStartedAt.get(index) ?? Math.max(0, end - estimateSpeechDuration(text));
-              addRecognizedCaption(text, start, end);
+              commitRecognizedCaption(text, resultStartedAt.get(index) ?? null, observedAt);
               resultStartedAt.delete(index);
-              resultUpdatedAt.delete(index);
               receivedFinal = true;
             }
           } else {
-            const start = resultStartedAt.get(index) ?? Math.max(0, observedAt - RECOGNITION_ONSET_LATENCY);
+            const start = resultStartedAt.get(index) ?? speechStartFor(observedAt);
             resultStartedAt.set(index, start);
-            if (index >= event.resultIndex || !resultUpdatedAt.has(index)) resultUpdatedAt.set(index, observedAt);
             interimStart = interimStart === null ? start : Math.min(interimStart, start);
-            const end = resultUpdatedAt.get(index) ?? observedAt;
+            const end = speechEndFor(start, observedAt);
             interimEnd = interimEnd === null ? end : Math.max(interimEnd, end);
             interim.push(text);
           }
@@ -313,9 +337,7 @@ export function useMediaStudio() {
         if (recognitionRef.current === recognition) recognitionRef.current = null;
         const unfinishedText = pendingRecognitionText.current.trim();
         if (unfinishedText) {
-          const end = pendingRecognitionEnd.current ?? elapsedSince(recordingStartedAt.current);
-          const start = pendingRecognitionStart.current ?? Math.max(0, end - estimateSpeechDuration(unfinishedText));
-          addRecognizedCaption(unfinishedText, start, end);
+          commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, elapsedSince(recordingStartedAt.current));
           pendingRecognitionText.current = "";
           pendingRecognitionStart.current = null;
           pendingRecognitionEnd.current = null;
@@ -337,7 +359,7 @@ export function useMediaStudio() {
     };
 
     startSession();
-  }, [addRecognizedCaption]);
+  }, [commitRecognizedCaption, speechEndFor, speechStartFor]);
 
   const setLiveCaptionsEnabled = useCallback((enabled: boolean) => {
     if (enabled && !recognitionSupported) {
@@ -360,9 +382,7 @@ export function useMediaStudio() {
     }
     const unfinishedText = pendingRecognitionText.current.trim();
     if (unfinishedText) {
-      const end = pendingRecognitionEnd.current ?? elapsedSince(recordingStartedAt.current);
-      const start = pendingRecognitionStart.current ?? Math.max(0, end - estimateSpeechDuration(unfinishedText));
-      addRecognizedCaption(unfinishedText, start, end);
+      commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, elapsedSince(recordingStartedAt.current));
     }
     pendingRecognitionText.current = "";
     pendingRecognitionStart.current = null;
@@ -372,7 +392,7 @@ export function useMediaStudio() {
     const recognition = recognitionRef.current;
     recognitionRef.current = null;
     recognition?.stop();
-  }, [addRecognizedCaption, recognitionSupported, startRecognition]);
+  }, [commitRecognizedCaption, recognitionSupported, startRecognition]);
 
   /** Builds the captioned output canvas: 720×1280 cover for camera, the source's own shape for screen recordings. */
   const drawCaptionFrame = useCallback((keepSourceShape: boolean) => {
@@ -556,6 +576,9 @@ export function useMediaStudio() {
       recorder.start(500);
       recordingStartedAt.current = performance.now();
       recordingActive.current = true;
+      speechCursor.current = 0;
+      voiceActivityRef.current?.stop();
+      voiceActivityRef.current = createVoiceActivityTracker(stream, () => elapsedSince(recordingStartedAt.current));
       pendingRecognitionText.current = "";
       pendingRecognitionStart.current = null;
       pendingRecognitionEnd.current = null;
@@ -670,6 +693,38 @@ export function useMediaStudio() {
     return secondId;
   }, []);
 
+  const persistRecordingEdits = useCallback(async (recordingId: string, edits: RecordedVideoEdits): Promise<boolean> => {
+    if (!recordingsRef.current.some((recording) => recording.id === recordingId)) return false;
+    try {
+      await saveRecordingEditsToStorage(recordingId, edits);
+      const currentIndex = recordingsRef.current.findIndex((recording) => recording.id === recordingId);
+      if (currentIndex === -1) {
+        await deleteSavedRecording(recordingId);
+        return false;
+      }
+
+      const updated = [...recordingsRef.current];
+      const recording = updated[currentIndex];
+      updated[currentIndex] = {
+        ...recording,
+        captions: edits.captions,
+        captionStyle: edits.captionStyle,
+        videoFilter: edits.videoFilter,
+        edits,
+      };
+      recordingsRef.current = updated;
+      setRecordings(updated);
+      setRecordingsSaveError("");
+      setMediaError((current) => current.startsWith("Could not save local edits:") ? "" : current);
+      return true;
+    } catch (error) {
+      const message = `Could not save local edits: ${describeStorageError(error)}`;
+      setRecordingsSaveError(message);
+      setMediaError(message);
+      return false;
+    }
+  }, []);
+
   const updateCaptionTranslation = useCallback((id: number, translation: string, language: string) => {
     setCaptions((current) => current.map((item) => (
       item.id === id ? { ...item, translation, translationLanguage: language } : item
@@ -768,6 +823,7 @@ export function useMediaStudio() {
     isRecordingsLoading,
     recordingsLoadError,
     recordingsSaveError,
+    persistRecordingEdits,
     loadPersistedRecordings,
     recordingFormat,
     liveCaptionsEnabled,

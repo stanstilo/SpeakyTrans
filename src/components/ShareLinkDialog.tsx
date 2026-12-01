@@ -29,7 +29,7 @@ export function ShareLinkDialog({ link, title, onClose, onRevoke }: Props) {
     }
 
     try {
-      await navigator.clipboard.writeText(link.url);
+      await navigator.clipboard.writeText(link.videoUrl);
       setCopyStatus("Link copied.");
     } catch {
       setCopyStatus("Couldn’t copy automatically. Select the link below to copy it.");
@@ -79,9 +79,9 @@ export function ShareLinkDialog({ link, title, onClose, onRevoke }: Props) {
         </div>
 
         <div className="share-copy-section">
-          <div className="share-copy-label"><span>For Instagram, TikTok, and YouTube</span><small>These platforms don’t provide React Share link composers.</small></div>
+          <div className="share-copy-label"><span>Direct video link</span><small>Copies a playable video URL. Social buttons use the preview page.</small></div>
           <div className="share-copy-row">
-            <input aria-label="Public video link" readOnly value={link.url} onFocus={(event) => event.currentTarget.select()} />
+            <input aria-label="Direct public video URL" readOnly value={link.videoUrl} onFocus={(event) => event.currentTarget.select()} />
             <button type="button" className="route-secondary-action" onClick={() => void copyLink()}><Clipboard size={14} /> Copy link</button>
           </div>
           <p className="share-copy-status" role="status" aria-live="polite">{copyStatus}</p>

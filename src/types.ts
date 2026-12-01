@@ -19,6 +19,7 @@ export type RecordedVideo = {
   captions?: Caption[];
   captionStyle?: CaptionStyle;
   videoFilter?: VideoFilter;
+  edits?: RecordedVideoEdits;
   /** Length measured while recording; used when the browser can't report the file's duration. */
   durationSeconds?: number;
   /** What was recorded; screen recordings keep their own shape instead of the 9:16 camera frame. */
@@ -50,6 +51,20 @@ export type VoiceoverTrack = {
   sourceDuration: number;
   volume: number;
   clips: VoiceoverClip[];
+};
+
+export type PersistedVoiceoverTrack = Omit<VoiceoverTrack, "previewUrl">;
+
+export type RecordedVideoEdits = {
+  captions: Caption[];
+  segments: VideoSegment[];
+  voiceover: PersistedVoiceoverTrack | null;
+  captionStyle: CaptionStyle;
+  videoFilter: VideoFilter;
+  originalVolume: number;
+  sourceLanguage: string;
+  translationEnabled: boolean;
+  targetLanguage: string;
 };
 
 export type SpeechRecognitionAlternative = {

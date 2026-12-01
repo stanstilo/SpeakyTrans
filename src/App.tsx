@@ -25,7 +25,7 @@ import { revokeHostedVideo, uploadRecordingForSharing, type HostedVideoLink } fr
 import {
   createId, findCaptionAt, findVoiceClipAt, MIN_SEGMENT_DURATION, resolvePlayableTime, sortCaptions,
 } from "./lib/timeline";
-import type { Caption, RecordedVideo, VideoSegment, VoiceoverClip } from "./types";
+import type { Caption, RecordedVideo, RecordedVideoEdits, VideoSegment, VoiceoverClip } from "./types";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 
 function downloadFile(blob: Blob, filename: string) {
@@ -37,6 +37,14 @@ function downloadFile(blob: Blob, filename: string) {
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** True when two recognizer texts are the same spoken line (interim text grows/revises but keeps its opening). */
+function isSameUtterance(first: string, second: string): boolean {
+  const opening = (text: string) => text.trim().toLowerCase().split(/\s+/).slice(0, 2).join(" ");
+  const a = opening(first);
+  const b = opening(second);
+  return Boolean(a && b) && (a.startsWith(b) || b.startsWith(a));
 }
 
 function timestamp(seconds: number) {
@@ -69,6 +77,7 @@ function App() {
   const [mediaName, setMediaName] = useState("");
   const [mediaFile, setMediaFile] = useState<File | null>(null);
   const [selectedRecordingId, setSelectedRecordingId] = useState<string | null>(null);
+  const [loadedRecordingId, setLoadedRecordingId] = useState<string | null>(null);
   const [timelineTime, setTimelineTime] = useState(0);
   const [mediaDurationSeconds, setMediaDurationSeconds] = useState(0);
   const [segments, setSegments] = useState<VideoSegment[]>([]);
@@ -95,6 +104,10 @@ function App() {
   const [activeShare, setActiveShare] = useState<{ recordingId: string; title: string; link: HostedVideoLink } | null>(null);
   const translationRequests = useRef(new Map<number, AbortController>());
   const liveTranslationRequest = useRef<AbortController | null>(null);
+  /** Translations already fetched, keyed by `source|target|text`, so finished lines reuse what live speech got. */
+  const translationCache = useRef(new Map<string, string>());
+  /** Newest live speech text plus the language pair it should be translated with. */
+  const liveTranslationTarget = useRef({ text: "", source: "", target: "" });
   const toastTimer = useRef<number | null>(null);
   const exportButtonRef = useRef<HTMLButtonElement>(null);
   const voiceoverAudioRef = useRef<HTMLAudioElement>(null);
@@ -112,6 +125,9 @@ function App() {
     voice: voiceover.track ? { trackId: voiceover.track.id, clips: voiceover.track.clips } : null,
   };
   const selectedRecording = studio.recordings.find((recording) => recording.id === selectedRecordingId) ?? null;
+  const selectedRecordingIdRef = useRef<string | null>(selectedRecording?.id ?? null);
+  selectedRecordingIdRef.current = selectedRecording?.id ?? null;
+  const pendingEditSaveRef = useRef<{ recordingId: string; edits: RecordedVideoEdits } | null>(null);
   const activeMediaUrl = selectedRecording?.sourcePreviewUrl ?? selectedRecording?.previewUrl ?? mediaUrl;
   // Screen recordings keep their own shape; camera recordings and uploads use the 9:16 frame.
   const previewOrientation = studio.captureState === "starting" || studio.captureState === "recording"
@@ -192,11 +208,23 @@ function App() {
   }, [studio.recordings]);
 
   useEffect(() => {
-    if (!selectedRecording) return;
-    studio.loadCaptions(selectedRecording.captions ?? []);
-    if (selectedRecording.captionStyle) studio.setCaptionStyle(selectedRecording.captionStyle);
-    if (selectedRecording.videoFilter) studio.setVideoFilter(selectedRecording.videoFilter);
-  }, [selectedRecording?.id]);
+    if (!selectedRecording) {
+      setLoadedRecordingId(null);
+      voiceover.loadTrack(null);
+      return;
+    }
+
+    const edits = selectedRecording.edits;
+    studio.loadCaptions(edits?.captions ?? selectedRecording.captions ?? []);
+    studio.setCaptionStyle(edits?.captionStyle ?? selectedRecording.captionStyle ?? "highlight");
+    studio.setVideoFilter(edits?.videoFilter ?? selectedRecording.videoFilter ?? "none");
+    studio.setSourceLanguage(edits?.sourceLanguage ?? "en-US");
+    setOriginalVolume(edits?.originalVolume ?? 1);
+    setTranslationEnabled(edits?.translationEnabled ?? false);
+    setTargetLanguage(edits?.targetLanguage ?? "es");
+    voiceover.loadTrack(edits?.voiceover ?? null);
+    setLoadedRecordingId(selectedRecording.id);
+  }, [selectedRecording?.id, studio.loadCaptions, studio.setCaptionStyle, studio.setVideoFilter, voiceover.loadTrack]);
 
   useEffect(() => {
     setTimelineTime(0);
@@ -208,11 +236,71 @@ function App() {
     // Recordings know their length, so the video track appears right away even if the
     // browser is slow (or fails) to report the file's duration.
     const knownDuration = selectedRecording?.durationSeconds ?? 0;
-    if (knownDuration > 0) {
-      setMediaDurationSeconds(knownDuration);
+    if (knownDuration > 0) setMediaDurationSeconds(knownDuration);
+    const savedSegments = selectedRecording?.edits?.segments;
+    if (savedSegments?.length) {
+      setSegments(savedSegments);
+    } else if (knownDuration > 0) {
       setSegments([{ id: createId(), start: 0, end: knownDuration }]);
     }
-  }, [activeMediaUrl, resetHistory]);
+  }, [activeMediaUrl, selectedRecording?.id, resetHistory]);
+
+  useEffect(() => {
+    if (
+      !selectedRecording
+      || loadedRecordingId !== selectedRecording.id
+      || studio.captureState !== "idle"
+    ) return;
+
+    const edits: RecordedVideoEdits = {
+      captions: studio.captions,
+      segments,
+      voiceover: voiceover.track ? {
+        id: voiceover.track.id,
+        blob: voiceover.track.blob,
+        name: voiceover.track.name,
+        sourceDuration: voiceover.track.sourceDuration,
+        volume: voiceover.track.volume,
+        clips: voiceover.track.clips,
+      } : null,
+      captionStyle: studio.captionStyle,
+      videoFilter: studio.videoFilter,
+      originalVolume,
+      sourceLanguage: studio.sourceLanguage,
+      translationEnabled,
+      targetLanguage,
+    };
+    const recordingId = selectedRecording.id;
+    pendingEditSaveRef.current = { recordingId, edits };
+    const timer = window.setTimeout(() => {
+      pendingEditSaveRef.current = null;
+      void studio.persistRecordingEdits(recordingId, edits);
+    }, 350);
+
+    return () => {
+      window.clearTimeout(timer);
+      const pending = pendingEditSaveRef.current;
+      if (
+        pending?.recordingId === recordingId
+        && (selectedRecordingIdRef.current !== recordingId || captureStateRef.current !== "idle")
+      ) {
+        pendingEditSaveRef.current = null;
+        void studio.persistRecordingEdits(pending.recordingId, pending.edits);
+      }
+    };
+  }, [
+    selectedRecording?.id, loadedRecordingId, studio.captureState, studio.captions,
+    studio.captionStyle, studio.videoFilter, studio.sourceLanguage, segments,
+    voiceover.track, originalVolume, translationEnabled, targetLanguage,
+    studio.persistRecordingEdits,
+  ]);
+
+  useEffect(() => () => {
+    const pending = pendingEditSaveRef.current;
+    if (!pending) return;
+    pendingEditSaveRef.current = null;
+    void studio.persistRecordingEdits(pending.recordingId, pending.edits);
+  }, [studio.persistRecordingEdits]);
 
   // Drop the selection if the selected clip no longer exists (deleted, undone, or replaced).
   useEffect(() => {
@@ -303,19 +391,26 @@ function App() {
       return;
     }
 
-    // Debounced so typing in a caption doesn't send a translation request per keystroke.
+    const needsTranslation = (item: Caption) => Boolean(item.text.trim())
+      && !(item.translation?.trim() && item.translationLanguage === targetLanguage)
+      && !translationRequests.current.has(item.id);
+    // Lines spoken live were usually translated already: apply those instantly.
+    studio.captions.forEach((item) => {
+      if (!needsTranslation(item)) return;
+      const cached = translationCache.current.get(`${source}|${targetLanguage}|${item.text.trim()}`);
+      if (cached) studio.updateCaptionTranslation(item.id, cached, targetLanguage);
+    });
+    const isLive = studio.captureState === "recording" || studio.captureState === "stopping";
+    // Debounced so typing in a caption doesn't send a translation request per keystroke (not while recording).
     const debounce = window.setTimeout(() => studio.captions.forEach((item) => {
-      if (
-        !item.text.trim()
-        || (item.translation?.trim() && item.translationLanguage === targetLanguage)
-        || translationRequests.current.has(item.id)
-      ) return;
+      if (!needsTranslation(item) || translationCache.current.has(`${source}|${targetLanguage}|${item.text.trim()}`)) return;
       const request = new AbortController();
       translationRequests.current.set(item.id, request);
       setTranslationLoading(true);
       setTranslationError("");
       void translateCaption(item.text, source, targetLanguage, request.signal)
         .then((translation) => {
+          translationCache.current.set(`${source}|${targetLanguage}|${item.text.trim()}`, translation);
           if (translationRequests.current.get(item.id) === request) {
             studio.updateCaptionTranslation(item.id, translation, targetLanguage);
           }
@@ -331,51 +426,68 @@ function App() {
             if (translationRequests.current.size === 0) setTranslationLoading(false);
           }
         });
-    }), 600);
+    }), isLive ? 0 : 600);
     return () => window.clearTimeout(debounce);
-  }, [translationEnabled, targetLanguage, studio.sourceLanguage, studio.captions, studio.updateCaptionTranslation]);
+  }, [translationEnabled, targetLanguage, studio.sourceLanguage, studio.captions, studio.captureState, studio.updateCaptionTranslation]);
 
+  /**
+   * Translates live speech continuously: one request in flight at a time, and as soon as it returns the
+   * newest text is sent. The last translation stays on screen meanwhile, so it never stalls on "Translating...".
+   */
+  const pumpLiveTranslation = useCallback(() => {
+    if (liveTranslationRequest.current) return;
+    const { text, source, target } = liveTranslationTarget.current;
+    if (!text || !source || source === target) return;
+    const key = `${source}|${target}|${text}`;
+    const cached = translationCache.current.get(key);
+    if (cached) {
+      setLiveCaptionTranslation({ source: text, text: cached });
+      return;
+    }
+    const request = new AbortController();
+    liveTranslationRequest.current = request;
+    setLiveTranslationLoading(true);
+    void translateCaption(text, source, target, request.signal)
+      .then((translation) => {
+        translationCache.current.set(key, translation);
+        if (!request.signal.aborted) {
+          setTranslationError("");
+          setLiveCaptionTranslation({ source: text, text: translation });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!request.signal.aborted) {
+          setTranslationError(error instanceof Error ? error.message : "Translation failed. Try again.");
+        }
+      })
+      .finally(() => {
+        if (liveTranslationRequest.current !== request) return;
+        liveTranslationRequest.current = null;
+        setLiveTranslationLoading(false);
+        const latest = liveTranslationTarget.current;
+        if (!request.signal.aborted && (latest.text !== text || latest.target !== target || latest.source !== source)) {
+          pumpLiveTranslation();
+        }
+      });
+  }, []);
+
+  // A language switch or turning translation off invalidates whatever is in flight.
   useEffect(() => {
     liveTranslationRequest.current?.abort();
     liveTranslationRequest.current = null;
-    setLiveCaptionTranslation(null);
     setLiveTranslationLoading(false);
-    const text = studio.caption.trim();
-    if (!translationEnabled || !text) return;
+    setLiveCaptionTranslation(null);
+  }, [translationEnabled, targetLanguage, studio.sourceLanguage]);
 
-    const source = getTranslationLanguageCode(studio.sourceLanguage);
-    if (source === targetLanguage) return;
-    const request = new AbortController();
-    liveTranslationRequest.current = request;
-    const debounce = window.setTimeout(() => {
-      setTranslationError("");
-      setLiveTranslationLoading(true);
-      void translateCaption(text, source, targetLanguage, request.signal)
-        .then((translation) => {
-          if (liveTranslationRequest.current === request) setLiveCaptionTranslation({ source: text, text: translation });
-        })
-        .catch((error: unknown) => {
-          if (!request.signal.aborted) {
-            setTranslationError(error instanceof Error ? error.message : "Translation failed. Try again.");
-          }
-        })
-        .finally(() => {
-          if (liveTranslationRequest.current === request) {
-            liveTranslationRequest.current = null;
-            setLiveTranslationLoading(false);
-          }
-        });
-    }, 500);
-
-    return () => {
-      window.clearTimeout(debounce);
-      request.abort();
-      if (liveTranslationRequest.current === request) {
-        liveTranslationRequest.current = null;
-        setLiveTranslationLoading(false);
-      }
+  useEffect(() => {
+    const text = translationEnabled ? studio.caption.trim() : "";
+    liveTranslationTarget.current = {
+      text,
+      source: getTranslationLanguageCode(studio.sourceLanguage),
+      target: targetLanguage,
     };
-  }, [translationEnabled, targetLanguage, studio.sourceLanguage, studio.caption]);
+    pumpLiveTranslation();
+  }, [translationEnabled, targetLanguage, studio.sourceLanguage, studio.caption, pumpLiveTranslation]);
 
   const handleUpload = useCallback((file: File) => {
     if (!file.type.startsWith("video/")) {
@@ -403,12 +515,13 @@ function App() {
       setVoiceoverPlaying(false);
       return;
     }
-    const activeCaption = studio.captions.find((item) => timelineTime >= item.start && timelineTime <= item.end);
+    const activeCaption = findCaptionAt(studio.captions, timelineTime);
+    const liveCaptionText = studio.captureState === "recording" ? studio.caption.trim() : "";
     const text = translationEnabled
-      ? studio.caption.trim()
-        ? liveCaptionTranslation?.source === studio.caption.trim() ? liveCaptionTranslation.text : ""
+      ? liveCaptionText
+        ? liveCaptionTranslation?.source === liveCaptionText ? liveCaptionTranslation.text : ""
         : activeCaption?.translationLanguage === targetLanguage ? activeCaption.translation : ""
-      : studio.caption || activeCaption?.text;
+      : liveCaptionText || activeCaption?.text;
     if (!text?.trim()) {
       notify(translationEnabled ? "Wait for a translated caption before previewing its voiceover." : "Add or record a caption first to preview its voiceover.");
       return;
@@ -737,21 +850,25 @@ function App() {
   }, []);
 
   const latestCaption = findCaptionAt(studio.captions, timelineTime);
-  const liveOverlayTranslation = liveCaptionTranslation?.source === studio.caption.trim()
+  const liveCaptionText = studio.captureState === "recording" ? studio.caption.trim() : "";
+  // Keep showing the newest translation of the current utterance while a fresher one is fetched.
+  const liveOverlayTranslation = liveCaptionText && liveCaptionTranslation && isSameUtterance(liveCaptionTranslation.source, liveCaptionText)
     ? liveCaptionTranslation.text
     : "";
+  const committedTranslation = latestCaption?.translationLanguage === targetLanguage && latestCaption.translation?.trim()
+    ? latestCaption.translation
+    : studio.captureState === "recording" && latestCaption && liveCaptionTranslation
+      && isSameUtterance(liveCaptionTranslation.source, latestCaption.text)
+      ? liveCaptionTranslation.text
+      : "";
   const overlayCaption = translationEnabled
-    ? studio.caption.trim()
+    ? liveCaptionText
       ? liveOverlayTranslation
-      : latestCaption?.translationLanguage === targetLanguage ? latestCaption.translation ?? "" : ""
-    : studio.caption || latestCaption?.text || "";
+      : committedTranslation
+    : liveCaptionText || latestCaption?.text || "";
   const translationPending = translationEnabled
     && !translationError
-    && (studio.caption.trim()
-      ? !liveOverlayTranslation
-      : Boolean(latestCaption && (
-        !latestCaption.translation?.trim() || latestCaption.translationLanguage !== targetLanguage
-      )));
+    && (liveCaptionText ? !liveOverlayTranslation : Boolean(latestCaption && !committedTranslation));
   useEffect(() => {
     studio.setCaptionTranslationOverlay(translationEnabled, overlayCaption);
   }, [studio.setCaptionTranslationOverlay, translationEnabled, overlayCaption]);

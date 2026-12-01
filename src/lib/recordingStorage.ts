@@ -1,10 +1,12 @@
-import type { RecordedVideo } from "../types";
+import type { RecordedVideo, RecordedVideoEdits } from "../types";
 
-type StoredRecording = Omit<RecordedVideo, "previewUrl" | "sourcePreviewUrl">;
+type StoredRecording = Omit<RecordedVideo, "previewUrl" | "sourcePreviewUrl" | "edits">;
+type StoredRecordingEdits = RecordedVideoEdits & { recordingId: string };
 
 const DATABASE_NAME = "speakytrans-recordings";
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 const RECORDINGS_STORE = "recordings";
+const EDITS_STORE = "recording-edits";
 
 function openDatabase(): Promise<IDBDatabase> {
   if (typeof indexedDB === "undefined") {
@@ -17,6 +19,9 @@ function openDatabase(): Promise<IDBDatabase> {
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(RECORDINGS_STORE)) {
         request.result.createObjectStore(RECORDINGS_STORE, { keyPath: "id" });
+      }
+      if (!request.result.objectStoreNames.contains(EDITS_STORE)) {
+        request.result.createObjectStore(EDITS_STORE, { keyPath: "recordingId" });
       }
     };
     request.onsuccess = () => {
@@ -76,11 +81,17 @@ export function revokeRecordingUrls(recording: RecordedVideo) {
   if (recording.sourcePreviewUrl) URL.revokeObjectURL(recording.sourcePreviewUrl);
 }
 
-function restoreRecording(recording: StoredRecording): RecordedVideo {
+function restoreRecording(recording: StoredRecording, edits?: RecordedVideoEdits): RecordedVideo {
   const previewUrl = URL.createObjectURL(recording.blob);
   try {
     return {
       ...recording,
+      ...(edits ? {
+        captions: edits.captions,
+        captionStyle: edits.captionStyle,
+        videoFilter: edits.videoFilter,
+        edits,
+      } : {}),
       previewUrl,
       ...(recording.sourceBlob ? { sourcePreviewUrl: URL.createObjectURL(recording.sourceBlob) } : {}),
     };
@@ -93,16 +104,19 @@ function restoreRecording(recording: StoredRecording): RecordedVideo {
 export async function loadSavedRecordings(): Promise<RecordedVideo[]> {
   const database = await openDatabase();
   try {
-    const transaction = database.transaction(RECORDINGS_STORE, "readonly");
+    const transaction = database.transaction([RECORDINGS_STORE, EDITS_STORE], "readonly");
     const completed = waitForTransaction(transaction);
-    const stored = await requestResult(transaction.objectStore(RECORDINGS_STORE).getAll() as IDBRequest<StoredRecording[]>);
+    const storedRequest = requestResult(transaction.objectStore(RECORDINGS_STORE).getAll() as IDBRequest<StoredRecording[]>);
+    const editsRequest = requestResult(transaction.objectStore(EDITS_STORE).getAll() as IDBRequest<StoredRecordingEdits[]>);
+    const [stored, storedEdits] = await Promise.all([storedRequest, editsRequest]);
     await completed;
 
+    const editsByRecordingId = new Map(storedEdits.map(({ recordingId, ...edits }) => [recordingId, edits]));
     const restored: RecordedVideo[] = [];
     try {
       stored
         .sort((first, second) => second.createdAt - first.createdAt)
-        .forEach((recording) => restored.push(restoreRecording(recording)));
+        .forEach((recording) => restored.push(restoreRecording(recording, editsByRecordingId.get(recording.id))));
       return restored;
     } catch (error) {
       restored.forEach(revokeRecordingUrls);
@@ -125,12 +139,25 @@ export async function saveRecording(recording: RecordedVideo): Promise<void> {
   }
 }
 
+export async function saveRecordingEdits(recordingId: string, edits: RecordedVideoEdits): Promise<void> {
+  const database = await openDatabase();
+  try {
+    const transaction = database.transaction(EDITS_STORE, "readwrite");
+    const completed = waitForTransaction(transaction);
+    transaction.objectStore(EDITS_STORE).put({ recordingId, ...edits } satisfies StoredRecordingEdits);
+    await completed;
+  } finally {
+    database.close();
+  }
+}
+
 export async function deleteSavedRecording(recordingId: string): Promise<void> {
   const database = await openDatabase();
   try {
-    const transaction = database.transaction(RECORDINGS_STORE, "readwrite");
+    const transaction = database.transaction([RECORDINGS_STORE, EDITS_STORE], "readwrite");
     const completed = waitForTransaction(transaction);
     transaction.objectStore(RECORDINGS_STORE).delete(recordingId);
+    transaction.objectStore(EDITS_STORE).delete(recordingId);
     await completed;
   } finally {
     database.close();

@@ -5,8 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "build": "tsc -b && tsc --noEmit -p tsconfig.worker.json && vite build",
+    "preview": "vite preview",
+    "worker:dev": "wrangler dev --config cloudflare/wrangler.toml",
+    "worker:deploy": "wrangler deploy --config cloudflare/wrangler.toml",
+    "pages:build": "esbuild cloudflare/worker.ts --bundle --format=esm --platform=neutral --outfile=cloudflare/pages/dist/_worker.js",
+    "pages:deploy": "npm run pages:build && cd cloudflare/pages && wrangler pages deploy --branch main"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",
@@ -14,14 +18,16 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.30.6",
-    "react-share": "^6.1.0",
-    "tus-js-client": "^4.3.1"
+    "react-share": "^6.1.0"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
+    "supabase": "^3.4.0",
     "typescript": "~5.6.3",
-    "vite": "^6.0.5"
+    "vite": "^6.0.5",
+    "wrangler": "^4.169.1"
   }
 }

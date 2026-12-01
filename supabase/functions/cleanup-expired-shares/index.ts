@@ -2,6 +2,8 @@ type ExpiredShare = {
   id: string;
   video_path: string;
   thumbnail_path: string;
+  video_type: "video/mp4" | "video/webm";
+  storage_provider: "r2" | "supabase";
 };
 
 function jsonResponse(body: Record<string, unknown>, status = 200) {
@@ -19,6 +21,8 @@ Deno.serve(async (request) => {
   const expectedSecret = Deno.env.get("SPEAKYTRANS_CLEANUP_SECRET");
   const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   const projectUrl = Deno.env.get("SUPABASE_URL");
+  const r2WorkerUrl = Deno.env.get("R2_WORKER_URL");
+  const r2CleanupSecret = Deno.env.get("R2_CLEANUP_SECRET");
   if (!expectedSecret || !serviceRoleKey || !projectUrl) {
     console.error("Expired-share cleanup is missing required server configuration.");
     return jsonResponse({ error: "Cleanup is not configured." }, 500);
@@ -38,7 +42,7 @@ Deno.serve(async (request) => {
       const expiresBefore = new Date().toISOString();
       const expiredUrl = new URL("/rest/v1/video_shares", projectUrl);
       expiredUrl.searchParams.set("expires_at", `lt.${expiresBefore}`);
-      expiredUrl.searchParams.set("select", "id,video_path,thumbnail_path");
+      expiredUrl.searchParams.set("select", "id,video_path,thumbnail_path,video_type,storage_provider");
       expiredUrl.searchParams.set("order", "expires_at.asc");
       expiredUrl.searchParams.set("limit", "100");
 
@@ -51,19 +55,42 @@ Deno.serve(async (request) => {
       const shares = await expiredResponse.json() as ExpiredShare[];
       if (shares.length === 0) break;
 
-      const storageResponse = await fetch(
-        new URL("/storage/v1/object/speakytrans-shares", projectUrl),
-        {
-          method: "DELETE",
-          headers: { ...headers, "content-type": "application/json" },
-          body: JSON.stringify({
-            prefixes: shares.flatMap((share) => [share.video_path, share.thumbnail_path]),
-          }),
-        },
-      );
-      if (!storageResponse.ok) {
-        console.error("Could not remove expired share files:", await storageResponse.text());
-        return jsonResponse({ error: "Could not remove expired share files." }, 502);
+      const r2Shares = shares.filter((share) => share.storage_provider === "r2");
+      if (r2Shares.length > 0) {
+        if (!r2WorkerUrl || !r2CleanupSecret) {
+          console.error("R2 cleanup is missing its Worker URL or shared secret.");
+          return jsonResponse({ error: "R2 cleanup is not configured." }, 500);
+        }
+        const r2Response = await fetch(new URL("/internal/delete-expired", r2WorkerUrl), {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${r2CleanupSecret}`,
+          },
+          body: JSON.stringify({ shares: r2Shares }),
+        });
+        if (!r2Response.ok) {
+          console.error("Could not remove expired R2 share files:", await r2Response.text());
+          return jsonResponse({ error: "Could not remove expired R2 share files." }, 502);
+        }
+      }
+
+      const legacyShares = shares.filter((share) => share.storage_provider === "supabase");
+      if (legacyShares.length > 0) {
+        const storageResponse = await fetch(
+          new URL("/storage/v1/object/speakytrans-shares", projectUrl),
+          {
+            method: "DELETE",
+            headers: { ...headers, "content-type": "application/json" },
+            body: JSON.stringify({
+              prefixes: legacyShares.flatMap((share) => [share.video_path, share.thumbnail_path]),
+            }),
+          },
+        );
+        if (!storageResponse.ok) {
+          console.error("Could not remove legacy Supabase share files:", await storageResponse.text());
+          return jsonResponse({ error: "Could not remove legacy Supabase share files." }, 502);
+        }
       }
 
       const deleteUrl = new URL("/rest/v1/video_shares", projectUrl);

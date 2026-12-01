@@ -1,0 +1,13 @@
+# Same media Worker, served from *.pages.dev. Some networks block the workers.dev IP range;
+# pages.dev uses a different range, so browsers there can still upload and play shared media.
+name = "speakytrans-media"
+pages_build_output_dir = "./dist"
+compatibility_date = "2026-11-30"
+
+[vars]
+ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+VITE_R2_WORKER_URL = "https://speakytrans-media.speakytrans-sub.workers.dev"
+
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "speakytrans-media"

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { VoiceoverClip, VoiceoverTrack } from "../types";
+import type { PersistedVoiceoverTrack, VoiceoverClip, VoiceoverTrack } from "../types";
 import { createId } from "../lib/timeline";
 import { resolveMediaDuration } from "../lib/renderEditedVideo";
 
@@ -131,6 +131,14 @@ export function useVoiceoverTrack() {
     setTrack(null);
   }, []);
 
+  const loadTrack = useCallback((storedTrack: PersistedVoiceoverTrack | null) => {
+    if (!storedTrack) {
+      deleteTrack();
+      return;
+    }
+    replaceTrack({ ...storedTrack, previewUrl: URL.createObjectURL(storedTrack.blob) });
+  }, [deleteTrack, replaceTrack]);
+
   /** Replaces the clip layout (move, trim, split, delete). The audio stays loaded so edits can be undone. */
   const setClips = useCallback((clips: VoiceoverClip[]) => {
     const current = trackRef.current;
@@ -154,5 +162,5 @@ export function useVoiceoverTrack() {
     if (trackRef.current) URL.revokeObjectURL(trackRef.current.previewUrl);
   }, []);
 
-  return { track, isRecording, error, setError, startRecording, stopRecording, uploadAudio, deleteTrack, setClips, setVolume };
+  return { track, isRecording, error, setError, startRecording, stopRecording, uploadAudio, deleteTrack, loadTrack, setClips, setVolume };
 }

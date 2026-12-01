@@ -1,16 +1,3 @@
-insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-values (
-  'speakytrans-shares',
-  'speakytrans-shares',
-  true,
-  262144000,
-  array['video/mp4', 'video/webm', 'image/jpeg']
-)
-on conflict (id) do update
-set public = excluded.public,
-    file_size_limit = excluded.file_size_limit,
-    allowed_mime_types = excluded.allowed_mime_types;
-
 create table if not exists public.video_shares (
   id uuid primary key,
   owner_id uuid not null references auth.users(id) on delete cascade,
@@ -18,6 +5,8 @@ create table if not exists public.video_shares (
   video_path text not null,
   thumbnail_path text not null,
   video_type text not null check (video_type in ('video/mp4', 'video/webm')),
+  storage_provider text not null default 'r2'
+    constraint video_shares_storage_provider_check check (storage_provider in ('r2', 'supabase')),
   video_size_bytes bigint not null,
   created_at timestamptz not null default now(),
   expires_at timestamptz not null default (now() + interval '10 days'),
@@ -27,17 +16,36 @@ create table if not exists public.video_shares (
 
 alter table public.video_shares
   add column if not exists expires_at timestamptz,
-  add column if not exists video_size_bytes bigint;
+  add column if not exists video_size_bytes bigint,
+  add column if not exists storage_provider text;
 
 update public.video_shares
 set expires_at = coalesce(expires_at, created_at + interval '10 days'),
-    video_size_bytes = coalesce(video_size_bytes, 262144000)
-where expires_at is null or video_size_bytes is null;
+    video_size_bytes = coalesce(video_size_bytes, 262144000),
+    storage_provider = coalesce(storage_provider, 'supabase')
+where expires_at is null or video_size_bytes is null or storage_provider is null;
 
 alter table public.video_shares
   alter column expires_at set default (now() + interval '10 days'),
   alter column expires_at set not null,
-  alter column video_size_bytes set not null;
+  alter column video_size_bytes set not null,
+  alter column storage_provider set default 'r2',
+  alter column storage_provider set not null;
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'video_shares_storage_provider_check'
+      and conrelid = 'public.video_shares'::regclass
+  ) then
+    alter table public.video_shares
+      add constraint video_shares_storage_provider_check
+      check (storage_provider in ('r2', 'supabase'));
+  end if;
+end;
+$$;
 
 create index if not exists video_shares_expiry_idx
   on public.video_shares (expires_at);
@@ -114,6 +122,7 @@ begin
     video_path,
     thumbnail_path,
     video_type,
+    storage_provider,
     video_size_bytes
   )
   values (
@@ -123,6 +132,7 @@ begin
     current_user_id::text || '/' || p_id::text || case when p_video_type = 'video/mp4' then '.mp4' else '.webm' end,
     current_user_id::text || '/' || p_id::text || '.jpg',
     p_video_type,
+    'r2',
     p_video_size_bytes
   );
 
@@ -157,7 +167,7 @@ revoke all on public.video_shares from anon, authenticated;
 grant select, delete on public.video_shares to authenticated;
 
 create or replace view public.public_video_shares with (security_invoker = false) as
-select id, title, video_path, thumbnail_path, video_type, created_at, expires_at
+select id, title, video_path, thumbnail_path, video_type, created_at, expires_at, storage_provider
 from public.video_shares;
 
 grant select on public.public_video_shares to anon, authenticated;
@@ -166,39 +176,6 @@ drop trigger if exists enforce_speakytrans_share_storage_limits on storage.objec
 drop function if exists public.enforce_speakytrans_share_storage_limits();
 
 drop policy if exists "SpeakyTrans users upload their own share videos" on storage.objects;
-create policy "SpeakyTrans users upload their own share videos"
-on storage.objects
-for insert
-to authenticated
-with check (
-  bucket_id = 'speakytrans-shares'
-  and (storage.foldername(name))[1] = (select auth.uid())::text
-  and exists (
-    select 1
-    from public.video_shares s
-    where s.owner_id = (select auth.uid())
-      and s.expires_at > now()
-      and (
-        (
-          s.video_path = name
-          and case
-            when coalesce(metadata->>'size', '') ~ '^[0-9]+$'
-              then (metadata->>'size')::bigint <= s.video_size_bytes
-            else false
-          end
-        )
-        or (
-          s.thumbnail_path = name
-          and case
-            when coalesce(metadata->>'size', '') ~ '^[0-9]+$'
-              then (metadata->>'size')::bigint <= 2097152
-            else false
-          end
-        )
-      )
-  )
-);
-
 drop policy if exists "SpeakyTrans users revoke their own share videos" on storage.objects;
 create policy "SpeakyTrans users revoke their own share videos"
 on storage.objects

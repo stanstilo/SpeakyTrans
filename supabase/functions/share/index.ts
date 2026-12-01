@@ -4,6 +4,7 @@ type ShareMetadata = {
   video_path: string;
   thumbnail_path: string;
   video_type: "video/mp4" | "video/webm";
+  storage_provider: "r2" | "supabase";
   expires_at: string;
 };
 
@@ -20,6 +21,10 @@ function escapeHtml(value: string) {
 function storageObjectUrl(projectUrl: string, path: string) {
   const encodedPath = path.split("/").map(encodeURIComponent).join("/");
   return new URL(`/storage/v1/object/public/speakytrans-shares/${encodedPath}`, projectUrl).toString();
+}
+
+function r2MediaUrl(workerUrl: string, shareId: string, asset: "video" | "thumbnail") {
+  return new URL(`/media/${shareId}/${asset}`, workerUrl).toString();
 }
 
 function validSharePaths(share: ShareMetadata) {
@@ -59,7 +64,7 @@ Deno.serve(async (request) => {
 
   const queryUrl = new URL("/rest/v1/public_video_shares", projectUrl);
   queryUrl.searchParams.set("id", `eq.${id}`);
-  queryUrl.searchParams.set("select", "id,title,video_path,thumbnail_path,video_type,expires_at");
+  queryUrl.searchParams.set("select", "id,title,video_path,thumbnail_path,video_type,storage_provider,expires_at");
 
   try {
     const metadataResponse = await fetch(queryUrl, {
@@ -76,12 +81,27 @@ Deno.serve(async (request) => {
       !share
       || Date.parse(share.expires_at) <= Date.now()
       || !["video/mp4", "video/webm"].includes(share.video_type)
+      || !["r2", "supabase"].includes(share.storage_provider)
       || !validSharePaths(share)
     ) return notFound();
 
-    const videoUrl = storageObjectUrl(projectUrl, share.video_path);
-    const thumbnailUrl = storageObjectUrl(projectUrl, share.thumbnail_path);
-    const pageUrl = new URL(request.url).toString();
+    let videoUrl: string;
+    let thumbnailUrl: string;
+    if (share.storage_provider === "r2") {
+      const workerUrl = Deno.env.get("R2_MEDIA_BASE_URL");
+      if (!workerUrl) {
+        console.error("R2 share page is missing its media Worker URL.");
+        return new Response("Shared video is temporarily unavailable.", { status: 500 });
+      }
+      videoUrl = r2MediaUrl(workerUrl, share.id, "video");
+      thumbnailUrl = r2MediaUrl(workerUrl, share.id, "thumbnail");
+    } else {
+      videoUrl = storageObjectUrl(projectUrl, share.video_path);
+      thumbnailUrl = storageObjectUrl(projectUrl, share.thumbnail_path);
+    }
+    const sharePageUrl = new URL("/functions/v1/share", projectUrl);
+    sharePageUrl.searchParams.set("id", share.id);
+    const pageUrl = sharePageUrl.toString();
     const title = escapeHtml(share.title);
     const safeVideoUrl = escapeHtml(videoUrl);
     const safeThumbnailUrl = escapeHtml(thumbnailUrl);
