@@ -26,9 +26,15 @@ Generate a unique, random secret (at least 32 random bytes) using a password man
 5. Deploy the Worker
      
 
-Copy the deployed Worker URL from the command output. It should look like:
+The `workers.dev` endpoint may time out on some networks. Deploy the same Worker to Pages instead:
 
-https://speakytrans-media.<your-account-subdomain>.workers.dev
+```sh
+npm run pages:deploy
+```
+
+Use the Pages URL for shared media links:
+
+https://speakytrans-media.pages.dev
 
 6. Add the Worker secrets
 Run each command. Wrangler prompts you to enter the value; provide the matching Supabase URL, anon/publishable key, or generated cleanup secret:
@@ -41,8 +47,8 @@ npm run worker:deploy
 
 
 7. Connect the app to the Worker
-In .env.local, set VITE_R2_WORKER_URL to the Worker URL you copied:
-VITE_R2_WORKER_URL=https://speakytrans-media.<your-account-subdomain>.workers.dev
+In .env.local, set VITE_R2_WORKER_URL to the Pages URL:
+VITE_R2_WORKER_URL=https://speakytrans-media.pages.dev
 
 
 Keep the Supabase URL and key in that file too. Restart Vite after changing it.
@@ -55,7 +61,7 @@ For local Worker development, copy cloudflare/.dev.vars.example to cloudflare/.d
 npx supabase --version
 npx supabase login  || npx supabase login --token "PASTE_YOUR_ACCESS_TOKEN_HERE"
 npx supabase link --project-ref YOUR_PROJECT_REF
-npx supabase secrets set R2_WORKER_URL=YOUR_WORKER_URL R2_MEDIA_BASE_URL=YOUR_WORKER_URL R2_CLEANUP_SECRET=YOUR_R2_CLEANUP_SECRET --project-ref YOUR_PROJECT_REF
+npx supabase secrets set R2_WORKER_URL=https://speakytrans-media.pages.dev R2_MEDIA_BASE_URL=https://speakytrans-media.pages.dev R2_CLEANUP_SECRET=YOUR_R2_CLEANUP_SECRET --project-ref YOUR_PROJECT_REF
 npx supabase secrets set SPEAKYTRANS_CLEANUP_SECRET=PASTE_NEW_SECRET_HERE --project-ref luxavyjqxakrsusqaacp
 npx supabase functions deploy share
 npx supabase functions deploy cleanup-expired-shares
@@ -88,3 +94,15 @@ The project ref in the function URL with luxavyjqxakrsusqaacp.
 
 
 
+npx wrangler pages project create speakytrans-media --production-branch main
+npx wrangler pages secret put SUPABASE_URL --project-name speakytrans-media
+npx wrangler pages secret put SUPABASE_ANON_KEY --project-name speakytrans-media
+npm run pages:deploy
+
+
+
+npx supabase secrets set R2_MEDIA_BASE_URL=https://speakytrans-media.pages.dev
+npx supabase functions deploy share
+
+
+N/B live preview url - speakytrans-media.pages.dev

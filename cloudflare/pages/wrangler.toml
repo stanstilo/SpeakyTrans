@@ -6,7 +6,7 @@ compatibility_date = "2026-11-30"
 
 [vars]
 ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
-VITE_R2_WORKER_URL = "https://speakytrans-media.speakytrans-sub.workers.dev"
+VITE_R2_WORKER_URL = "https://speakytrans-media.pages.dev"
 
 [[r2_buckets]]
 binding = "MEDIA_BUCKET"

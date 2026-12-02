@@ -8,6 +8,7 @@ type RenderEditedVideoOptions = {
   /** Kept ranges of the source video, in order. Everything outside them is cut. */
   segments: VideoSegment[];
   originalVolume: number;
+  videoDisabled?: boolean;
   /** Keep the source's own shape (screen recordings) instead of cropping to 9:16. */
   keepSourceShape?: boolean;
   captions: Caption[];
@@ -242,7 +243,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   const drawFrame = (videoTime: number) => {
     context.fillStyle = "#19191c";
     context.fillRect(0, 0, canvas.width, canvas.height);
-    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
+    if (!options.videoDisabled && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
       const scale = keepSourceShape
         ? Math.min(canvas.width / video.videoWidth, canvas.height / video.videoHeight)
         : Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
@@ -266,7 +267,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     }
     const desired = clip.offset + (videoTime - clip.start);
     if (Math.abs(voiceAudio.currentTime - desired) > 0.2) voiceAudio.currentTime = desired;
-    voiceGain.gain.value = voiceover.volume;
+    voiceGain.gain.value = voiceover.muted ? 0 : voiceover.volume;
     if (playing && voiceAudio.paused) void voiceAudio.play().catch(() => undefined);
   };
 

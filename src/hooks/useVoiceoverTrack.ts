@@ -22,8 +22,9 @@ export function useVoiceoverTrack() {
 
   const replaceTrack = useCallback((next: VoiceoverTrack) => {
     if (trackRef.current) URL.revokeObjectURL(trackRef.current.previewUrl);
-    trackRef.current = next;
-    setTrack(next);
+    const updated = { ...next, muted: next.muted ?? false };
+    trackRef.current = updated;
+    setTrack(updated);
   }, []);
 
   const startRecording = useCallback(async (start: number) => {
@@ -67,6 +68,7 @@ export function useVoiceoverTrack() {
           name: "Recorded voiceover",
           sourceDuration: duration,
           volume: 1,
+          muted: false,
           clips: [{ id: createId(), start: timelineStartRef.current, offset: 0, duration }],
         });
       };
@@ -90,11 +92,11 @@ export function useVoiceoverTrack() {
     if (recorder?.state === "recording") recorder.stop();
   }, []);
 
-  const uploadAudio = useCallback(async (file: File, start: number) => {
+  const uploadAudio = useCallback(async (file: File, start: number, durationHint?: number): Promise<boolean> => {
     setError("");
     if (!file.type.startsWith("audio/")) {
       setError("Choose a supported audio file for your voiceover.");
-      return;
+      return false;
     }
 
     const previewUrl = URL.createObjectURL(file);
@@ -107,7 +109,9 @@ export function useVoiceoverTrack() {
         audio.src = previewUrl;
       });
       // Browser-recorded WebM/Opus reports Infinity until scanned to the end.
-      const duration = await resolveMediaDuration(audio);
+      const duration = durationHint !== undefined && Number.isFinite(durationHint) && durationHint > 0
+        ? durationHint
+        : await resolveMediaDuration(audio);
       audio.removeAttribute("src");
       if (!Number.isFinite(duration) || duration <= 0) throw new Error("This audio file has no playable duration.");
       replaceTrack({
@@ -117,11 +121,14 @@ export function useVoiceoverTrack() {
         name: file.name,
         sourceDuration: duration,
         volume: 1,
+        muted: false,
         clips: [{ id: createId(), start: Math.max(0, start), offset: 0, duration }],
       });
+      return true;
     } catch (caught) {
       URL.revokeObjectURL(previewUrl);
       setError(caught instanceof Error ? caught.message : "Could not load this voiceover file.");
+      return false;
     }
   }, [replaceTrack]);
 
@@ -156,11 +163,19 @@ export function useVoiceoverTrack() {
     setTrack(updated);
   }, []);
 
+  const setMuted = useCallback((muted: boolean) => {
+    const current = trackRef.current;
+    if (!current) return;
+    const updated = { ...current, muted };
+    trackRef.current = updated;
+    setTrack(updated);
+  }, []);
+
   useEffect(() => () => {
     if (recorderRef.current?.state === "recording") recorderRef.current.stop();
     streamRef.current?.getTracks().forEach((audioTrack) => audioTrack.stop());
     if (trackRef.current) URL.revokeObjectURL(trackRef.current.previewUrl);
   }, []);
 
-  return { track, isRecording, error, setError, startRecording, stopRecording, uploadAudio, deleteTrack, loadTrack, setClips, setVolume };
+  return { track, isRecording, error, setError, startRecording, stopRecording, uploadAudio, deleteTrack, loadTrack, setClips, setVolume, setMuted };
 }

@@ -8,7 +8,7 @@ export type HostedVideoLink = {
   thumbnailPath: string;
   videoUrl: string;
   thumbnailUrl: string;
-  url: string;
+  shareUrl: string;
   expiresAt: string;
 };
 
@@ -147,15 +147,11 @@ export async function uploadRecordingForSharing(
   }
 
   getWorkerUrl("/");
-  const projectUrl = import.meta.env.VITE_SUPABASE_URL?.trim();
-  if (!projectUrl) throw new Error("Hosted sharing is not configured. Set VITE_SUPABASE_URL.");
   const { mimeType } = getVideoFormat(recording);
   const session = await getUploadSession();
   const shareId = crypto.randomUUID();
   const file = new File([recording.blob], `${shareId}.${mimeType === "video/mp4" ? "mp4" : "webm"}`, { type: mimeType });
   const thumbnail = await createVideoThumbnail(recording.blob);
-  const shareUrl = new URL("/functions/v1/share", projectUrl);
-  shareUrl.searchParams.set("id", shareId);
 
   let shareCreated = false;
   let reservationAttempted = false;
@@ -213,13 +209,14 @@ export async function uploadRecordingForSharing(
     const workerUrl = getWorkerUrl("/");
     const videoUrl = new URL(`/media/${shareId}/video`, workerUrl).toString();
     const thumbnailUrl = new URL(`/media/${shareId}/thumbnail`, workerUrl).toString();
+    const shareUrl = new URL(`/share/${shareId}`, workerUrl).toString();
     return {
       id: share.id,
       path: videoPath,
       thumbnailPath,
       videoUrl,
       thumbnailUrl,
-      url: shareUrl.toString(),
+      shareUrl,
       expiresAt: share.expires_at,
     };
   } catch (error) {

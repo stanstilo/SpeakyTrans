@@ -1,4 +1,4 @@
-import { AudioLines, Captions, Check, CircleStop, FileAudio, Globe2, Mic2, Play, Sparkles, Trash2, Upload, WandSparkles } from "lucide-react";
+import { AudioLines, Captions, Check, CircleStop, Eye, EyeOff, FileAudio, Globe2, Mic2, Play, Sparkles, Trash2, Upload, Volume2, VolumeX, WandSparkles } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { formatTimecode, sortCaptions } from "../lib/timeline";
 import { getTranslationLanguageCode, LANGUAGES, TRANSLATION_LANGUAGES } from "../lib/languages";
@@ -21,10 +21,19 @@ type Props = {
   voiceoverRecording: boolean;
   voiceoverError: string;
   originalVolume: number;
+  videoDisabled: boolean;
+  clipAudioDisabled: boolean;
+  voiceoverDisabled: boolean;
+  canExtractAudio: boolean;
+  extractingAudio: boolean;
   selectedCaptionId: number | null;
   activeCaptionId: number | null;
   onOriginalVolumeChange: (value: number) => void;
+  onVideoDisableToggle: () => void;
+  onClipAudioToggle: () => void;
   onVoiceoverVolumeChange: (value: number) => void;
+  onVoiceoverDisableToggle: () => void;
+  onExtractAudio: () => void;
   onSelectCaption: (id: number) => void;
   onLiveCaptionsToggle: (enabled: boolean) => void;
   onSourceLanguageChange: (value: string) => void;
@@ -64,7 +73,8 @@ export function EditorPanel(props: Props) {
     onTranslationToggle, onCaptionStyleChange, onVideoFilterChange, onVoiceover, onCaptionChange,
     onCaptionDelete, onAddCaption, onVoiceoverRecord, onVoiceoverStop, onVoiceoverUpload,
     onVoiceoverDelete, onVoiceoverErrorDismiss, originalVolume, selectedCaptionId, activeCaptionId,
-    onOriginalVolumeChange, onVoiceoverVolumeChange, onSelectCaption,
+    onOriginalVolumeChange, onVideoDisableToggle, onClipAudioToggle, onVoiceoverVolumeChange, onVoiceoverDisableToggle, onExtractAudio,
+    videoDisabled, clipAudioDisabled, voiceoverDisabled, canExtractAudio, extractingAudio, onSelectCaption,
     onLiveCaptionsToggle,
   } = props;
   const voiceoverFileRef = useRef<HTMLInputElement>(null);
@@ -95,6 +105,72 @@ export function EditorPanel(props: Props) {
         <div><span className="eyebrow">YOUR EDITOR</span><h2>Make it yours</h2></div>
         <span className="panel-spark"><Sparkles size={16} /></span>
       </div>
+
+      <section className="editor-section voice-track-section">
+        <div className="section-heading"><span className="section-icon blue"><FileAudio size={15} /></span><div><h3>Track controls</h3><p>Enable or disable picture, recorded audio, and voiceover.</p></div></div>
+        <div className="voice-track-actions">
+          <button type="button" className={`voice-track-button${voiceoverRecording ? " recording" : ""}`} onClick={voiceoverRecording ? onVoiceoverStop : onVoiceoverRecord}>
+            {voiceoverRecording ? <CircleStop size={13} /> : <Mic2 size={13} />}
+            {voiceoverRecording ? "Stop take" : "Record at playhead"}
+          </button>
+          <button type="button" className="voice-track-button secondary" onClick={() => voiceoverFileRef.current?.click()} disabled={voiceoverRecording}>
+            <Upload size={13} /> Add audio
+          </button>
+          <button type="button" className="voice-track-button secondary" onClick={onExtractAudio} disabled={!canExtractAudio || extractingAudio || voiceoverRecording}>
+            <FileAudio size={13} /> {extractingAudio ? "Extracting audio…" : "Extract video audio"}
+          </button>
+          <input
+            ref={voiceoverFileRef}
+            className="visually-hidden"
+            type="file"
+            accept="audio/*"
+            aria-label="Choose voiceover audio file"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) onVoiceoverUpload(file);
+              event.target.value = "";
+            }}
+          />
+        </div>
+        {voiceoverTrack && (
+          <div className="voice-track-card">
+            <div className="voice-track-wave" aria-hidden="true"><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /></div>
+            <div className="voice-track-copy"><strong>{voiceoverTrack.name}</strong><small>{firstVoiceClip ? `Starts at ${formatTimecode(firstVoiceClip.start, 1)} · ${voiceClipTotal.toFixed(1)} sec · ${voiceoverTrack.clips.length} ${voiceoverTrack.clips.length === 1 ? "clip" : "clips"}` : "No clips on the timeline"}</small></div>
+            <button type="button" className="voice-track-delete" onClick={onVoiceoverDelete} aria-label="Delete voiceover track"><Trash2 size={13} /></button>
+          </div>
+        )}
+        <div className="volume-controls">
+          <div className="volume-control">
+            <div className="volume-control-heading">
+              <span>Video picture <b>{videoDisabled ? "Disabled" : "Enabled"}</b></span>
+              <button type="button" className="track-toggle-button" onClick={onVideoDisableToggle} aria-pressed={!videoDisabled} aria-label={videoDisabled ? "Enable video clip" : "Disable video clip"}>
+                {videoDisabled ? <Eye size={12} /> : <EyeOff size={12} />}{videoDisabled ? "Enable video" : "Disable video"}
+              </button>
+            </div>
+          </div>
+          <div className="volume-control">
+            <div className="volume-control-heading">
+              <span>Recorded voice <b>{clipAudioDisabled ? "Disabled" : "Enabled"}</b></span>
+              <button type="button" className="track-toggle-button" onClick={onClipAudioToggle} aria-pressed={!clipAudioDisabled} aria-label={clipAudioDisabled ? "Enable recorded video audio" : "Disable recorded video audio"} title="Controls all audio captured with this video clip">
+                {clipAudioDisabled ? <Volume2 size={12} /> : <VolumeX size={12} />}{clipAudioDisabled ? "Enable voice" : "Disable voice"}
+              </button>
+            </div>
+            <input type="range" min={0} max={1} step={0.01} value={originalVolume} onChange={(event) => onOriginalVolumeChange(Number(event.target.value))} aria-label="Recorded video audio volume" />
+          </div>
+          <div className="volume-control">
+            <div className="volume-control-heading">
+              <span>Voiceover track <b>{voiceoverTrack ? voiceoverDisabled ? "Disabled" : "Enabled" : "No track"}</b></span>
+              <button type="button" className="track-toggle-button" onClick={onVoiceoverDisableToggle} disabled={!voiceoverTrack} aria-pressed={Boolean(voiceoverTrack) && !voiceoverDisabled} aria-label={voiceoverDisabled ? "Enable voiceover" : "Disable voiceover"} title={voiceoverTrack ? undefined : "Record, add, or extract a voiceover track first"}>
+                {voiceoverDisabled ? <Eye size={12} /> : <EyeOff size={12} />}{voiceoverDisabled ? "Enable voice" : "Disable voice"}
+              </button>
+            </div>
+            {voiceoverTrack
+              ? <input type="range" min={0} max={1} step={0.01} value={voiceoverTrack.volume} onChange={(event) => onVoiceoverVolumeChange(Number(event.target.value))} aria-label="Voiceover volume" />
+              : <small className="audio-track-hint">Record, add, or extract a voiceover track to control it.</small>}
+          </div>
+        </div>
+        {voiceoverError && <p className="inline-error voice-track-error" role="alert">{voiceoverError}<button type="button" onClick={onVoiceoverErrorDismiss} aria-label="Dismiss voiceover error">×</button></p>}
+      </section>
 
       <section className="editor-section language-section">
         <div className="section-heading">
@@ -161,51 +237,6 @@ export function EditorPanel(props: Props) {
           {voiceoverPlaying ? "Speaking…" : "Play voiceover"}
         </button>
         <div className="local-voice-note"><Mic2 size={12} /> Uses a voice available on this device</div>
-      </section>
-
-      <section className="editor-section voice-track-section">
-        <div className="section-heading"><span className="section-icon blue"><FileAudio size={15} /></span><div><h3>Voiceover track</h3><p>Record a take or add an audio file.</p></div></div>
-        <div className="voice-track-actions">
-          <button type="button" className={`voice-track-button${voiceoverRecording ? " recording" : ""}`} onClick={voiceoverRecording ? onVoiceoverStop : onVoiceoverRecord}>
-            {voiceoverRecording ? <CircleStop size={13} /> : <Mic2 size={13} />}
-            {voiceoverRecording ? "Stop take" : "Record at playhead"}
-          </button>
-          <button type="button" className="voice-track-button secondary" onClick={() => voiceoverFileRef.current?.click()} disabled={voiceoverRecording}>
-            <Upload size={13} /> Add audio
-          </button>
-          <input
-            ref={voiceoverFileRef}
-            className="visually-hidden"
-            type="file"
-            accept="audio/*"
-            aria-label="Choose voiceover audio file"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (file) onVoiceoverUpload(file);
-              event.target.value = "";
-            }}
-          />
-        </div>
-        {voiceoverTrack && (
-          <div className="voice-track-card">
-            <div className="voice-track-wave" aria-hidden="true"><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /></div>
-            <div className="voice-track-copy"><strong>{voiceoverTrack.name}</strong><small>{firstVoiceClip ? `Starts at ${formatTimecode(firstVoiceClip.start, 1)} · ${voiceClipTotal.toFixed(1)} sec · ${voiceoverTrack.clips.length} ${voiceoverTrack.clips.length === 1 ? "clip" : "clips"}` : "No clips on the timeline"}</small></div>
-            <button type="button" className="voice-track-delete" onClick={onVoiceoverDelete} aria-label="Delete voiceover track"><Trash2 size={13} /></button>
-          </div>
-        )}
-        <div className="volume-controls">
-          <label>
-            <span>Original audio <b>{Math.round(originalVolume * 100)}%</b></span>
-            <input type="range" min={0} max={1} step={0.01} value={originalVolume} onChange={(event) => onOriginalVolumeChange(Number(event.target.value))} aria-label="Original video audio volume" />
-          </label>
-          {voiceoverTrack && (
-            <label>
-              <span>Voiceover <b>{Math.round(voiceoverTrack.volume * 100)}%</b></span>
-              <input type="range" min={0} max={1} step={0.01} value={voiceoverTrack.volume} onChange={(event) => onVoiceoverVolumeChange(Number(event.target.value))} aria-label="Voiceover volume" />
-            </label>
-          )}
-        </div>
-        {voiceoverError && <p className="inline-error voice-track-error" role="alert">{voiceoverError}<button type="button" onClick={onVoiceoverErrorDismiss} aria-label="Dismiss voiceover error">×</button></p>}
       </section>
 
       <section className="caption-list-section">

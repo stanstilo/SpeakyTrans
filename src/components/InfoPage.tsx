@@ -1,4 +1,4 @@
-import { ArrowRight, Camera, CircleHelp, Globe2, LockKeyhole, Settings2 } from "lucide-react";
+import { ArrowRight, AudioLines, Camera, CircleHelp, Globe2, LockKeyhole, Settings2 } from "lucide-react";
 import type { AppView } from "../lib/routes";
 
 type Props = {
@@ -13,7 +13,8 @@ const pageContent = {
     title: "Help center",
     description: "A few quick answers to help you get from recording to export.",
     cards: [
-      { icon: Camera, title: "Camera and microphone", text: "Allow camera and microphone access when your browser asks. If capture is unavailable, you can import a video and add captions in Studio." },
+      { icon: Camera, title: "Camera and microphone", text: "Allow camera and microphone access when your browser asks. Pause and resume an active recording to keep it in one clip, or stop to save it. If capture is unavailable, you can import a video and add captions in Studio." },
+      { icon: AudioLines, title: "Track controls", text: "At the top of Studio's editor panel, enable or disable the video picture, captured audio, and separate voiceover independently. Extract video audio into an editable timeline track." },
       { icon: Globe2, title: "Captions and translation", text: "Speech recognition depends on browser support. Translation is optional and sends caption text to MyMemory when enabled." },
       { icon: LockKeyhole, title: "Where are my videos?", text: "Recordings are stored in this browser across refreshes. Clearing browser data or deleting a video removes the local copy. Choosing Share uploads a separate public copy." },
     ],

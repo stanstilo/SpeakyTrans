@@ -60,19 +60,19 @@ export function ShareLinkDialog({ link, title, onClose, onRevoke }: Props) {
         </p>
 
         <div className="share-platform-grid" aria-label="Share link on a social platform">
-          <FacebookShareButton url={link.url} className="share-platform-button" aria-label="Share link on Facebook">
+          <FacebookShareButton url={link.shareUrl} className="share-platform-button" aria-label="Share link on Facebook">
             <FacebookIcon size={34} />
             <span>Facebook</span>
           </FacebookShareButton>
-          <XShareButton url={link.url} text={title} className="share-platform-button" aria-label="Share link on X">
+          <XShareButton url={link.shareUrl} text={title} className="share-platform-button" aria-label="Share link on X">
             <XIcon size={34} />
             <span>X</span>
           </XShareButton>
-          <WhatsappShareButton url={link.url} message={title} className="share-platform-button" aria-label="Share link on WhatsApp">
+          <WhatsappShareButton url={link.shareUrl} message={title} className="share-platform-button" aria-label="Share link on WhatsApp">
             <WhatsappIcon size={34} />
             <span>WhatsApp</span>
           </WhatsappShareButton>
-          <LinkedinShareButton url={link.url} className="share-platform-button" aria-label="Share link on LinkedIn">
+          <LinkedinShareButton url={link.shareUrl} className="share-platform-button" aria-label="Share link on LinkedIn">
             <LinkedinIcon size={34} />
             <span>LinkedIn</span>
           </LinkedinShareButton>

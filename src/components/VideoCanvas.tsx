@@ -14,6 +14,8 @@ type Props = {
   captionStyle: CaptionStyle;
   videoFilter: VideoFilter;
   volume: number;
+  videoDisabled: boolean;
+  audioDisabled: boolean;
   orientation: "portrait" | "landscape";
   isCapturing: boolean;
   isRecording: boolean;
@@ -36,6 +38,8 @@ export function VideoCanvas({
   captionStyle,
   videoFilter,
   volume,
+  videoDisabled,
+  audioDisabled,
   orientation,
   isCapturing,
   isRecording,
@@ -132,9 +136,9 @@ export function VideoCanvas({
         <div ref={frameRef} className={`video-frame ${filterClass}`} data-style={captionStyle} data-template={template?.id} data-orientation={orientation}>
           <video
             ref={videoRef}
-            className={`preview-video${mediaUrl || isCapturing ? " visible" : ""}`}
+            className={`preview-video${mediaUrl || isCapturing ? " visible" : ""}${videoDisabled ? " disabled" : ""}`}
             playsInline
-            muted={!mediaUrl || isCapturing}
+            muted={!mediaUrl || isCapturing || audioDisabled}
             onTimeUpdate={(event) => handleTimeUpdate(event.currentTarget)}
             onPlay={() => {
               setPlaying(true);

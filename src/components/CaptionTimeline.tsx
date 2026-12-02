@@ -19,11 +19,14 @@ export type TimelineSelection =
   | null;
 
 type Props = {
+  videoRef: React.RefObject<HTMLVideoElement>;
+  mediaUrl: string;
   captions: Caption[];
   interimCaption: Caption | null;
   currentTime: number;
   durationSeconds: number;
   isCaptureActive: boolean;
+  isCaptureRecording: boolean;
   canPlayback: boolean;
   isPlaying: boolean;
   hasVideo: boolean;
@@ -80,6 +83,28 @@ function snapMovingRange(start: number, duration: number, snap: (value: number) 
   if (startMoved && (!endMoved || Math.abs(byStart - start) <= Math.abs(byEnd - start))) return byStart;
   if (endMoved) return byEnd;
   return start;
+}
+
+type VideoFrame = {
+  time: number;
+  src: string;
+};
+
+function captureVideoFrame(
+  video: HTMLVideoElement,
+  canvas: HTMLCanvasElement,
+  context: CanvasRenderingContext2D,
+): string | null {
+  if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth || !video.videoHeight) return null;
+  const scale = Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
+  const width = video.videoWidth * scale;
+  const height = video.videoHeight * scale;
+  context.drawImage(video, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
+  try {
+    return canvas.toDataURL("image/jpeg", 0.55);
+  } catch {
+    return null;
+  }
 }
 
 type TimecodeFieldProps = {
@@ -150,7 +175,8 @@ function TimecodeField({ label, value, disabled, onCommit }: TimecodeFieldProps)
 
 export function CaptionTimeline(props: Props) {
   const {
-    captions, interimCaption, currentTime, durationSeconds, isCaptureActive, canPlayback, isPlaying, hasVideo, segments,
+    videoRef, mediaUrl, captions, interimCaption, currentTime, durationSeconds, isCaptureActive, canPlayback, isPlaying,
+    isCaptureRecording, hasVideo, segments,
     voiceoverTrack, selection, focusCaptionId, shortcutsEnabled, canUndo, canRedo, onUndo, onRedo, onCheckpoint,
     onNotify, onSelectionChange, onAddCaption, onSeek, onTogglePlayback, onSegmentsChange, onVoiceClipsChange,
     onVoiceVolumeChange, onCaptionChange, onCaptionTimingChange, onSplitCaption, onDeleteCaption,
@@ -163,6 +189,124 @@ export function CaptionTimeline(props: Props) {
   const [zoom, setZoom] = useState(1);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [videoFrames, setVideoFrames] = useState<VideoFrame[]>([]);
+  const liveElapsedRef = useRef(currentTime);
+  const liveCaptureRef = useRef(isCaptureRecording);
+  const durationRef = useRef(durationSeconds);
+  const lastLiveFrameTime = useRef(-1);
+  const liveFrameInterval = useRef(1);
+  liveElapsedRef.current = currentTime;
+  liveCaptureRef.current = isCaptureRecording;
+  durationRef.current = durationSeconds;
+
+  useEffect(() => {
+    let cancelled = false;
+    setVideoFrames([]);
+    lastLiveFrameTime.current = -1;
+    liveFrameInterval.current = 1;
+
+    if (isCaptureActive) {
+      const video = videoRef.current;
+      if (!video) return;
+      const canvas = document.createElement("canvas");
+      canvas.width = 120;
+      canvas.height = 54;
+      const context = canvas.getContext("2d");
+      if (!context) return;
+
+      let frameCount = 0;
+      const capture = () => {
+        if (!liveCaptureRef.current) return;
+        const time = liveElapsedRef.current;
+        if (time - lastLiveFrameTime.current < liveFrameInterval.current) return;
+        const src = captureVideoFrame(video, canvas, context);
+        if (!src) return;
+        lastLiveFrameTime.current = time;
+        frameCount += 1;
+        if (frameCount > 60 && frameCount % 60 === 1) liveFrameInterval.current *= 2;
+        setVideoFrames((frames) => frames.length >= 60
+          ? [...frames.filter((_, index) => index % 2 === 0), { time, src }]
+          : [...frames, { time, src }]);
+      };
+      capture();
+      const timer = window.setInterval(capture, 500);
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
+    }
+
+    if (!mediaUrl) return;
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    video.crossOrigin = "anonymous";
+    const canvas = document.createElement("canvas");
+    canvas.width = 120;
+    canvas.height = 54;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+
+    const waitForSeek = (time: number) => new Promise<boolean>((resolve) => {
+      let timeout = 0;
+      const finish = (success: boolean) => {
+        window.clearTimeout(timeout);
+        video.removeEventListener("seeked", onSeeked);
+        video.removeEventListener("error", onError);
+        resolve(success);
+      };
+      const onSeeked = () => finish(true);
+      const onError = () => finish(false);
+      if (Math.abs(video.currentTime - time) < 0.02) {
+        resolve(true);
+        return;
+      }
+      video.addEventListener("seeked", onSeeked, { once: true });
+      video.addEventListener("error", onError, { once: true });
+      timeout = window.setTimeout(() => finish(false), 5000);
+      video.currentTime = time;
+    });
+
+    const extractFrames = async () => {
+      const duration = Number.isFinite(video.duration) ? video.duration : durationRef.current;
+      if (duration <= 0) return;
+      const count = Math.min(24, Math.max(6, Math.ceil(duration / 2)));
+      const frames: VideoFrame[] = [];
+      for (let index = 0; index < count && !cancelled; index += 1) {
+        const time = duration * (index + 0.5) / count;
+        if (!await waitForSeek(time)) continue;
+        const src = captureVideoFrame(video, canvas, context);
+        if (src) frames.push({ time, src });
+      }
+      if (!cancelled) setVideoFrames(frames);
+    };
+
+    video.addEventListener("loadedmetadata", () => void extractFrames(), { once: true });
+    video.src = mediaUrl;
+    video.load();
+    return () => {
+      cancelled = true;
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    };
+  }, [isCaptureActive, mediaUrl, videoRef]);
+
+  const framesForRange = (start: number, end: number) => {
+    const inRange = videoFrames.filter((frame) => frame.time >= start && frame.time <= end);
+    if (inRange.length > 0) return inRange;
+    if (videoFrames.length === 0) return [];
+    const middle = (start + end) / 2;
+    return [videoFrames.reduce((nearest, frame) =>
+      Math.abs(frame.time - middle) < Math.abs(nearest.time - middle) ? frame : nearest
+    )];
+  };
+  const renderFilmstrip = (start: number, end: number) => (
+    <span className={`tl-filmstrip${videoFrames.length === 0 ? " is-placeholder" : ""}`} aria-hidden="true">
+      {framesForRange(start, end).map((frame) => <img key={`${frame.time}-${frame.src.length}`} src={frame.src} alt="" draggable={false} />)}
+    </span>
+  );
 
   const orderedCaptions = sortCaptions(captions);
   const voiceClips = voiceoverTrack?.clips ?? [];
@@ -599,19 +743,19 @@ export function CaptionTimeline(props: Props) {
             </div>
 
             <div className="tl-lane tl-video-lane" role="group" aria-label="Video track">
-              {!hasVideo ? (
-                isCaptureActive && durationSeconds > 0 ? (
+              {isCaptureActive ? (
+                durationSeconds > 0 ? (
                   // Live clip that grows while recording; it becomes an editable clip when you stop.
                   <div className="tl-clip tl-video-clip tl-recording-clip" style={{ left: 0, width: percent(durationSeconds) }} aria-label={`Recording, ${formatTimecode(durationSeconds, 1)}`}>
-                    <span className="tl-filmstrip" aria-hidden="true" />
+                    {renderFilmstrip(0, durationSeconds)}
                     <span className="tl-rec-dot" aria-hidden="true" />
                     <strong>Recording</strong>
                     <small>{formatTimecode(durationSeconds, 1)}</small>
                   </div>
                 ) : (
-                  <div className="tl-empty">{isCaptureActive ? "Recording… the clip appears here in a moment." : "Import or record a video to trim and cut it."}</div>
+                  <div className="tl-empty">Recording… the clip appears here in a moment.</div>
                 )
-              ) : (
+              ) : hasVideo ? (
                 <>
                   {cutRanges.map((range) => (
                     <div key={`cut-${range.start}`} className="tl-cut" style={{ left: percent(range.start), width: percent(range.end - range.start) }} title={`Cut ${formatTimecode(range.start)}–${formatTimecode(range.end)}`}>
@@ -647,14 +791,14 @@ export function CaptionTimeline(props: Props) {
                       title={`Clip ${index + 1} · ${formatTimecode(segment.start)}–${formatTimecode(segment.end)} · drag edges to trim`}
                     >
                       <i className="tl-handle left" data-edge="start" aria-hidden="true" />
-                      <span className="tl-filmstrip" aria-hidden="true" />
+                      {renderFilmstrip(segment.start, segment.end)}
                       <strong>Clip {index + 1}</strong>
                       <small>{(segment.end - segment.start).toFixed(1)}s</small>
                       <i className="tl-handle right" data-edge="end" aria-hidden="true" />
                     </button>
                   ))}
                 </>
-              )}
+              ) : <div className="tl-empty">Import or record a video to trim and cut it.</div>}
             </div>
 
             <div className="tl-lane tl-caption-lane" role="group" aria-label={`Caption track, ${captions.length} captions`}>

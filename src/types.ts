@@ -50,6 +50,7 @@ export type VoiceoverTrack = {
   name: string;
   sourceDuration: number;
   volume: number;
+  muted?: boolean;
   clips: VoiceoverClip[];
 };
 
@@ -62,6 +63,8 @@ export type RecordedVideoEdits = {
   captionStyle: CaptionStyle;
   videoFilter: VideoFilter;
   originalVolume: number;
+  videoDisabled?: boolean;
+  clipAudioDisabled?: boolean;
   sourceLanguage: string;
   translationEnabled: boolean;
   targetLanguage: string;

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowDownToLine, ArrowLeft, ChevronDown, CircleHelp, Clapperboard, Download, FileText, Film, FolderOpen,
-  Globe2, Monitor, MoreHorizontal, PictureInPicture2, Play, Settings2, Share2, Sparkles, Subtitles, Trash2, Video, X,
+  Globe2, Monitor, MoreHorizontal, Pause, PictureInPicture2, Play, Settings2, Share2, Sparkles, Subtitles, Trash2, Video, X,
 } from "lucide-react";
 import { RECORDING_SOURCES, type CameraCorner, type RecordingSource } from "./lib/screenCapture";
 import { CaptionTimeline, type TimelineSelection } from "./components/CaptionTimeline";
@@ -21,6 +21,7 @@ import { APP_PATHS, getAppView, type AppView } from "./lib/routes";
 import type { TemplatePreset } from "./lib/templates";
 import { translateCaption } from "./lib/translate";
 import { renderEditedVideo } from "./lib/renderEditedVideo";
+import { extractAudioFromVideo } from "./lib/extractAudioFromVideo";
 import { revokeHostedVideo, uploadRecordingForSharing, type HostedVideoLink } from "./lib/sharing";
 import {
   createId, findCaptionAt, findVoiceClipAt, MIN_SEGMENT_DURATION, resolvePlayableTime, sortCaptions,
@@ -82,6 +83,9 @@ function App() {
   const [mediaDurationSeconds, setMediaDurationSeconds] = useState(0);
   const [segments, setSegments] = useState<VideoSegment[]>([]);
   const [originalVolume, setOriginalVolume] = useState(1);
+  const [videoDisabled, setVideoDisabled] = useState(false);
+  const [clipAudioDisabled, setClipAudioDisabled] = useState(false);
+  const [extractingAudio, setExtractingAudio] = useState(false);
   const [selection, setSelection] = useState<TimelineSelection>(null);
   const [focusCaptionId, setFocusCaptionId] = useState<number | null>(null);
   const [historyVersion, setHistoryVersion] = useState(0);
@@ -130,7 +134,7 @@ function App() {
   const pendingEditSaveRef = useRef<{ recordingId: string; edits: RecordedVideoEdits } | null>(null);
   const activeMediaUrl = selectedRecording?.sourcePreviewUrl ?? selectedRecording?.previewUrl ?? mediaUrl;
   // Screen recordings keep their own shape; camera recordings and uploads use the 9:16 frame.
-  const previewOrientation = studio.captureState === "starting" || studio.captureState === "recording"
+  const previewOrientation = studio.captureState === "starting" || studio.captureState === "recording" || studio.captureState === "paused"
     ? studio.recordingSource === "camera" ? "portrait" : studio.captureOrientation
     : selectedRecording?.orientation ?? "portrait";
 
@@ -210,6 +214,8 @@ function App() {
   useEffect(() => {
     if (!selectedRecording) {
       setLoadedRecordingId(null);
+      setVideoDisabled(false);
+      setClipAudioDisabled(false);
       voiceover.loadTrack(null);
       return;
     }
@@ -220,6 +226,8 @@ function App() {
     studio.setVideoFilter(edits?.videoFilter ?? selectedRecording.videoFilter ?? "none");
     studio.setSourceLanguage(edits?.sourceLanguage ?? "en-US");
     setOriginalVolume(edits?.originalVolume ?? 1);
+    setVideoDisabled(Boolean(edits?.videoDisabled));
+    setClipAudioDisabled(Boolean(edits?.clipAudioDisabled));
     setTranslationEnabled(edits?.translationEnabled ?? false);
     setTargetLanguage(edits?.targetLanguage ?? "es");
     voiceover.loadTrack(edits?.voiceover ?? null);
@@ -261,11 +269,14 @@ function App() {
         name: voiceover.track.name,
         sourceDuration: voiceover.track.sourceDuration,
         volume: voiceover.track.volume,
+        muted: voiceover.track.muted ?? false,
         clips: voiceover.track.clips,
       } : null,
       captionStyle: studio.captionStyle,
       videoFilter: studio.videoFilter,
       originalVolume,
+      videoDisabled,
+      clipAudioDisabled,
       sourceLanguage: studio.sourceLanguage,
       translationEnabled,
       targetLanguage,
@@ -291,7 +302,7 @@ function App() {
   }, [
     selectedRecording?.id, loadedRecordingId, studio.captureState, studio.captions,
     studio.captionStyle, studio.videoFilter, studio.sourceLanguage, segments,
-    voiceover.track, originalVolume, translationEnabled, targetLanguage,
+    voiceover.track, originalVolume, videoDisabled, clipAudioDisabled, translationEnabled, targetLanguage,
     studio.persistRecordingEdits,
   ]);
 
@@ -330,7 +341,8 @@ function App() {
     const audio = voiceoverAudioRef.current;
     const track = voiceover.track;
     if (!audio || !track) return;
-    audio.volume = track.volume;
+    audio.muted = false;
+    audio.volume = track.muted ? 0 : track.volume;
     const clip = findVoiceClipAt(track.clips, timelineTime);
     const desired = clip ? clip.offset + (timelineTime - clip.start) : 0;
     if (isVideoPlaying && clip) {
@@ -378,7 +390,7 @@ function App() {
   }, [isVideoPlaying, studio.captureState, studio.videoRef]);
 
   useEffect(() => {
-    if (studio.captureState === "recording" || studio.captureState === "stopping") {
+    if (studio.captureState === "recording" || studio.captureState === "paused" || studio.captureState === "stopping") {
       setTimelineTime(studio.elapsedSeconds);
     }
   }, [studio.captureState, studio.elapsedSeconds]);
@@ -499,6 +511,8 @@ function App() {
     setMediaName(file.name);
     setMediaFile(file);
     setSelectedRecordingId(null);
+    setVideoDisabled(false);
+    setClipAudioDisabled(false);
     voiceover.deleteTrack();
     setProjectTitle(file.name.replace(/\.[^.]+$/, "") || "Untitled video");
     studio.setMediaError("");
@@ -632,7 +646,8 @@ function App() {
       const blob = await renderEditedVideo({
         sourceUrl: activeMediaUrl,
         segments: exportSegments,
-        originalVolume,
+        originalVolume: clipAudioDisabled ? 0 : originalVolume,
+        videoDisabled,
         keepSourceShape: previewOrientation === "landscape",
         captions: studio.captions,
         translationEnabled,
@@ -653,7 +668,7 @@ function App() {
   }, [
     activeMediaUrl, mediaDurationSeconds, studio.captureState, studio.captions, studio.captionStyle,
     studio.videoFilter, studio.recordingFormat, studio.setMediaError, voiceover.isRecording,
-    voiceover.track, notify, segments, originalVolume, projectTitle,
+    voiceover.track, notify, segments, originalVolume, videoDisabled, clipAudioDisabled, projectTitle,
     translationEnabled, translationLoading, liveTranslationLoading,
     targetLanguage, previewOrientation,
   ]);
@@ -666,7 +681,7 @@ function App() {
 
   /** Adds a caption at the playhead, fitted into the free gap so it never overlaps a neighbour. */
   const addManualCaption = useCallback(() => {
-    const isLive = studio.captureState === "recording";
+    const isLive = studio.captureState === "recording" || studio.captureState === "paused";
     const ordered = sortCaptions(studio.captions);
     let start = isLive ? studio.elapsedSeconds : timelineTime;
     let covering = findCaptionAt(ordered, start);
@@ -722,6 +737,27 @@ function App() {
   const uploadVoiceover = useCallback((file: File) => {
     void voiceover.uploadAudio(file, timelineTime);
   }, [timelineTime, voiceover.uploadAudio]);
+
+  const extractSourceAudio = useCallback(async () => {
+    if (!activeMediaUrl) {
+      voiceover.setError("Load a video before extracting its audio.");
+      return;
+    }
+
+    setExtractingAudio(true);
+    voiceover.setError("");
+    try {
+      const blob = await extractAudioFromVideo(activeMediaUrl);
+      const extension = blob.type.includes("mp4") ? "m4a" : "webm";
+      const baseName = mediaName.replace(/\.[^.]+$/, "") || "video";
+      const file = new File([blob], `${baseName}-audio.${extension}`, { type: blob.type });
+      if (await voiceover.uploadAudio(file, 0, mediaDurationSeconds)) notify("Video audio extracted to an editable timeline track.");
+    } catch (error) {
+      voiceover.setError(error instanceof Error ? error.message : "Could not extract audio from the video.");
+    } finally {
+      setExtractingAudio(false);
+    }
+  }, [activeMediaUrl, mediaDurationSeconds, mediaName, notify, voiceover.setError, voiceover.uploadAudio]);
 
   const exportTranscript = useCallback(() => {
     if (studio.captions.length === 0) {
@@ -873,7 +909,7 @@ function App() {
     studio.setCaptionTranslationOverlay(translationEnabled, overlayCaption);
   }, [studio.setCaptionTranslationOverlay, translationEnabled, overlayCaption]);
   const disableCapture = studio.captureState === "starting" || studio.captureState === "stopping";
-  const showCaptionOverlay = studio.captureState === "starting" || studio.captureState === "recording" || Boolean(activeMediaUrl) || !selectedRecording;
+  const showCaptionOverlay = studio.captureState === "starting" || studio.captureState === "recording" || studio.captureState === "paused" || Boolean(activeMediaUrl) || !selectedRecording;
   const canPlayback = Boolean(activeMediaUrl) && studio.captureState === "idle";
   const canDeleteRecording = Boolean(selectedRecording) && studio.captureState === "idle";
 
@@ -1018,8 +1054,10 @@ function App() {
                 captionStyle={studio.captionStyle}
                 videoFilter={studio.videoFilter}
                 volume={originalVolume}
+                videoDisabled={videoDisabled}
+                audioDisabled={clipAudioDisabled}
                 orientation={previewOrientation}
-                isCapturing={studio.captureState === "starting" || studio.captureState === "recording"}
+                isCapturing={studio.captureState === "starting" || studio.captureState === "recording" || studio.captureState === "paused"}
                 isRecording={studio.captureState === "recording"}
                 showCaptionOverlay={showCaptionOverlay}
                 onTimeChange={handlePreviewTimeChange}
@@ -1032,7 +1070,9 @@ function App() {
               <div className="capture-controls">
                 <div className="capture-info">
                   <span className={`capture-dot${studio.captureState === "recording" ? " recording" : ""}`} />
-                  <span>{studio.captureState === "recording"
+                  <span>{studio.captureState === "paused"
+                    ? "Recording paused"
+                    : studio.captureState === "recording"
                     ? studio.recordingSource === "camera" ? "Recording in progress" : "Recording your screen"
                     : studio.captureState === "starting"
                       ? studio.recordingSource === "camera" ? "Starting camera…" : "Choose what to share…"
@@ -1088,27 +1128,48 @@ function App() {
                     {studio.availableRecordingFormats.length === 0 && <option value="webm">Unavailable</option>}
                   </select>
                 </label>
-                <button
-                  type="button"
-                  className={`record-button${studio.captureState === "recording" ? " is-recording" : ""}`}
-                  onClick={() => studio.captureState === "recording" ? studio.stopRecording() : void studio.startRecording()}
-                  disabled={disableCapture || studio.availableRecordingFormats.length === 0}
-                >
-                  {studio.captureState === "recording" ? <span className="stop-square" /> : <span className="record-icon" />}
-                  {studio.captureState === "recording" ? "Stop recording" : studio.captureState === "starting" ? "Preparing…" : studio.captureState === "stopping" ? "Saving…" : "Start recording"}
-                </button>
+                {studio.captureState === "recording" || studio.captureState === "paused" ? (
+                  <div className="capture-actions">
+                    <button
+                      type="button"
+                      className="record-button capture-pause-button"
+                      onClick={studio.captureState === "recording" ? studio.pauseRecording : studio.resumeRecording}
+                    >
+                      {studio.captureState === "recording" ? <Pause size={11} /> : <Play size={11} />}
+                      {studio.captureState === "recording" ? "Pause recording" : "Resume recording"}
+                    </button>
+                    <button type="button" className="record-button is-recording" onClick={studio.stopRecording}>
+                      <span className="stop-square" /> Stop recording
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="record-button"
+                    onClick={() => void studio.startRecording()}
+                    disabled={disableCapture || studio.availableRecordingFormats.length === 0}
+                  >
+                    {studio.captureState === "starting" || studio.captureState === "stopping"
+                      ? null
+                      : <span className="record-icon" />}
+                    {studio.captureState === "starting" ? "Preparing…" : studio.captureState === "stopping" ? "Saving…" : "Start recording"}
+                  </button>
+                )}
               </div>
               {studio.mediaError && <div className="media-error" role="alert"><span>{studio.mediaError}</span><button type="button" onClick={() => studio.setMediaError("")} aria-label="Dismiss error"><X size={15} /></button></div>}
               {!studio.recognitionSupported && <p className="compatibility-note">Live speech recognition isn’t available in this browser. You can still import a video and add captions manually.</p>}
               <CaptionTimeline
+                videoRef={studio.videoRef}
+                mediaUrl={activeMediaUrl}
                 captions={studio.captions}
                 interimCaption={studio.interimCaption}
                 currentTime={timelineTime}
-                durationSeconds={Math.max(studio.elapsedSeconds, mediaDurationSeconds)}
+                durationSeconds={studio.captureState === "idle" ? Math.max(studio.elapsedSeconds, mediaDurationSeconds) : studio.elapsedSeconds}
                 isCaptureActive={studio.captureState !== "idle"}
+                isCaptureRecording={studio.captureState === "recording"}
                 canPlayback={canPlayback}
                 isPlaying={isVideoPlaying}
-                hasVideo={Boolean(activeMediaUrl) && mediaDurationSeconds > 0}
+                hasVideo={studio.captureState === "idle" && Boolean(activeMediaUrl) && mediaDurationSeconds > 0}
                 segments={segments}
                 voiceoverTrack={voiceover.track}
                 selection={selection}
@@ -1149,10 +1210,19 @@ function App() {
               voiceoverRecording={voiceover.isRecording}
               voiceoverError={voiceover.error}
               originalVolume={originalVolume}
+              videoDisabled={videoDisabled}
+              clipAudioDisabled={clipAudioDisabled}
+              voiceoverDisabled={Boolean(voiceover.track?.muted)}
+              canExtractAudio={Boolean(activeMediaUrl) && mediaDurationSeconds > 0 && studio.captureState === "idle"}
+              extractingAudio={extractingAudio}
               selectedCaptionId={selection?.kind === "caption" ? selection.id : null}
               activeCaptionId={latestCaption?.id ?? null}
               onOriginalVolumeChange={setOriginalVolume}
+              onVideoDisableToggle={() => setVideoDisabled((disabled) => !disabled)}
+              onClipAudioToggle={() => setClipAudioDisabled((disabled) => !disabled)}
               onVoiceoverVolumeChange={voiceover.setVolume}
+              onVoiceoverDisableToggle={() => voiceover.setMuted(!voiceover.track?.muted)}
+              onExtractAudio={() => void extractSourceAudio()}
               onLiveCaptionsToggle={studio.setLiveCaptionsEnabled}
               onSelectCaption={(id) => {
                 changeSelection({ kind: "caption", id });

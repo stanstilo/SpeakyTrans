@@ -19,7 +19,7 @@ Camera/microphone capture and speech recognition require a secure context (`loca
 
 Social sharing stores only an explicit copy of a recording in a private Cloudflare R2 bucket. Supabase continues to provide anonymous authentication and share metadata; a Cloudflare Worker authorizes uploads, serves public share media, and enforces R2 access. Anyone with the share link can watch or forward it, and the share dialog can revoke it.
 
-1. Copy `.env.example` to `.env.local` and set `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and `VITE_R2_WORKER_URL`.
+1. Copy `.env.example` to `.env.local` and set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`. Keep `VITE_R2_WORKER_URL` pointed at the media Pages URL (`https://speakytrans-media.pages.dev`); some networks time out on `workers.dev`.
 2. Enable anonymous sign-ins in Supabase Auth and run [`supabase/setup.sql`](./supabase/setup.sql) in the SQL editor. Existing shares are marked as Supabase-hosted and continue to work until expiry; new share records reserve R2 space transactionally.
 3. Wrangler is included in the project dependencies. Log in and create the private R2 bucket:
 
@@ -38,17 +38,17 @@ Social sharing stores only an explicit copy of a recording in a private Cloudfla
    npm run worker:deploy
    ```
 
-   Copy the deployed Worker URL (for example, `https://speakytrans-media.<account-subdomain>.workers.dev`).
+   Deploy the media Worker to Pages with `npm run pages:deploy` and use `https://speakytrans-media.pages.dev` for public media URLs. The `workers.dev` hostname may be blocked on some networks.
 6. Link the Supabase project with the Supabase CLI and configure the media Worker URL and the same R2 cleanup secret for the Edge Functions:
 
    ```sh
    supabase link --project-ref <project-ref>
-   supabase secrets set R2_WORKER_URL=<worker-url> R2_MEDIA_BASE_URL=<worker-url> R2_CLEANUP_SECRET=<same-random-secret> --project-ref <project-ref>
+   supabase secrets set R2_WORKER_URL=https://speakytrans-media.pages.dev R2_MEDIA_BASE_URL=https://speakytrans-media.pages.dev R2_CLEANUP_SECRET=<same-random-secret> --project-ref <project-ref>
    supabase functions deploy share
    supabase functions deploy cleanup-expired-shares
    ```
 
-   The share page is public so social crawlers can read preview metadata. The cleanup function uses the separate `SPEAKYTRANS_CLEANUP_SECRET` already described below.
+   New social share links use the public Pages preview route (`/share/<share-id>`), so WhatsApp, X, Facebook, and LinkedIn receive a stable Pages URL with preview metadata. Keep the Supabase `share` function deployed for previously generated Supabase-hosted links. The cleanup function uses the separate `SPEAKYTRANS_CLEANUP_SECRET` already described below.
 7. Enable the Supabase `pg_cron`, `pg_net`, and Vault extensions. Store the cleanup function URL, its secret, and the Supabase anon key in Vault, then run [`supabase/schedule-share-cleanup.sql`](./supabase/schedule-share-cleanup.sql) once:
 
    ```sql

@@ -21,7 +21,7 @@ import {
   saveRecordingEdits as saveRecordingEditsToStorage,
 } from "../lib/recordingStorage";
 
-type CaptureState = "idle" | "starting" | "recording" | "stopping";
+type CaptureState = "idle" | "starting" | "recording" | "paused" | "stopping";
 type DeleteRecordingResult = { ok: true } | { ok: false; message: string };
 
 function describeStorageError(error: unknown) {
@@ -59,6 +59,7 @@ export function useMediaStudio() {
   const animationRef = useRef<number | null>(null);
   const elapsedTimer = useRef<number | null>(null);
   const recordingStartedAt = useRef(0);
+  const recordedElapsed = useRef(0);
   const recordingActive = useRef(false);
   const recordedDuration = useRef(0);
   const captureSessionRef = useRef<CaptureSession | null>(null);
@@ -105,6 +106,10 @@ export function useMediaStudio() {
   const cameraCornerRef = useRef<CameraCorner>("bottom-right");
   const [captureOrientation, setCaptureOrientation] = useState<VideoOrientation>("portrait");
   const screenCaptureSupported = isScreenCaptureSupported();
+  const currentRecordingTime = useCallback(
+    () => recordedElapsed.current + (recordingActive.current ? elapsedSince(recordingStartedAt.current) : 0),
+    [],
+  );
   const setCameraCorner = useCallback((corner: CameraCorner) => {
     cameraCornerRef.current = corner;
     setCameraCornerState(corner);
@@ -269,7 +274,7 @@ export function useMediaStudio() {
         let interimStart: number | null = null;
         let interimEnd: number | null = null;
         let receivedFinal = false;
-        const observedAt = elapsedSince(recordingStartedAt.current);
+        const observedAt = currentRecordingTime();
         for (let index = 0; index < event.results.length; index += 1) {
           const result = event.results[index];
           const text = result[0]?.transcript?.trim() ?? "";
@@ -334,10 +339,11 @@ export function useMediaStudio() {
         }
       };
       recognition.onend = () => {
-        if (recognitionRef.current === recognition) recognitionRef.current = null;
+        if (recognitionRef.current !== recognition) return;
+        recognitionRef.current = null;
         const unfinishedText = pendingRecognitionText.current.trim();
         if (unfinishedText) {
-          commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, elapsedSince(recordingStartedAt.current));
+          commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, currentRecordingTime());
           pendingRecognitionText.current = "";
           pendingRecognitionStart.current = null;
           pendingRecognitionEnd.current = null;
@@ -359,7 +365,7 @@ export function useMediaStudio() {
     };
 
     startSession();
-  }, [commitRecognizedCaption, speechEndFor, speechStartFor]);
+  }, [commitRecognizedCaption, currentRecordingTime, speechEndFor, speechStartFor]);
 
   const setLiveCaptionsEnabled = useCallback((enabled: boolean) => {
     if (enabled && !recognitionSupported) {
@@ -382,7 +388,7 @@ export function useMediaStudio() {
     }
     const unfinishedText = pendingRecognitionText.current.trim();
     if (unfinishedText) {
-      commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, elapsedSince(recordingStartedAt.current));
+      commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, currentRecordingTime());
     }
     pendingRecognitionText.current = "";
     pendingRecognitionStart.current = null;
@@ -392,7 +398,7 @@ export function useMediaStudio() {
     const recognition = recognitionRef.current;
     recognitionRef.current = null;
     recognition?.stop();
-  }, [commitRecognizedCaption, recognitionSupported, startRecognition]);
+  }, [commitRecognizedCaption, currentRecordingTime, recognitionSupported, startRecognition]);
 
   /** Builds the captioned output canvas: 720×1280 cover for camera, the source's own shape for screen recordings. */
   const drawCaptionFrame = useCallback((keepSourceShape: boolean) => {
@@ -427,7 +433,7 @@ export function useMediaStudio() {
         context.filter = "none";
       }
 
-      const currentTime = elapsedSince(recordingStartedAt.current);
+      const currentTime = currentRecordingTime();
       const activeCaption = findCaptionAt(captionsRef.current, currentTime);
       const translationOverlay = captionTranslationOverlayRef.current;
       const text = translationOverlay.enabled
@@ -472,7 +478,7 @@ export function useMediaStudio() {
     };
 
     return { canvas, renderFrame };
-  }, []);
+  }, [currentRecordingTime]);
 
   const startRecording = useCallback(async () => {
     const format = getSupportedRecordingFormats().find((item) => item.id === recordingFormat);
@@ -575,10 +581,11 @@ export function useMediaStudio() {
       sourceRecorder.start(500);
       recorder.start(500);
       recordingStartedAt.current = performance.now();
+      recordedElapsed.current = 0;
       recordingActive.current = true;
       speechCursor.current = 0;
       voiceActivityRef.current?.stop();
-      voiceActivityRef.current = createVoiceActivityTracker(stream, () => elapsedSince(recordingStartedAt.current));
+      voiceActivityRef.current = createVoiceActivityTracker(stream, currentRecordingTime);
       pendingRecognitionText.current = "";
       pendingRecognitionStart.current = null;
       pendingRecognitionEnd.current = null;
@@ -590,7 +597,7 @@ export function useMediaStudio() {
       if (liveCaptionsEnabledRef.current) startRecognition();
       if (elapsedTimer.current !== null) window.clearInterval(elapsedTimer.current);
       elapsedTimer.current = window.setInterval(() => {
-        if (recordingActive.current) setElapsedSeconds(elapsedSince(recordingStartedAt.current));
+        if (recordingActive.current) setElapsedSeconds(currentRecordingTime());
       }, 100);
     } catch (error) {
       stopDrawLoop();
@@ -620,11 +627,96 @@ export function useMediaStudio() {
           : "Could not start recording.",
       );
     }
-  }, [drawCaptionFrame, recordingFormat, recordingSource, startRecognition, stopDrawLoop]);
+  }, [currentRecordingTime, drawCaptionFrame, recordingFormat, recordingSource, startRecognition, stopDrawLoop]);
+
+  const pauseRecording = useCallback(() => {
+    if (recorderRef.current?.state !== "recording" || sourceRecorderRef.current?.state !== "recording") {
+      setMediaError("The recording could not be paused. Stop and start a new recording.");
+      return;
+    }
+
+    const recorder = recorderRef.current;
+    const sourceRecorder = sourceRecorderRef.current;
+    try {
+      recorder.pause();
+      sourceRecorder.pause();
+    } catch (error) {
+      if (recorder.state === "paused") recorder.resume();
+      if (sourceRecorder.state === "paused") sourceRecorder.resume();
+      setMediaError(error instanceof Error ? `Could not pause recording: ${error.message}` : "Could not pause recording.");
+      return;
+    }
+
+    const pausedAt = currentRecordingTime();
+    recordedElapsed.current = pausedAt;
+    recordingActive.current = false;
+    setElapsedSeconds(pausedAt);
+    if (elapsedTimer.current !== null) {
+      window.clearInterval(elapsedTimer.current);
+      elapsedTimer.current = null;
+    }
+
+    voiceActivityRef.current?.stop();
+    voiceActivityRef.current = null;
+    recognitionEnabled.current = false;
+    if (recognitionRestartTimer.current !== null) {
+      window.clearTimeout(recognitionRestartTimer.current);
+      recognitionRestartTimer.current = null;
+    }
+    const unfinishedText = pendingRecognitionText.current.trim();
+    if (unfinishedText) {
+      commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, pausedAt);
+    }
+    pendingRecognitionText.current = "";
+    pendingRecognitionStart.current = null;
+    pendingRecognitionEnd.current = null;
+    setCaption("");
+    setInterimCaption(null);
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    recognition?.stop();
+    setCaptureState("paused");
+  }, [commitRecognizedCaption, currentRecordingTime]);
+
+  const resumeRecording = useCallback(() => {
+    const recorder = recorderRef.current;
+    const sourceRecorder = sourceRecorderRef.current;
+    const stream = streamRef.current;
+    if (recorder?.state !== "paused" || sourceRecorder?.state !== "paused" || !stream) {
+      setMediaError("The recording could not be resumed. Stop and start a new recording.");
+      return;
+    }
+
+    let recorderResumed = false;
+    let sourceRecorderResumed = false;
+    try {
+      recorder.resume();
+      recorderResumed = true;
+      sourceRecorder.resume();
+      sourceRecorderResumed = true;
+    } catch (error) {
+      if (recorderResumed) recorder.pause();
+      if (sourceRecorderResumed) sourceRecorder.pause();
+      setMediaError(error instanceof Error ? `Could not resume recording: ${error.message}` : "Could not resume recording.");
+      return;
+    }
+
+    recordingStartedAt.current = performance.now();
+    recordingActive.current = true;
+    voiceActivityRef.current = createVoiceActivityTracker(stream, currentRecordingTime);
+    setCaptureState("recording");
+    if (liveCaptionsEnabledRef.current) startRecognition();
+    if (elapsedTimer.current !== null) window.clearInterval(elapsedTimer.current);
+    elapsedTimer.current = window.setInterval(() => {
+      if (recordingActive.current) setElapsedSeconds(currentRecordingTime());
+    }, 100);
+  }, [currentRecordingTime, startRecognition]);
 
   const stopRecording = useCallback(() => {
+    const totalDuration = currentRecordingTime();
+    recordedElapsed.current = totalDuration;
     recordingActive.current = false;
-    recordedDuration.current = elapsedSince(recordingStartedAt.current);
+    recordedDuration.current = totalDuration;
     setElapsedSeconds(recordedDuration.current);
     if (elapsedTimer.current !== null) {
       window.clearInterval(elapsedTimer.current);
@@ -639,17 +731,17 @@ export function useMediaStudio() {
     recognitionRef.current = null;
     recognition?.stop();
     const recorder = recorderRef.current;
-    if (recorder?.state === "recording") {
+    if (recorder && recorder.state !== "inactive") {
       setCaptureState("stopping");
       recorder.stop();
     }
-    if (sourceRecorderRef.current?.state === "recording") sourceRecorderRef.current.stop();
+    if (sourceRecorderRef.current && sourceRecorderRef.current.state !== "inactive") sourceRecorderRef.current.stop();
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     // Releases the screen share, camera, microphone, audio mixer and compositor.
     captureSessionRef.current?.stop();
     captureSessionRef.current = null;
-  }, []);
+  }, [currentRecordingTime]);
   stopRecordingRef.current = stopRecording;
 
   const updateCaptionText = useCallback((id: number, text: string) => {
@@ -838,6 +930,8 @@ export function useMediaStudio() {
     availableRecordingFormats,
     recognitionSupported,
     startRecording,
+    pauseRecording,
+    resumeRecording,
     stopRecording,
     addCaption,
     loadCaptions,

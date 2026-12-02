@@ -17,10 +17,15 @@ type VideoShare = {
   expires_at: string;
 };
 
-type PublicVideoShare = Pick<
-  VideoShare,
-  "id" | "video_path" | "thumbnail_path" | "video_type" | "storage_provider" | "expires_at"
->;
+type PublicVideoShare = {
+  id: string;
+  title: string;
+  video_path: string;
+  thumbnail_path: string;
+  video_type: VideoShare["video_type"];
+  storage_provider: VideoShare["storage_provider"];
+  expires_at: string;
+};
 
 type SharePaths = Pick<VideoShare, "id" | "video_path" | "thumbnail_path" | "video_type">;
 
@@ -37,6 +42,11 @@ type ExpiredShare = {
   storage_provider: "r2" | "supabase";
 };
 
+type ByteRange = {
+  start: number;
+  length: number;
+};
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PART_SIZE = 8 * 1024 * 1024;
 /** R2 multipart upload IDs are opaque and can be several hundred characters long. */
@@ -44,11 +54,47 @@ const MAX_UPLOAD_ID_LENGTH = 1024;
 const MAX_THUMBNAIL_SIZE = 2 * 1024 * 1024;
 const MAX_JSON_SIZE = 64 * 1024;
 
+function parseByteRange(value: string | null, size: number): ByteRange | null | false {
+  if (value === null) return null;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(value.trim());
+  if (!match || (!match[1] && !match[2]) || size <= 0) return false;
+
+  if (!match[1]) {
+    const suffixLength = Number(match[2]);
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) return false;
+    const length = Math.min(suffixLength, size);
+    return { start: size - length, length };
+  }
+
+  const start = Number(match[1]);
+  const requestedEnd = match[2] ? Number(match[2]) : size - 1;
+  if (
+    !Number.isSafeInteger(start)
+    || !Number.isSafeInteger(requestedEnd)
+    || start < 0
+    || start >= size
+    || requestedEnd < start
+  ) return false;
+
+  const end = Math.min(requestedEnd, size - 1);
+  return { start, length: end - start + 1 };
+}
+
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
     headers: { "content-type": "application/json; charset=utf-8" },
   });
+}
+
+function escapeHtml(value: string) {
+  return value.replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "\"": "&quot;",
+    "'": "&#39;",
+  })[character] ?? character);
 }
 
 function configuredBaseUrl(value: string | undefined, name: string) {
@@ -199,7 +245,7 @@ async function getPublicShare(shareId: string, env: Env) {
 
   const url = new URL("/rest/v1/public_video_shares", configuredBaseUrl(env.SUPABASE_URL, "SUPABASE_URL"));
   url.searchParams.set("id", `eq.${shareId}`);
-  url.searchParams.set("select", "id,video_path,thumbnail_path,video_type,storage_provider,expires_at");
+  url.searchParams.set("select", "id,title,video_path,thumbnail_path,video_type,storage_provider,expires_at");
   const response = await fetch(url, {
     headers: {
       apikey: env.SUPABASE_ANON_KEY,
@@ -217,6 +263,72 @@ async function getPublicShare(shareId: string, env: Env) {
     || !validSharePaths(share)
   ) return null;
   return share;
+}
+
+async function handlePublicSharePage(request: Request, env: Env, shareId: string) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return jsonResponse({ error: "Method not allowed." }, 405);
+  }
+  const share = await getPublicShare(shareId, env);
+  if (!share) return new Response("This shared video is unavailable or has expired.", { status: 404 });
+
+  const pageUrl = escapeHtml(new URL(`/share/${share.id}`, request.url).toString());
+  const videoUrl = escapeHtml(new URL(`/media/${share.id}/video`, request.url).toString());
+  const thumbnailUrl = escapeHtml(new URL(`/media/${share.id}/thumbnail`, request.url).toString());
+  const title = escapeHtml(share.title);
+  const html = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>${title} · SpeakyTrans</title>
+    <meta name="description" content="Watch a video shared from SpeakyTrans.">
+    <link rel="canonical" href="${pageUrl}">
+    <meta property="og:site_name" content="SpeakyTrans">
+    <meta property="og:type" content="video.other">
+    <meta property="og:title" content="${title}">
+    <meta property="og:description" content="Watch this video shared from SpeakyTrans.">
+    <meta property="og:url" content="${pageUrl}">
+    <meta property="og:image" content="${thumbnailUrl}">
+    <meta property="og:image:secure_url" content="${thumbnailUrl}">
+    <meta property="og:image:type" content="image/jpeg">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:video" content="${videoUrl}">
+    <meta property="og:video:secure_url" content="${videoUrl}">
+    <meta property="og:video:type" content="${share.video_type}">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="${title}">
+    <meta name="twitter:description" content="Watch this video shared from SpeakyTrans.">
+    <meta name="twitter:image" content="${thumbnailUrl}">
+    <style>
+      * { box-sizing: border-box; }
+      body { align-items: center; background: #17151c; color: #f7f5fa; display: flex; font: 16px system-ui, sans-serif; justify-content: center; margin: 0; min-height: 100vh; padding: 24px; }
+      main { max-width: 900px; width: 100%; }
+      h1 { font-size: 20px; font-weight: 650; margin: 0 0 14px; }
+      video { background: #08080a; border-radius: 12px; display: block; max-height: 78vh; width: 100%; }
+      p { color: #bcb7c5; font-size: 13px; margin: 12px 0 0; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>${title}</h1>
+      <video controls playsinline preload="metadata" poster="${thumbnailUrl}">
+        <source src="${videoUrl}" type="${share.video_type}">
+        Your browser does not support embedded video.
+      </video>
+      <p>Shared with SpeakyTrans.</p>
+    </main>
+  </body>
+</html>`;
+  return new Response(request.method === "HEAD" ? null : html, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "public, max-age=60, must-revalidate",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; media-src https:; img-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "x-content-type-options": "nosniff",
+    },
+  });
 }
 
 async function handlePublicMedia(request: Request, env: Env, shareId: string, asset: string) {
@@ -250,27 +362,20 @@ async function handlePublicMedia(request: Request, env: Env, shareId: string, as
     return new Response(null, { status: 412, headers });
   }
 
-  let status = 200;
-  if (object.range) {
-    let start: number;
-    let length: number;
-    if ("suffix" in object.range) {
-      length = Math.min(object.range.suffix, object.size);
-      start = object.size - length;
-    } else if ("offset" in object.range && object.range.offset !== undefined) {
-      start = object.range.offset;
-      length = object.range.length ?? object.size - start;
-    } else {
-      start = 0;
-      length = object.range.length ?? object.size;
-    }
-    headers.set("content-range", `bytes ${start}-${start + length - 1}/${object.size}`);
-    headers.set("content-length", String(length));
-    status = 206;
-  } else {
-    headers.set("content-length", String(object.size));
+  const range = parseByteRange(request.headers.get("range"), object.size);
+  if (range === false) {
+    headers.set("content-range", `bytes */${object.size}`);
+    return new Response(null, { status: 416, headers });
   }
-  return new Response(object.body, { status, headers });
+  if (!range) {
+    headers.set("content-length", String(object.size));
+    return new Response(object.body, { headers });
+  }
+
+  const end = range.start + range.length - 1;
+  headers.set("content-range", `bytes ${range.start}-${end}/${object.size}`);
+  headers.set("content-length", String(range.length));
+  return new Response(object.body, { status: 206, headers });
 }
 
 async function handleCreateMultipart(env: Env, shareId: string, userId: string, token: string) {
@@ -426,6 +531,9 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   if (url.pathname === "/internal/delete-expired" && request.method === "POST") {
     return handleExpiredDelete(request, env);
   }
+
+  const sharePageMatch = /^\/share\/([0-9a-f-]{36})\/?$/.exec(url.pathname);
+  if (sharePageMatch) return handlePublicSharePage(request, env, sharePageMatch[1]);
 
   const mediaMatch = /^\/media\/([0-9a-f-]{36})\/(video|thumbnail)$/.exec(url.pathname);
   if (mediaMatch) return handlePublicMedia(request, env, mediaMatch[1], mediaMatch[2]);
