@@ -1,4 +1,5 @@
 export const APP_PATHS = {
+  Auth: "/auth",
   Studio: "/studio",
   "My videos": "/videos",
   Export: "/export",

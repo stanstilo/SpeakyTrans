@@ -1,5 +1,5 @@
 import { AudioLines, Captions, Check, CircleStop, Eye, EyeOff, FileAudio, Globe2, Mic2, Play, Sparkles, Trash2, Upload, Volume2, VolumeX, WandSparkles } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { formatTimecode, sortCaptions } from "../lib/timeline";
 import { getTranslationLanguageCode, LANGUAGES, TRANSLATION_LANGUAGES } from "../lib/languages";
 import type { Caption, CaptionStyle, VideoFilter } from "../types";
@@ -22,18 +22,24 @@ type Props = {
   voiceoverError: string;
   originalVolume: number;
   videoDisabled: boolean;
-  clipAudioDisabled: boolean;
-  voiceoverDisabled: boolean;
+  clipAudioMuted: boolean;
+  voiceoverMuted: boolean;
   canExtractAudio: boolean;
   extractingAudio: boolean;
+  canCleanAudio: boolean;
+  cleaningAudioProgress: number | null;
+  cleanAudioError: string;
+  hasCleanedAudio: boolean;
   selectedCaptionId: number | null;
   activeCaptionId: number | null;
   onOriginalVolumeChange: (value: number) => void;
   onVideoDisableToggle: () => void;
-  onClipAudioToggle: () => void;
+  onClipAudioMuteToggle: () => void;
   onVoiceoverVolumeChange: (value: number) => void;
-  onVoiceoverDisableToggle: () => void;
+  onVoiceoverMuteToggle: () => void;
   onExtractAudio: () => void;
+  onCleanAudio: () => void;
+  onClearCleanedAudio: () => void;
   onSelectCaption: (id: number) => void;
   onLiveCaptionsToggle: (enabled: boolean) => void;
   onSourceLanguageChange: (value: string) => void;
@@ -49,6 +55,7 @@ type Props = {
   onVoiceoverErrorDismiss: () => void;
   onCaptionChange: (id: number, value: string) => void;
   onCaptionDelete: (id: number) => void;
+  onCaptionBulkDelete: (ids: number[]) => void;
   onAddCaption: () => void;
 };
 
@@ -71,17 +78,37 @@ export function EditorPanel(props: Props) {
     captionStyle, videoFilter, voiceoverPlaying, onSourceLanguageChange, onTargetLanguageChange,
     voiceoverTrack, voiceoverRecording, voiceoverError,
     onTranslationToggle, onCaptionStyleChange, onVideoFilterChange, onVoiceover, onCaptionChange,
-    onCaptionDelete, onAddCaption, onVoiceoverRecord, onVoiceoverStop, onVoiceoverUpload,
+    onCaptionDelete, onCaptionBulkDelete, onAddCaption, onVoiceoverRecord, onVoiceoverStop, onVoiceoverUpload,
     onVoiceoverDelete, onVoiceoverErrorDismiss, originalVolume, selectedCaptionId, activeCaptionId,
-    onOriginalVolumeChange, onVideoDisableToggle, onClipAudioToggle, onVoiceoverVolumeChange, onVoiceoverDisableToggle, onExtractAudio,
-    videoDisabled, clipAudioDisabled, voiceoverDisabled, canExtractAudio, extractingAudio, onSelectCaption,
+    onOriginalVolumeChange, onVideoDisableToggle, onClipAudioMuteToggle, onVoiceoverVolumeChange, onVoiceoverMuteToggle, onExtractAudio,
+    videoDisabled, clipAudioMuted, voiceoverMuted, canExtractAudio, extractingAudio, onSelectCaption,
+    canCleanAudio, cleaningAudioProgress, cleanAudioError, hasCleanedAudio,
+    onCleanAudio, onClearCleanedAudio,
     onLiveCaptionsToggle,
   } = props;
   const voiceoverFileRef = useRef<HTMLInputElement>(null);
   const captionListRef = useRef<HTMLDivElement>(null);
+  const selectAllCaptionRef = useRef<HTMLInputElement>(null);
+  const [selectedCaptionIds, setSelectedCaptionIds] = useState<Set<number>>(() => new Set());
   const orderedCaptions = sortCaptions(captions);
+  const selectedIdsInList = orderedCaptions.filter((item) => selectedCaptionIds.has(item.id)).map((item) => item.id);
+  const allCaptionsSelected = orderedCaptions.length > 0 && selectedIdsInList.length === orderedCaptions.length;
   const firstVoiceClip = voiceoverTrack?.clips[0];
   const voiceClipTotal = voiceoverTrack?.clips.reduce((total, clip) => total + clip.duration, 0) ?? 0;
+
+  useEffect(() => {
+    const captionIds = new Set(captions.map((item) => item.id));
+    setSelectedCaptionIds((current) => {
+      const next = new Set([...current].filter((id) => captionIds.has(id)));
+      return next.size === current.size ? current : next;
+    });
+  }, [captions]);
+
+  useEffect(() => {
+    if (selectAllCaptionRef.current) {
+      selectAllCaptionRef.current.indeterminate = selectedIdsInList.length > 0 && !allCaptionsSelected;
+    }
+  }, [allCaptionsSelected, selectedIdsInList.length]);
 
   // Keep the selected (or currently playing) caption scrolled into view in the list.
   const highlightedId = selectedCaptionId ?? activeCaptionId;
@@ -99,15 +126,35 @@ export function EditorPanel(props: Props) {
   const spokenTranslationCode = getTranslationLanguageCode(sourceLanguage);
   const availableTargetLanguages = TRANSLATION_LANGUAGES.filter((language) => language.code !== spokenTranslationCode);
 
+  function toggleAllCaptions() {
+    setSelectedCaptionIds(allCaptionsSelected
+      ? new Set()
+      : new Set(orderedCaptions.map((item) => item.id)));
+  }
+
+  function toggleCaptionSelection(id: number) {
+    setSelectedCaptionIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function deleteSelectedCaptions() {
+    if (selectedIdsInList.length === 0) return;
+    onCaptionBulkDelete(selectedIdsInList);
+    setSelectedCaptionIds(new Set());
+  }
+
   return (
     <aside className="editor-panel" aria-label="Video editing controls">
       <div className="panel-title-row">
         <div><span className="eyebrow">YOUR EDITOR</span><h2>Make it yours</h2></div>
-        <span className="panel-spark"><Sparkles size={16} /></span>
       </div>
 
       <section className="editor-section voice-track-section">
-        <div className="section-heading"><span className="section-icon blue"><FileAudio size={15} /></span><div><h3>Track controls</h3><p>Enable or disable picture, recorded audio, and voiceover.</p></div></div>
+        <div className="section-heading"><span className="section-icon blue"><FileAudio size={15} /></span><div><h3>Track controls</h3><p>Disable the picture or mute recorded audio and voiceover.</p></div></div>
         <div className="voice-track-actions">
           <button type="button" className={`voice-track-button${voiceoverRecording ? " recording" : ""}`} onClick={voiceoverRecording ? onVoiceoverStop : onVoiceoverRecord}>
             {voiceoverRecording ? <CircleStop size={13} /> : <Mic2 size={13} />}
@@ -119,6 +166,14 @@ export function EditorPanel(props: Props) {
           <button type="button" className="voice-track-button secondary" onClick={onExtractAudio} disabled={!canExtractAudio || extractingAudio || voiceoverRecording}>
             <FileAudio size={13} /> {extractingAudio ? "Extracting audio…" : "Extract video audio"}
           </button>
+          <button type="button" className="voice-track-button secondary" onClick={onCleanAudio} disabled={!canCleanAudio || cleaningAudioProgress !== null || voiceoverRecording}>
+            <WandSparkles size={13} /> {cleaningAudioProgress !== null ? `Cleaning audio · ${Math.round(cleaningAudioProgress)}%` : hasCleanedAudio ? "Clean audio again" : "Clean audio"}
+          </button>
+          {hasCleanedAudio && (
+            <button type="button" className="voice-track-button secondary" onClick={onClearCleanedAudio} disabled={cleaningAudioProgress !== null}>
+              <Volume2 size={13} /> Use original audio
+            </button>
+          )}
           <input
             ref={voiceoverFileRef}
             className="visually-hidden"
@@ -132,6 +187,8 @@ export function EditorPanel(props: Props) {
             }}
           />
         </div>
+        <small className="audio-track-hint">Noise reduction runs on this device. Original audio and voiceover remain preserved.</small>
+        {cleanAudioError && <p className="inline-error voice-track-error" role="alert">{cleanAudioError}</p>}
         {voiceoverTrack && (
           <div className="voice-track-card">
             <div className="voice-track-wave" aria-hidden="true"><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /></div>
@@ -150,18 +207,18 @@ export function EditorPanel(props: Props) {
           </div>
           <div className="volume-control">
             <div className="volume-control-heading">
-              <span>Recorded voice <b>{clipAudioDisabled ? "Disabled" : "Enabled"}</b></span>
-              <button type="button" className="track-toggle-button" onClick={onClipAudioToggle} aria-pressed={!clipAudioDisabled} aria-label={clipAudioDisabled ? "Enable recorded video audio" : "Disable recorded video audio"} title="Controls all audio captured with this video clip">
-                {clipAudioDisabled ? <Volume2 size={12} /> : <VolumeX size={12} />}{clipAudioDisabled ? "Enable voice" : "Disable voice"}
+              <span>Recorded voice / clip audio <b>{clipAudioMuted ? "Muted" : "Unmuted"}</b></span>
+              <button type="button" className="track-toggle-button" onClick={onClipAudioMuteToggle} aria-pressed={!clipAudioMuted} aria-label={clipAudioMuted ? "Unmute recorded video audio" : "Mute recorded video audio"} title="Mutes all audio captured with this video clip">
+                {clipAudioMuted ? <Volume2 size={12} /> : <VolumeX size={12} />}{clipAudioMuted ? "Unmute voice" : "Mute voice"}
               </button>
             </div>
             <input type="range" min={0} max={1} step={0.01} value={originalVolume} onChange={(event) => onOriginalVolumeChange(Number(event.target.value))} aria-label="Recorded video audio volume" />
           </div>
           <div className="volume-control">
             <div className="volume-control-heading">
-              <span>Voiceover track <b>{voiceoverTrack ? voiceoverDisabled ? "Disabled" : "Enabled" : "No track"}</b></span>
-              <button type="button" className="track-toggle-button" onClick={onVoiceoverDisableToggle} disabled={!voiceoverTrack} aria-pressed={Boolean(voiceoverTrack) && !voiceoverDisabled} aria-label={voiceoverDisabled ? "Enable voiceover" : "Disable voiceover"} title={voiceoverTrack ? undefined : "Record, add, or extract a voiceover track first"}>
-                {voiceoverDisabled ? <Eye size={12} /> : <EyeOff size={12} />}{voiceoverDisabled ? "Enable voice" : "Disable voice"}
+              <span>Voiceover track <b>{voiceoverTrack ? voiceoverMuted ? "Muted" : "Unmuted" : "No track"}</b></span>
+              <button type="button" className="track-toggle-button" onClick={onVoiceoverMuteToggle} disabled={!voiceoverTrack} aria-pressed={Boolean(voiceoverTrack) && !voiceoverMuted} aria-label={voiceoverMuted ? "Unmute voiceover" : "Mute voiceover"} title={voiceoverTrack ? undefined : "Record, add, or extract a voiceover track first"}>
+                {voiceoverMuted ? <Volume2 size={12} /> : <VolumeX size={12} />}{voiceoverMuted ? "Unmute voice" : "Mute voice"}
               </button>
             </div>
             {voiceoverTrack
@@ -245,32 +302,53 @@ export function EditorPanel(props: Props) {
         {captions.length === 0 ? (
           <div className="caption-empty"><div className="caption-empty-icon"><Captions size={16} /></div><p>Your words will land here.</p><span>Start recording or add a line to begin.</span></div>
         ) : (
-          <div className="caption-list" ref={captionListRef}>
-            {orderedCaptions.map((item) => (
-              <div
-                className={`caption-item${item.id === selectedCaptionId ? " selected" : ""}${item.id === activeCaptionId ? " active" : ""}`}
-                key={item.id}
-                data-caption-id={item.id}
-              >
-                <button type="button" className="caption-time" onClick={() => onSelectCaption(item.id)} title={`${formatTimecode(item.start)} – ${formatTimecode(item.end)}`} aria-label={`Select caption at ${formatTimecode(item.start)}`}>
-                  {formatTimecode(item.start, 1)}
+          <>
+            <div className="caption-bulk-actions">
+              <label className="caption-select-all">
+                <input ref={selectAllCaptionRef} type="checkbox" checked={allCaptionsSelected} onChange={toggleAllCaptions} />
+                Select all
+              </label>
+              {selectedIdsInList.length > 0 && (
+                <button type="button" className="caption-bulk-delete" onClick={deleteSelectedCaptions}>
+                  <Trash2 size={11} /> Delete {selectedIdsInList.length} selected
                 </button>
-                <div className="caption-text-edit">
-                  <textarea
-                    rows={Math.min(3, Math.max(1, Math.ceil(item.text.length / 30)))}
-                    value={item.text}
-                    onFocus={() => {
-                      if (item.id !== selectedCaptionId) onSelectCaption(item.id);
-                    }}
-                    onChange={(event) => onCaptionChange(item.id, event.target.value)}
-                    aria-label={`Edit caption at ${formatTimecode(item.start)}`}
-                  />
-                  {item.translation && item.translationLanguage === targetLanguage && <small>{item.translation}</small>}
+              )}
+            </div>
+            <div className="caption-list" ref={captionListRef}>
+              {orderedCaptions.map((item) => (
+                <div
+                  className={`caption-item${item.id === selectedCaptionId ? " selected" : ""}${item.id === activeCaptionId ? " active" : ""}${selectedCaptionIds.has(item.id) ? " bulk-selected" : ""}`}
+                  key={item.id}
+                  data-caption-id={item.id}
+                >
+                  <label className="caption-row-select">
+                    <input
+                      type="checkbox"
+                      checked={selectedCaptionIds.has(item.id)}
+                      onChange={() => toggleCaptionSelection(item.id)}
+                      aria-label={`Select caption at ${formatTimecode(item.start)}`}
+                    />
+                  </label>
+                  <button type="button" className="caption-time" onClick={() => onSelectCaption(item.id)} title={`${formatTimecode(item.start)} – ${formatTimecode(item.end)}`} aria-label={`Select caption at ${formatTimecode(item.start)}`}>
+                    {formatTimecode(item.start, 1)}
+                  </button>
+                  <div className="caption-text-edit">
+                    <textarea
+                      rows={Math.min(3, Math.max(1, Math.ceil(item.text.length / 30)))}
+                      value={item.text}
+                      onFocus={() => {
+                        if (item.id !== selectedCaptionId) onSelectCaption(item.id);
+                      }}
+                      onChange={(event) => onCaptionChange(item.id, event.target.value)}
+                      aria-label={`Edit caption at ${formatTimecode(item.start)}`}
+                    />
+                    {item.translation && item.translationLanguage === targetLanguage && <small>{item.translation}</small>}
+                  </div>
+                  <button type="button" className="caption-delete" onClick={() => onCaptionDelete(item.id)} aria-label="Delete caption">×</button>
                 </div>
-                <button type="button" className="caption-delete" onClick={() => onCaptionDelete(item.id)} aria-label="Delete caption">×</button>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          </>
         )}
       </section>
     </aside>

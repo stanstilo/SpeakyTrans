@@ -48,12 +48,7 @@ async function getUploadSession() {
   if (sessionError) throw new Error(`Could not start a secure upload: ${sessionError.message}`);
   if (sessionData.session) return sessionData.session;
 
-  const { data, error } = await supabase.auth.signInAnonymously();
-  if (error) {
-    throw new Error(`Could not start a secure upload: ${error.message}. Enable anonymous sign-ins in Supabase Auth.`);
-  }
-  if (!data.session) throw new Error("Supabase did not create an upload session. Please try again.");
-  return data.session;
+  throw new Error("Your sign-in session has expired. Sign in again to create a share link.");
 }
 
 async function workerRequest(path: string, accessToken: string, init: RequestInit = {}) {

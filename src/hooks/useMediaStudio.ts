@@ -9,6 +9,7 @@ import type {
   SpeechRecognitionEvent,
   VideoFilter,
 } from "../types";
+import { captionLines, cleanTranscript, drawScriptWord, loadScriptFont } from "../lib/captionText";
 import { getSupportedRecordingFormats, type VideoFormat } from "../lib/videoFormats";
 import { findCaptionAt, MIN_CAPTION_DURATION } from "../lib/timeline";
 import { createVoiceActivityTracker, findSpeechEnd, findSpeechStart, type VoiceActivityTracker } from "../lib/voiceActivity";
@@ -50,12 +51,28 @@ function estimateSpeechDuration(text: string): number {
   return Math.max(0.5, text.trim().split(/\s+/).length * 0.32);
 }
 
+function appendCaptionText(current: string, addition: string): string {
+  const cleanAddition = addition.trim();
+  return cleanAddition ? [current, cleanAddition].filter(Boolean).join(" ") : current;
+}
+
+function waitForRecognitionEnd(promise: Promise<void>, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timeout = window.setTimeout(() => resolve(false), timeoutMs);
+    void promise.then(() => {
+      window.clearTimeout(timeout);
+      resolve(true);
+    });
+  });
+}
+
 export function useMediaStudio() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const sourceRecorderRef = useRef<MediaRecorder | null>(null);
   const recognitionRef = useRef<SpeechRecognition | null>(null);
+  const recognitionDrainRef = useRef<Promise<void> | null>(null);
   const animationRef = useRef<number | null>(null);
   const elapsedTimer = useRef<number | null>(null);
   const recordingStartedAt = useRef(0);
@@ -91,7 +108,7 @@ export function useMediaStudio() {
   const [sourceLanguage, setSourceLanguage] = useState("en-US");
   const sourceLanguageRef = useRef(sourceLanguage);
   sourceLanguageRef.current = sourceLanguage;
-  const [captionStyle, setCaptionStyle] = useState<CaptionStyle>("highlight");
+  const [captionStyle, setCaptionStyle] = useState<CaptionStyle>("minimal");
   const [videoFilter, setVideoFilter] = useState<VideoFilter>("none");
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [mediaError, setMediaError] = useState("");
@@ -189,24 +206,24 @@ export function useMediaStudio() {
   const addRecognizedCaption = useCallback((text: string, start: number, end: number) => {
     const cleanText = text.trim();
     if (!cleanText) return;
-    setCaptions((current) => {
-      const ordered = [...current].sort((first, second) => first.start - second.start);
-      const previous = ordered[ordered.length - 1];
-      let safeStart = Math.max(0, start);
-      const updated = [...current];
-      if (previous && previous.end > safeStart) {
-        if (safeStart - previous.start >= MIN_CAPTION_DURATION) {
-          // Trim the previous line's on-screen hold so the new line starts on time.
-          const index = updated.findIndex((item) => item.id === previous.id);
-          updated[index] = { ...previous, end: safeStart };
-        } else {
-          safeStart = previous.end;
-        }
+    const current = captionsRef.current;
+    const ordered = [...current].sort((first, second) => first.start - second.start);
+    const previous = ordered[ordered.length - 1];
+    let safeStart = Math.max(0, start);
+    const updated = [...current];
+    if (previous && previous.end > safeStart) {
+      if (safeStart - previous.start >= MIN_CAPTION_DURATION) {
+        // Trim the previous line's on-screen hold so the new line starts on time.
+        const index = updated.findIndex((item) => item.id === previous.id);
+        updated[index] = { ...previous, end: safeStart };
+      } else {
+        safeStart = previous.end;
       }
-      const spokenEnd = Math.max(end, safeStart + Math.min(estimateSpeechDuration(cleanText), 1));
-      updated.push({ id: Date.now() + Math.random(), text: cleanText, start: safeStart, end: spokenEnd + CAPTION_HOLD_SECONDS });
-      return updated;
-    });
+    }
+    const spokenEnd = Math.max(end, safeStart + Math.min(estimateSpeechDuration(cleanText), 1));
+    updated.push({ id: Date.now() + Math.random(), text: cleanText, start: safeStart, end: spokenEnd + CAPTION_HOLD_SECONDS });
+    captionsRef.current = updated;
+    setCaptions(updated);
   }, []);
 
   /** When the words first reported at `observedAt` were actually spoken (from mic levels, else a latency estimate). */
@@ -238,6 +255,13 @@ export function useMediaStudio() {
     voiceActivityRef.current?.stop();
   }, []);
 
+  const releaseCaptureSession = useCallback(() => {
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+    captureSessionRef.current?.stop();
+    captureSessionRef.current = null;
+  }, []);
+
   const startRecognition = useCallback(() => {
     const Recognition = getRecognitionConstructor();
     if (!Recognition) {
@@ -245,18 +269,30 @@ export function useMediaStudio() {
       setMediaError("Live captions are not supported in this browser. Try a recent version of Chrome or Edge.");
       return;
     }
+    if (recognitionRef.current) {
+      recognitionEnabled.current = true;
+      return;
+    }
 
     recognitionEnabled.current = true;
     recognitionRetryAttempt.current = 0;
     recognitionErrorShown.current = false;
 
-    const scheduleRestart = (startSession: () => void) => {
+    // Recent words kept on screen when the browser ends one session and a new one starts.
+    let carriedText = "";
+
+    const scheduleRestart = (startSession: () => void, useBackoff = true) => {
       if (!recordingActive.current || !recognitionEnabled.current || recognitionRestartTimer.current !== null) return;
-      const delay = Math.min(250 * (2 ** recognitionRetryAttempt.current), 4000);
-      recognitionRetryAttempt.current += 1;
+      const delay = useBackoff ? Math.min(250 * (2 ** recognitionRetryAttempt.current), 1000) : 0;
+      if (useBackoff) recognitionRetryAttempt.current += 1;
       recognitionRestartTimer.current = window.setTimeout(() => {
         recognitionRestartTimer.current = null;
-        if (recordingActive.current && recognitionEnabled.current) startSession();
+        if (!recordingActive.current || !recognitionEnabled.current) return;
+        if (recognitionRef.current) {
+          scheduleRestart(startSession);
+          return;
+        }
+        startSession();
       }, delay);
     };
 
@@ -265,6 +301,8 @@ export function useMediaStudio() {
       const recognition = new Recognition();
       const finalizedResults = new Set<number>();
       const resultStartedAt = new Map<number, number>();
+      let sessionFinalizedText = carriedText;
+      const sessionStartedAt = performance.now();
       recognition.lang = sourceLanguageRef.current;
       recognition.continuous = true;
       recognition.interimResults = true;
@@ -277,11 +315,12 @@ export function useMediaStudio() {
         const observedAt = currentRecordingTime();
         for (let index = 0; index < event.results.length; index += 1) {
           const result = event.results[index];
-          const text = result[0]?.transcript?.trim() ?? "";
+          const text = cleanTranscript(result[0]?.transcript ?? "", recognition.lang);
           if (!text) continue;
           if (result.isFinal) {
             if (!finalizedResults.has(index)) {
               finalizedResults.add(index);
+              sessionFinalizedText = appendCaptionText(sessionFinalizedText, text);
               commitRecognizedCaption(text, resultStartedAt.get(index) ?? null, observedAt);
               resultStartedAt.delete(index);
               receivedFinal = true;
@@ -299,7 +338,7 @@ export function useMediaStudio() {
         pendingRecognitionStart.current = interimStart;
         pendingRecognitionEnd.current = interimEnd;
         const interimText = pendingRecognitionText.current;
-        setCaption(interimText);
+        setCaption(appendCaptionText(sessionFinalizedText, interimText));
         setInterimCaption(interimText && interimStart !== null
           ? {
               id: -1,
@@ -309,14 +348,22 @@ export function useMediaStudio() {
             }
           : null);
         if (receivedFinal || pendingRecognitionText.current) recognitionRetryAttempt.current = 0;
+        if (receivedFinal || pendingRecognitionText.current) {
+          if (recognitionRestartTimer.current !== null) {
+            window.clearTimeout(recognitionRestartTimer.current);
+            recognitionRestartTimer.current = null;
+          }
+        }
         if (recognitionErrorShown.current && (receivedFinal || pendingRecognitionText.current)) {
           recognitionErrorShown.current = false;
           setMediaError("");
         }
       };
       recognition.onerror = (event) => {
+        if (recognitionRef.current !== recognition || !recognitionEnabled.current) return;
         const error = event.error;
-        if (!error || error === "no-speech" || error === "aborted") return;
+        if (!error) return;
+        if (error === "no-speech" || error === "aborted") return; // onend restarts
         const fatalMessages: Record<string, string> = {
           "not-allowed": "Live captions are blocked. Allow speech recognition or microphone access in your browser settings.",
           "service-not-allowed": "This browser does not allow its speech recognition service. Try another supported browser.",
@@ -336,6 +383,8 @@ export function useMediaStudio() {
             window.clearTimeout(recognitionRestartTimer.current);
             recognitionRestartTimer.current = null;
           }
+        } else {
+          scheduleRestart(startSession);
         }
       };
       recognition.onend = () => {
@@ -344,13 +393,20 @@ export function useMediaStudio() {
         const unfinishedText = pendingRecognitionText.current.trim();
         if (unfinishedText) {
           commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, currentRecordingTime());
+          sessionFinalizedText = appendCaptionText(sessionFinalizedText, unfinishedText);
           pendingRecognitionText.current = "";
           pendingRecognitionStart.current = null;
           pendingRecognitionEnd.current = null;
-          setCaption("");
-          setInterimCaption(null);
         }
-        if (recordingActive.current && recognitionEnabled.current) scheduleRestart(startSession);
+        carriedText = sessionFinalizedText.split(/\s+/).slice(-12).join(" ");
+        setCaption(sessionFinalizedText);
+        setInterimCaption(null);
+        if (recordingActive.current && recognitionEnabled.current && liveCaptionsEnabledRef.current) {
+          // Restart at once, but back off if sessions are ending almost immediately.
+          scheduleRestart(startSession, performance.now() - sessionStartedAt < 1000);
+        } else {
+          recognitionEnabled.current = false;
+        }
       };
       recognitionRef.current = recognition;
       try {
@@ -411,6 +467,7 @@ export function useMediaStudio() {
     canvas.width = width;
     canvas.height = height;
     const landscape = width > height;
+    loadScriptFont();
 
     const renderFrame = () => {
       context.fillStyle = "#19191c";
@@ -443,7 +500,14 @@ export function useMediaStudio() {
       const shortSide = Math.min(width, height);
       const scaleFactor = shortSide / 1280;
       const style = captionStyleRef.current;
-      const fontSize = Math.max(20, Math.round(shortSide * 0.044));
+      // One script word at a time. Translations keep full lines so they stay readable.
+      if (!translationOverlay.enabled && (style === "minimal" || style === "highlight")) {
+        const word = text.trim().split(/\s+/).pop() ?? "";
+        drawScriptWord(context, word, width / 2, height * (landscape ? 0.78 : 0.72), Math.round(shortSide * 0.13), width * 0.82);
+        return;
+      }
+      const clean = style === "minimal";
+      const fontSize = Math.max(20, Math.round(shortSide * (clean ? 0.05 : 0.044)));
       context.textAlign = "center";
       context.textBaseline = "middle";
       context.font = `700 ${fontSize}px Arial, sans-serif`;
@@ -459,9 +523,11 @@ export function useMediaStudio() {
         } else line = next;
       });
       if (line) lines.push(line);
+      // Newest words stay inside the frame.
+      const visibleLines = clean ? captionLines(words, words.length - 1, true) : lines.slice(-2);
       const lineHeight = fontSize * 1.24;
       const boxWidth = Math.min(maxWidth + 44 * scaleFactor, width - 32);
-      const boxHeight = lines.length * lineHeight + 24 * scaleFactor;
+      const boxHeight = visibleLines.length * lineHeight + 24 * scaleFactor;
       const boxX = (width - boxWidth) / 2;
       const boxY = height * (landscape ? 0.85 : 0.78) - boxHeight / 2;
 
@@ -472,9 +538,18 @@ export function useMediaStudio() {
         context.fill();
       }
       context.fillStyle = style === "highlight" ? "#1c1830" : "#ffffff";
-      lines.forEach((captionLine, index) => {
+      if (clean) {
+        // White text with a soft shadow so it reads on bright footage without a box.
+        context.shadowColor = "rgba(0, 0, 0, .85)";
+        context.shadowBlur = 8 * scaleFactor;
+        context.shadowOffsetY = 2 * scaleFactor;
+      }
+      visibleLines.forEach((captionLine, index) => {
         context.fillText(captionLine, width / 2, boxY + 12 * scaleFactor + lineHeight * (index + 0.5), maxWidth);
       });
+      context.shadowColor = "transparent";
+      context.shadowBlur = 0;
+      context.shadowOffsetY = 0;
     };
 
     return { canvas, renderFrame };
@@ -540,6 +615,24 @@ export function useMediaStudio() {
       recorder.onerror = () => setMediaError("The browser could not finish this recording. Try again or use another browser.");
       recorder.onstop = async () => {
         stopDrawLoop();
+        const recognitionDrain = recognitionDrainRef.current;
+        if (recognitionDrain) {
+          const recognitionEnded = await waitForRecognitionEnd(recognitionDrain, 1000);
+          recognitionDrainRef.current = null;
+          if (!recognitionEnded && recognitionRef.current) {
+            recognitionEnabled.current = false;
+            const unfinishedText = pendingRecognitionText.current.trim();
+            if (unfinishedText) {
+              commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, currentRecordingTime());
+            }
+            pendingRecognitionText.current = "";
+            pendingRecognitionStart.current = null;
+            pendingRecognitionEnd.current = null;
+            recognitionRef.current = null;
+          }
+        }
+        setInterimCaption(null);
+        releaseCaptureSession();
         const recording = new Blob(chunks, { type: recorder.mimeType || format.mimeType });
         if (recording.size > 0) {
           const sourceBlob = await sourceRecording;
@@ -589,6 +682,7 @@ export function useMediaStudio() {
       pendingRecognitionText.current = "";
       pendingRecognitionStart.current = null;
       pendingRecognitionEnd.current = null;
+      captionsRef.current = [];
       setCaptions([]);
       setCaption("");
       setInterimCaption(null);
@@ -627,7 +721,7 @@ export function useMediaStudio() {
           : "Could not start recording.",
       );
     }
-  }, [currentRecordingTime, drawCaptionFrame, recordingFormat, recordingSource, startRecognition, stopDrawLoop]);
+  }, [commitRecognizedCaption, currentRecordingTime, drawCaptionFrame, recordingFormat, recordingSource, releaseCaptureSession, startRecognition, stopDrawLoop]);
 
   const pauseRecording = useCallback(() => {
     if (recorderRef.current?.state !== "recording" || sourceRecorderRef.current?.state !== "recording") {
@@ -658,23 +752,25 @@ export function useMediaStudio() {
 
     voiceActivityRef.current?.stop();
     voiceActivityRef.current = null;
-    recognitionEnabled.current = false;
     if (recognitionRestartTimer.current !== null) {
       window.clearTimeout(recognitionRestartTimer.current);
       recognitionRestartTimer.current = null;
     }
-    const unfinishedText = pendingRecognitionText.current.trim();
-    if (unfinishedText) {
-      commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, pausedAt);
-    }
-    pendingRecognitionText.current = "";
-    pendingRecognitionStart.current = null;
-    pendingRecognitionEnd.current = null;
-    setCaption("");
-    setInterimCaption(null);
     const recognition = recognitionRef.current;
-    recognitionRef.current = null;
-    recognition?.stop();
+    if (recognition && recognitionEnabled.current) {
+      recognition.stop();
+    } else {
+      recognitionEnabled.current = false;
+      const unfinishedText = pendingRecognitionText.current.trim();
+      if (unfinishedText) {
+        commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, pausedAt);
+      }
+      pendingRecognitionText.current = "";
+      pendingRecognitionStart.current = null;
+      pendingRecognitionEnd.current = null;
+      setCaption("");
+      setInterimCaption(null);
+    }
     setCaptureState("paused");
   }, [commitRecognizedCaption, currentRecordingTime]);
 
@@ -722,26 +818,58 @@ export function useMediaStudio() {
       window.clearInterval(elapsedTimer.current);
       elapsedTimer.current = null;
     }
-    recognitionEnabled.current = false;
     if (recognitionRestartTimer.current !== null) {
       window.clearTimeout(recognitionRestartTimer.current);
       recognitionRestartTimer.current = null;
     }
+    voiceActivityRef.current?.stop();
+    voiceActivityRef.current = null;
     const recognition = recognitionRef.current;
-    recognitionRef.current = null;
-    recognition?.stop();
+    if (recognition && recognitionEnabled.current) {
+      recognitionDrainRef.current = new Promise<void>((resolve) => {
+        const onend = recognition.onend;
+        recognition.onend = () => {
+          try {
+            onend?.();
+          } finally {
+            resolve();
+          }
+        };
+      });
+      recognition.stop();
+    } else {
+      recognitionEnabled.current = false;
+      const unfinishedText = pendingRecognitionText.current.trim();
+      if (unfinishedText) {
+        commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, totalDuration);
+      }
+      pendingRecognitionText.current = "";
+      pendingRecognitionStart.current = null;
+      pendingRecognitionEnd.current = null;
+    }
+    setInterimCaption(null);
     const recorder = recorderRef.current;
     if (recorder && recorder.state !== "inactive") {
       setCaptureState("stopping");
       recorder.stop();
     }
     if (sourceRecorderRef.current && sourceRecorderRef.current.state !== "inactive") sourceRecorderRef.current.stop();
-    streamRef.current?.getTracks().forEach((track) => track.stop());
-    streamRef.current = null;
-    // Releases the screen share, camera, microphone, audio mixer and compositor.
-    captureSessionRef.current?.stop();
-    captureSessionRef.current = null;
-  }, [currentRecordingTime]);
+    if (!recorder || recorder.state === "inactive") {
+      recognitionDrainRef.current = null;
+      if (recognitionRef.current) {
+        recognitionEnabled.current = false;
+        const unfinishedText = pendingRecognitionText.current.trim();
+        if (unfinishedText) {
+          commitRecognizedCaption(unfinishedText, pendingRecognitionStart.current, totalDuration);
+        }
+        pendingRecognitionText.current = "";
+        pendingRecognitionStart.current = null;
+        pendingRecognitionEnd.current = null;
+        recognitionRef.current = null;
+      }
+      releaseCaptureSession();
+    }
+  }, [commitRecognizedCaption, currentRecordingTime, releaseCaptureSession]);
   stopRecordingRef.current = stopRecording;
 
   const updateCaptionText = useCallback((id: number, text: string) => {

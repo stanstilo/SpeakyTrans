@@ -17,10 +17,10 @@ Camera/microphone capture and speech recognition require a secure context (`loca
 
 ## Hosted sharing setup
 
-Social sharing stores only an explicit copy of a recording in a private Cloudflare R2 bucket. Supabase continues to provide anonymous authentication and share metadata; a Cloudflare Worker authorizes uploads, serves public share media, and enforces R2 access. Anyone with the share link can watch or forward it, and the share dialog can revoke it.
+Social sharing stores only an explicit copy of a recording in a private Cloudflare R2 bucket. Supabase provides account authentication and share metadata; a Cloudflare Worker authorizes uploads, serves public share media, and enforces R2 access. Anyone with the share link can watch or forward it, and the share dialog can revoke it.
 
 1. Copy `.env.example` to `.env.local` and set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`. Keep `VITE_R2_WORKER_URL` pointed at the media Pages URL (`https://speakytrans-media.pages.dev`); some networks time out on `workers.dev`.
-2. Enable anonymous sign-ins in Supabase Auth and run [`supabase/setup.sql`](./supabase/setup.sql) in the SQL editor. Existing shares are marked as Supabase-hosted and continue to work until expiry; new share records reserve R2 space transactionally.
+2. Enable the Email provider in Supabase Auth and add your local and deployed app URLs (including `/auth`) to Authentication → URL Configuration. The Studio requires an authenticated account; email confirmation behavior follows the Supabase project's Auth settings. Run [`supabase/setup.sql`](./supabase/setup.sql) in the SQL editor. Existing shares are marked as Supabase-hosted and continue to work until expiry; new share records reserve R2 space transactionally.
 3. Wrangler is included in the project dependencies. Log in and create the private R2 bucket:
 
    ```sh
@@ -64,19 +64,20 @@ Social sharing stores only an explicit copy of a recording in a private Cloudfla
 
 8. Restart Vite after configuring `.env.local`. For local Worker development, run `npm run worker:dev` in a separate terminal; Wrangler uses local R2 emulation by default.
 
-Uploads use authenticated 8 MiB multipart chunks through the Worker, avoiding Workers' 100 MB request-body limit on the free plan. The R2 bucket remains private; the Worker streams media and supports byte-range playback for the video player and social previews. Server-side limits are 250 MiB per video and 1 GiB of active share reservations per anonymous user. Shares expire after 10 days, the share page rejects expired links immediately, and scheduled cleanup processes up to 1,000 expired shares per run every 15 minutes. Existing Supabase-hosted shares are preserved until they expire and are cleaned from their original bucket. The share dialog shows the expiry and supports earlier revocation.
+Uploads use authenticated 8 MiB multipart chunks through the Worker, avoiding Workers' 100 MB request-body limit on the free plan. The R2 bucket remains private; the Worker streams media and supports byte-range playback for the video player and social previews. Server-side limits are 250 MiB per video and 1 GiB of active share reservations per account. Shares expire after 10 days, the share page rejects expired links immediately, and scheduled cleanup processes up to 1,000 expired shares per run every 15 minutes. Existing Supabase-hosted shares are preserved until they expire and are cleaned from their original bucket. The share dialog shows the expiry and supports earlier revocation.
 
 Cloudflare R2's free Standard allowance is 10 GB-month of storage, 1 million Class A operations, and 10 million Class B operations per month; egress is free. The allowance does not accumulate month to month, and storage or operation use above the free allowance is billable. See [R2 pricing](https://developers.cloudflare.com/r2/pricing/). React Share opens composers for Facebook, X, WhatsApp, and LinkedIn; Instagram, TikTok, and YouTube do not provide generic link composers, so the share panel provides a copy-link action instead of a native video upload.
 
 ## Routes
 
-- `/studio` — record or edit a video; `/` redirects here.
+- `/auth` — create an account or sign in with Supabase Email authentication.
+- `/studio` — record or edit a video; requires sign-in; `/` redirects here.
 - `/videos` — browse recordings; `/my-videos` redirects here.
 - `/export` — download recorded videos, transcripts, or subtitles.
 - `/templates` — apply a caption style and filter, then continue in Studio.
 - `/help` and `/settings` — product guidance and local privacy/recording details.
 
-The sidebar navigation updates the URL, and browser back/forward navigation works across these views.
+All routes other than `/auth` require an authenticated account. The sidebar navigation updates the URL, and browser back/forward navigation works across these views. Sign out from the top bar. Authentication is managed by Supabase; recordings and edits remain in the browser's IndexedDB and are not moved to a cloud account.
 
 ## Template design research
 
@@ -87,11 +88,11 @@ The template gallery uses category-led discovery and editable creative starting 
 ## Architecture and product choices
 
 - React + TypeScript + Vite provide a small component-based client app with a fast local workflow.
-- Camera/media capture, recording, speech synthesis, captions, and exports use browser APIs. Recorded video blobs and their metadata are stored in IndexedDB so the library survives refreshes; caption corrections and timing, trims/cuts, voiceover audio and clip edits, caption style, filter, volume, and translation settings are also saved per recording. These remain on this device unless shared. Optional hosted sharing keeps authentication and metadata in Supabase, with share copies stored in Cloudflare R2 and served through a Cloudflare Worker.
+- Camera/media capture, recording, speech synthesis, captions, and exports use browser APIs. Recorded video blobs and their metadata are stored in IndexedDB so the library survives refreshes; caption corrections and timing, trims/cuts, voiceover audio and clip edits, optional on-device GTCRN WebAssembly noise reduction, caption style, filters and layered video effects, volume, and translation settings are also saved per recording. Audio cleanup runs locally in browsers with AudioWorklet and MediaRecorder support; recordings are not uploaded for processing. These remain on this device unless shared. Optional hosted sharing keeps authentication and metadata in Supabase, with share copies stored in Cloudflare R2 and served through a Cloudflare Worker.
 - Before recording, choose MP4 or WebM from the formats supported by the current browser. No conversion is attempted; a browser only offers MP4 when its `MediaRecorder` can encode it.
 - Recognition uses the browser's Web Speech API when available. Interrupted recognition sessions automatically restart, and unfinished interim speech is preserved when a session ends. Caption timing is best-effort because browser recognition does not provide word-level timecodes; edit the generated phrases on the timeline as needed. Caption accuracy and latency still depend on the browser's speech service and network. Caption text is kept in memory. Translation is optional: it sends finalized captions and briefly debounced interim speech text to MyMemory's public translation endpoint. When enabled, the video overlay and edited export show the selected target language rather than silently falling back to the source language; pending translations are labeled while they load. Do not enable translation for sensitive speech.
 - Speech synthesis can preview source or translated captions using a device voice; this is not AI voice cloning or a separately mixed dubbed-video track. Video export composites visible captions into a browser-supported recording format locally.
-- Exports include the original MP4/WebM recording, a rendered edited video (trim, captions, filter, and voiceover) in a browser-supported format, plain text transcript, and SRT captions. Camera recordings also keep a clean source copy for later edits. Each completed recording appears immediately in **My videos**, where it can be previewed, exported, or deleted independently. The video library and per-recording edit state persist across browser refreshes using IndexedDB; deleting a recording removes its local media and saved edits.
+- Exports include the original MP4/WebM recording, a rendered edited video (trim, captions, color filters, layered effects, and voiceover) in a browser-supported format, plain text transcript, and SRT captions. Camera recordings also keep a clean source copy for later edits. Each completed recording appears immediately in **My videos**, where it can be previewed, exported, or deleted independently. The video library and per-recording edit state persist across browser refreshes using IndexedDB; deleting a recording removes its local media and saved edits.
 - Sharing from **My videos**, **Export**, or Studio uploads a separate copy to private Cloudflare R2, then opens React Share composers for supported services using a preview page with social metadata. The copy-link action copies the direct playable Worker video URL. Anyone with either link can view the video; revoke access from the share panel.
 
 ## Core workflows
@@ -102,6 +103,8 @@ The template gallery uses category-led discovery and editable creative starting 
 - Scrub the timeline to seek and play/pause the preview, select a caption clip to correct its text or timing, and add manual captions at the playhead.
 - Drag caption clips to reposition them, trim their ends with the clip handles, split captions at the playhead, and edit text and precise start/end times.
 - Set a non-destructive video in/out range. Record a voiceover at the playhead or upload an audio track, then drag that track to sync it.
+- Use **Clean audio** to reduce background noise in the existing video audio on this device. The original audio stays available and any separate voiceover is preserved. Cleaned audio is saved with recorded videos; for imported videos it remains available for the current project session.
+- Open **Browse effects gallery** in Studio to layer color, retro, blur, and simple motion effects. They update the preview and edited export; AI/AR effects, object tracking, speed ramps, and transitions are not included yet.
 - Export the original source or render an edited MP4/WebM with the selected trim, corrected caption text/timing, color filter, and voiceover mixed into the video.
 - Browse all completed recordings in **My videos** and choose when to preview, export, or delete each one.
 - Upload camera or screen recordings to R2 and share the playable link through supported social composers.
@@ -112,4 +115,4 @@ The template gallery uses category-led discovery and editable creative starting 
 
 ### Privacy and limits
 
-Camera/microphone access requires explicit browser permission. Speech recognition may be handled by the browser vendor's recognition service, depending on browser implementation. Translation sends recognized text to the third-party MyMemory service only after translation is enabled. Recordings and their edit state are stored in this browser's IndexedDB and may be removed if the user clears browser data or the browser evicts site storage. Media remains local unless the user explicitly shares a recording; sharing uploads a copy to a private R2 bucket served through a public Worker route. Supabase stores only authentication and share metadata. Shared links can be forwarded and remain available until revoked or expired; third-party social platforms may cache previews.
+Camera/microphone access requires explicit browser permission. Speech recognition may be handled by the browser vendor's recognition service, depending on browser implementation. Translation sends recognized text to the third-party MyMemory service only after translation is enabled. GTCRN audio cleanup uses a locally loaded WebAssembly model and does not send audio to a server. Recordings and their edit state are stored in this browser's IndexedDB and may be removed if the user clears browser data or the browser evicts site storage. Media remains local unless the user explicitly shares a recording; sharing uploads a copy to a private R2 bucket served through a public Worker route. Supabase stores only authentication and share metadata. Shared links can be forwarded and remain available until revoked or expired; third-party social platforms may cache previews.

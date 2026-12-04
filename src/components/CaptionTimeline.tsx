@@ -688,8 +688,14 @@ export function CaptionTimeline(props: Props) {
             type="button"
             onClick={onTogglePlayback}
             disabled={!canPlayback}
-            aria-label={isPlaying ? "Pause preview" : "Play preview"}
-            title={!canPlayback ? "Upload or select a video to play" : isPlaying ? "Pause (Space)" : "Play (Space)"}
+            aria-label={selection?.kind === "voice"
+              ? isPlaying ? "Pause voiceover track" : "Play voiceover track"
+              : isPlaying ? "Pause preview" : "Play preview"}
+            title={!canPlayback
+              ? "Upload a video or add voiceover audio to play"
+              : selection?.kind === "voice"
+                ? isPlaying ? "Pause voiceover track (Space)" : "Play selected voiceover track (Space)"
+                : isPlaying ? "Pause (Space)" : "Play (Space)"}
           >
             {isPlaying ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
           </button>

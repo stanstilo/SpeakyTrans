@@ -1,7 +1,8 @@
-import type { Caption, CaptionStyle, VideoFilter, VideoSegment, VoiceoverTrack } from "../types";
+import type { Caption, CaptionStyle, VideoEffectId, VideoFilter, VideoSegment, VoiceoverTrack } from "../types";
 import { outputSize } from "./screenCapture";
 import { findCaptionAt, findVoiceClipAt, outputDuration } from "./timeline";
 import { getSupportedRecordingFormats, type VideoFormat } from "./videoFormats";
+import { createVideoEffectPatterns, drawVideoEffectOverlays, getCombinedVideoFilter, hasVideoEffect } from "./videoEffects";
 
 type RenderEditedVideoOptions = {
   sourceUrl: string;
@@ -16,7 +17,9 @@ type RenderEditedVideoOptions = {
   targetLanguage: string;
   captionStyle: CaptionStyle;
   videoFilter: VideoFilter;
+  videoEffects?: VideoEffectId[];
   voiceover: VoiceoverTrack | null;
+  cleanedAudioBlob?: Blob | null;
   format: VideoFormat;
   onProgress: (progress: number) => void;
 };
@@ -93,7 +96,7 @@ function waitForSeek(video: HTMLMediaElement, targetTime: number): Promise<void>
   });
 }
 
-function waitForAudioMetadata(audio: HTMLAudioElement): Promise<void> {
+function waitForAudioMetadata(audio: HTMLAudioElement, description = "voiceover"): Promise<void> {
   if (audio.readyState >= HTMLMediaElement.HAVE_METADATA) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const cleanup = () => {
@@ -106,19 +109,12 @@ function waitForAudioMetadata(audio: HTMLAudioElement): Promise<void> {
     };
     const onError = () => {
       cleanup();
-      reject(new Error("The voiceover audio could not be opened."));
+      reject(new Error(`The ${description} audio could not be opened.`));
     };
     audio.addEventListener("loadedmetadata", onLoaded, { once: true });
     audio.addEventListener("error", onError, { once: true });
     audio.load();
   });
-}
-
-function applyFilter(filter: VideoFilter): string {
-  if (filter === "warm") return "sepia(.18) saturate(1.12) hue-rotate(-6deg)";
-  if (filter === "mono") return "grayscale(1)";
-  if (filter === "cool") return "saturate(.9) hue-rotate(11deg) brightness(1.03)";
-  return "none";
 }
 
 function drawCaption(
@@ -197,6 +193,10 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   canvas.height = size.height;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("This browser could not create the video rendering canvas.");
+  const videoEffects = options.videoEffects ?? [];
+  const effectPatterns = videoEffects.includes("film-grain") || videoEffects.includes("halftone")
+    ? createVideoEffectPatterns(context)
+    : { grain: null, halftone: null };
   const outputStream = canvas.captureStream(30);
   const AudioContextConstructor = window.AudioContext;
   if (!AudioContextConstructor) {
@@ -207,8 +207,39 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   const audioDestination = audioContext.createMediaStreamDestination();
   const sourceAudio = audioContext.createMediaElementSource(video);
   const sourceGain = audioContext.createGain();
-  sourceGain.gain.value = Math.max(0, Math.min(1, options.originalVolume));
+  sourceGain.gain.value = options.cleanedAudioBlob ? 0 : Math.max(0, Math.min(1, options.originalVolume));
   sourceAudio.connect(sourceGain).connect(audioDestination);
+
+  let cleanedAudio: HTMLAudioElement | null = null;
+  let cleanedAudioGain: GainNode | null = null;
+  let cleanedAudioUrl: string | null = null;
+  const cleanupAudioSetup = async () => {
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    cleanedAudio?.pause();
+    cleanedAudio?.removeAttribute("src");
+    cleanedAudio?.load();
+    if (cleanedAudioUrl) URL.revokeObjectURL(cleanedAudioUrl);
+    outputStream.getTracks().forEach((track) => track.stop());
+    await audioContext.close();
+  };
+  if (options.cleanedAudioBlob) {
+    cleanedAudio = document.createElement("audio");
+    cleanedAudioUrl = URL.createObjectURL(options.cleanedAudioBlob);
+    cleanedAudio.src = cleanedAudioUrl;
+    cleanedAudio.preload = "auto";
+    try {
+      await waitForAudioMetadata(cleanedAudio, "cleaned");
+      const cleanedAudioSource = audioContext.createMediaElementSource(cleanedAudio);
+      cleanedAudioGain = audioContext.createGain();
+      cleanedAudioGain.gain.value = 0;
+      cleanedAudioSource.connect(cleanedAudioGain).connect(audioDestination);
+    } catch (error) {
+      await cleanupAudioSetup();
+      throw error;
+    }
+  }
 
   let voiceAudio: HTMLAudioElement | null = null;
   let voiceGain: GainNode | null = null;
@@ -217,11 +248,19 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     voiceAudio = document.createElement("audio");
     voiceAudio.src = voiceover.previewUrl;
     voiceAudio.preload = "auto";
-    await waitForAudioMetadata(voiceAudio);
-    const voiceSource = audioContext.createMediaElementSource(voiceAudio);
-    voiceGain = audioContext.createGain();
-    voiceGain.gain.value = 0;
-    voiceSource.connect(voiceGain).connect(audioDestination);
+    try {
+      await waitForAudioMetadata(voiceAudio);
+      const voiceSource = audioContext.createMediaElementSource(voiceAudio);
+      voiceGain = audioContext.createGain();
+      voiceGain.gain.value = 0;
+      voiceSource.connect(voiceGain).connect(audioDestination);
+    } catch (error) {
+      voiceAudio.pause();
+      voiceAudio.removeAttribute("src");
+      voiceAudio.load();
+      await cleanupAudioSetup();
+      throw error;
+    }
   }
 
   audioDestination.stream.getAudioTracks().forEach((track) => outputStream.addTrack(track));
@@ -233,11 +272,15 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     cancelled = true;
     cancelAnimationFrame(animationId);
     video.pause();
+    cleanedAudio?.pause();
     voiceAudio?.pause();
     outputStream.getTracks().forEach((track) => track.stop());
     void audioContext.close();
     video.removeAttribute("src");
     video.load();
+    cleanedAudio?.removeAttribute("src");
+    cleanedAudio?.load();
+    if (cleanedAudioUrl) URL.revokeObjectURL(cleanedAudioUrl);
   };
 
   const drawFrame = (videoTime: number) => {
@@ -249,9 +292,19 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         : Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
       const drawnWidth = video.videoWidth * scale;
       const drawnHeight = video.videoHeight * scale;
-      context.filter = applyFilter(videoFilter);
-      context.drawImage(video, (canvas.width - drawnWidth) / 2, (canvas.height - drawnHeight) / 2, drawnWidth, drawnHeight);
-      context.filter = "none";
+      const zoom = hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1;
+      const shakeX = hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
+      const shakeY = hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
+      context.save();
+      context.translate(canvas.width / 2 + shakeX, canvas.height / 2 + shakeY);
+      context.scale(
+        zoom * (hasVideoEffect(videoEffects, "mirror") ? -1 : 1),
+        zoom * (hasVideoEffect(videoEffects, "flip-vertical") ? -1 : 1),
+      );
+      context.filter = getCombinedVideoFilter(videoFilter, videoEffects);
+      context.drawImage(video, -drawnWidth / 2, -drawnHeight / 2, drawnWidth, drawnHeight);
+      context.restore();
+      drawVideoEffectOverlays(context, videoEffects, canvas.width, canvas.height, videoTime, effectPatterns);
     }
     drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, canvas.width, canvas.height);
   };
@@ -271,6 +324,23 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     if (playing && voiceAudio.paused) void voiceAudio.play().catch(() => undefined);
   };
 
+  let cleanedAudioPlaybackError: Error | null = null;
+  let cleanedAudioPlayStarting = false;
+  const syncCleanedAudio = (videoTime: number, playing: boolean) => {
+    if (!cleanedAudio || !cleanedAudioGain) return;
+    if (Math.abs(cleanedAudio.currentTime - videoTime) > 0.2) cleanedAudio.currentTime = videoTime;
+    cleanedAudioGain.gain.value = playing ? Math.max(0, Math.min(1, options.originalVolume)) : 0;
+    if (playing && cleanedAudio.paused && !cleanedAudioPlayStarting && !cleanedAudioPlaybackError) {
+      cleanedAudioPlayStarting = true;
+      void cleanedAudio.play().then(() => {
+        cleanedAudioPlayStarting = false;
+      }, (error: unknown) => {
+        cleanedAudioPlayStarting = false;
+        cleanedAudioPlaybackError = error instanceof Error ? error : new Error("Could not play the cleaned audio during export.");
+      });
+    }
+  };
+
   const playSegment = (segment: VideoSegment, completedBefore: number) => new Promise<void>((resolve, reject) => {
     const tick = () => {
       if (cancelled) {
@@ -280,10 +350,16 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       const videoTime = video.currentTime;
       drawFrame(videoTime);
       syncVoice(videoTime, true);
+      syncCleanedAudio(videoTime, true);
+      if (cleanedAudioPlaybackError) {
+        reject(cleanedAudioPlaybackError);
+        return;
+      }
       const done = Math.max(0, Math.min(segment.end, videoTime) - segment.start);
       onProgress(Math.min(99, Math.max(0, ((completedBefore + done) / totalDuration) * 100)));
       if (videoTime >= segment.end - 0.01 || video.ended) {
         video.pause();
+        cleanedAudio?.pause();
         voiceAudio?.pause();
         resolve();
         return;
@@ -321,6 +397,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
           await waitForSeek(video, segment.start);
           drawFrame(segment.start);
           syncVoice(segment.start, false);
+          syncCleanedAudio(segment.start, false);
           // Record only while a kept segment plays; pausing across cuts joins the segments seamlessly.
           if (index === 0) recorder.start(250);
           else if (recorder.state === "paused") recorder.resume();

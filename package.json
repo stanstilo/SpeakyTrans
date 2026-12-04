@@ -13,6 +13,7 @@
     "pages:deploy": "npm run pages:build && cd cloudflare/pages && wrangler pages deploy --branch main"
   },
   "dependencies": {
+    "@sapphi-red/web-noise-suppressor": "^0.4.2",
     "@supabase/supabase-js": "^2.120.0",
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",

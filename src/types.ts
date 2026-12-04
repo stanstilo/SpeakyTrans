@@ -9,6 +9,11 @@ export type Caption = {
 
 export type CaptionStyle = "classic" | "highlight" | "minimal";
 export type VideoFilter = "none" | "warm" | "mono" | "cool";
+export type VideoEffectId =
+  | "brightness" | "contrast" | "exposure" | "saturation" | "black-white" | "sepia"
+  | "vignette" | "glow" | "invert" | "vhs" | "film-grain" | "glitch" | "halftone"
+  | "cartoon" | "thermal" | "night-vision" | "crt-scanlines" | "soft-blur"
+  | "mirror" | "flip-vertical" | "zoom" | "camera-shake";
 
 export type RecordedVideo = {
   id: string;
@@ -60,10 +65,13 @@ export type RecordedVideoEdits = {
   captions: Caption[];
   segments: VideoSegment[];
   voiceover: PersistedVoiceoverTrack | null;
+  cleanedAudioBlob?: Blob | null;
   captionStyle: CaptionStyle;
   videoFilter: VideoFilter;
+  videoEffects?: VideoEffectId[];
   originalVolume: number;
   videoDisabled?: boolean;
+  clipAudioMuted?: boolean;
   clipAudioDisabled?: boolean;
   sourceLanguage: string;
   translationEnabled: boolean;
