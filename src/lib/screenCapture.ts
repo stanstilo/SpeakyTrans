@@ -1,5 +1,6 @@
 export type RecordingSource = "camera" | "screen" | "screen-camera";
 export type CameraCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
+export type CameraBubblePosition = { x: number; y: number };
 export type VideoOrientation = "portrait" | "landscape";
 
 export const RECORDING_SOURCES: { id: RecordingSource; label: string; description: string }[] = [
@@ -63,8 +64,12 @@ function even(value: number): number {
 }
 
 export type CaptureSession = {
-  /** Clean video (no captions) plus mixed audio: shown in the preview and saved as the editable source. */
+  /** Clean video (no captions) plus mixed audio, including the camera bubble when selected. */
   stream: MediaStream;
+  /** The live screen/camera stream shown in the editor preview. */
+  previewStream: MediaStream;
+  /** Webcam video used by the live, draggable preview bubble. */
+  cameraStream: MediaStream | null;
   orientation: VideoOrientation;
   /** Fires when the user ends screen sharing from the browser's own "Stop sharing" control. */
   screenTrack: MediaStreamTrack | null;
@@ -90,10 +95,14 @@ function describeError(error: unknown, what: "screen" | "camera" | "microphone")
 }
 
 /**
- * Opens the camera, the screen, or the screen with a camera bubble. The camera bubble corner is read
- * every frame through `getCameraCorner`, so it can be moved while recording.
+ * Opens the camera, the screen, or the screen with a camera bubble. Bubble placement is read on each
+ * frame so it can be repositioned while recording.
  */
-export async function openCaptureSession(source: RecordingSource, getCameraCorner: () => CameraCorner): Promise<CaptureSession> {
+export async function openCaptureSession(
+  source: RecordingSource,
+  getCameraCorner: () => CameraCorner,
+  getCameraPosition: () => CameraBubblePosition | null,
+): Promise<CaptureSession> {
   const cleanups: (() => void)[] = [];
   const stop = () => {
     cleanups.splice(0).reverse().forEach((cleanup) => {
@@ -112,7 +121,7 @@ export async function openCaptureSession(source: RecordingSource, getCameraCorne
         throw describeError(error, "camera");
       });
       cleanups.push(stopTracks(camera));
-      return { stream: camera, orientation: "portrait", screenTrack: null, warning: "", stop };
+      return { stream: camera, previewStream: camera, cameraStream: null, orientation: "portrait", screenTrack: null, warning: "", stop };
     }
 
     if (!isScreenCaptureSupported()) throw new CaptureError("Screen recording isn't supported in this browser. Try a recent desktop Chrome, Edge, or Firefox.");
@@ -168,12 +177,18 @@ export async function openCaptureSession(source: RecordingSource, getCameraCorne
 
     let videoTrack = screenTrack;
     const cameraTracks = camera?.getVideoTracks() ?? [];
+    if (source === "screen-camera" && cameraTracks.length === 0) {
+      throw new CaptureError("The camera did not provide a live video track. Check camera permissions and try again.");
+    }
     if (source === "screen-camera" && cameraTracks.length > 0) {
       const cameraVideo = await playHidden(new MediaStream(cameraTracks));
       cleanups.push(() => {
         cameraVideo.pause();
         cameraVideo.srcObject = null;
       });
+      if (!cameraVideo.videoWidth || !cameraVideo.videoHeight) {
+        throw new CaptureError("The camera did not provide live video frames. Check camera permissions and try again.");
+      }
       const scale = Math.min(1, 1920 / Math.max(sourceWidth, sourceHeight));
       const canvas = document.createElement("canvas");
       canvas.width = even(sourceWidth * scale);
@@ -197,8 +212,15 @@ export async function openCaptureSession(source: RecordingSource, getCameraCorne
         const diameter = Math.round(shortSide * 0.26);
         const margin = Math.round(shortSide * 0.035);
         const corner = getCameraCorner();
-        const x = corner.endsWith("left") ? margin : width - margin - diameter;
-        const y = corner.startsWith("top") ? margin : height - margin - diameter;
+        const position = getCameraPosition();
+        const maxX = width - diameter;
+        const maxY = height - diameter;
+        const x = position
+          ? Math.round(Math.min(1, Math.max(0, position.x)) * maxX)
+          : corner.endsWith("left") ? margin : maxX - margin;
+        const y = position
+          ? Math.round(Math.min(1, Math.max(0, position.y)) * maxY)
+          : corner.startsWith("top") ? margin : maxY - margin;
         const radius = diameter / 2;
         context.save();
         context.beginPath();
@@ -226,7 +248,14 @@ export async function openCaptureSession(source: RecordingSource, getCameraCorne
       videoTrack = composed.getVideoTracks()[0];
     }
 
-    return { stream: new MediaStream([videoTrack, ...audioTracks]), orientation, screenTrack, warning, stop };
+    const stream = new MediaStream([videoTrack, ...audioTracks]);
+    const previewStream = source === "screen-camera"
+      ? new MediaStream([screenTrack, ...audioTracks])
+      : stream;
+    const cameraStream = source === "screen-camera" && cameraTracks.length > 0
+      ? new MediaStream(cameraTracks)
+      : null;
+    return { stream, previewStream, cameraStream, orientation, screenTrack, warning, stop };
   } catch (error) {
     stop();
     throw error instanceof CaptureError ? error : describeError(error, source === "camera" ? "camera" : "screen");

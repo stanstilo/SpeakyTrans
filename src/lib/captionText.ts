@@ -1,4 +1,273 @@
+import type {
+  CaptionCustomization,
+  CaptionFont,
+  CaptionStyle,
+} from "../types";
+
 const FILLERS = /(^|\s)(?:u+m+|u+h+|u+h+m+|e+r+m+)(?:[,.…]+)?(?=\s|$)/gi;
+
+export const DEFAULT_CAPTION_CUSTOMIZATION: CaptionCustomization = {
+  font: "dm-sans",
+  fontSize: 100,
+  primaryColor: "#ffffff",
+  secondaryColor: "#ffd166",
+  accentPlacement: "alternating",
+  accentWordCount: 1,
+  manualWordSelections: {},
+  strokeWidth: 0,
+  strokeColor: "#111111",
+  shadow: true,
+  backgroundMode: "preset",
+  backgroundColor: "#121216",
+  backgroundOpacity: 78,
+  activeHighlight: "fill",
+  emphasisMode: "automatic",
+  emphasisStyle: "scale",
+  emphasisWords: ["important", "amazing", "best", "never", "always", "love", "wow", "stop", "now", "new", "free"],
+  revealAnimation: "none",
+};
+
+export function createDefaultCaptionCustomization(): CaptionCustomization {
+  return {
+    ...DEFAULT_CAPTION_CUSTOMIZATION,
+    manualWordSelections: {},
+    emphasisWords: [...DEFAULT_CAPTION_CUSTOMIZATION.emphasisWords],
+  };
+}
+
+export const CAPTION_FONT_OPTIONS: { id: CaptionFont; label: string; family: string; weight: number }[] = [
+  { id: "dm-sans", label: "DM Sans · Clean", family: '"DM Sans", "Noto Sans", Arial, sans-serif', weight: 700 },
+  { id: "manrope", label: "Manrope · Modern", family: '"Manrope", "DM Sans", sans-serif', weight: 800 },
+  { id: "noto-sans", label: "Noto Sans · Subtitle", family: '"Noto Sans", "Noto Sans Arabic", "Noto Sans Bengali", "Noto Sans Devanagari", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans Telugu", "Noto Sans Thai", sans-serif', weight: 700 },
+  { id: "arial", label: "Arial · Classic", family: 'Arial, "Segoe UI", sans-serif', weight: 700 },
+  { id: "impact", label: "Impact · Display", family: 'Impact, "Arial Black", sans-serif', weight: 800 },
+];
+
+export function getCaptionFont(font: CaptionFont) {
+  return CAPTION_FONT_OPTIONS.find((option) => option.id === font) ?? CAPTION_FONT_OPTIONS[0];
+}
+
+export function getCaptionWordTiming(text: string, time: number, start: number, end: number) {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return { index: -1, progress: 0 };
+  if (!Number.isFinite(time) || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+    return { index: words.length - 1, progress: 1 };
+  }
+  const weights = words.map((word) => {
+    const punctuationPause = /[.!?]$/.test(word) ? 4 : /[,;:]$/.test(word) ? 2 : 0;
+    return Math.max(2, word.replace(/[.,!?;:]/g, "").length) + punctuationPause;
+  });
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  const progress = Math.max(0, Math.min(1, (time - start) / Math.max(0.3, end - start)));
+  const target = progress * total;
+  let spoken = 0;
+  for (let index = 0; index < weights.length; index += 1) {
+    const weight = weights[index];
+    if (target <= spoken + weight || index === weights.length - 1) {
+      return {
+        index,
+        progress: Math.max(0, Math.min(1, (target - spoken) / weight)),
+      };
+    }
+    spoken += weight;
+  }
+  return { index: words.length - 1, progress: 1 };
+}
+
+export function getCaptionAccentIndexes(
+  count: number,
+  placement: CaptionCustomization["accentPlacement"],
+  accentWordCount: number,
+  manual: number[],
+) {
+  const selected = new Set<number>();
+  const amount = Math.max(1, Math.min(5, Math.round(accentWordCount)));
+  if (placement === "start") {
+    for (let index = 0; index < Math.min(amount, count); index += 1) selected.add(index);
+  } else if (placement === "end") {
+    for (let index = Math.max(0, count - amount); index < count; index += 1) selected.add(index);
+  } else if (placement === "middle") {
+    const start = Math.max(0, Math.floor((count - amount) / 2));
+    for (let index = start; index < Math.min(count, start + amount); index += 1) selected.add(index);
+  } else if (placement === "alternating") {
+    for (let index = 0; index < count; index += 2) selected.add(index);
+  } else {
+    manual.forEach((index) => {
+      if (Number.isInteger(index) && index >= 0 && index < count) selected.add(index);
+    });
+  }
+  return selected;
+}
+
+const AUTOMATIC_EMPHASIS = new Set(DEFAULT_CAPTION_CUSTOMIZATION.emphasisWords);
+
+export function isCaptionWordEmphasized(
+  word: string,
+  customization: CaptionCustomization,
+) {
+  if (customization.emphasisMode === "off") return false;
+  const normalized = word.toLocaleLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+  if (!normalized) return false;
+  if (customization.emphasisMode === "automatic") {
+    return AUTOMATIC_EMPHASIS.has(normalized) || /[!?]$/.test(word);
+  }
+  const terms = new Set(customization.emphasisWords.map((item) => item.trim().toLocaleLowerCase()).filter(Boolean));
+  return terms.has(normalized);
+}
+
+export function getCaptionBackgroundColor(hex: string, opacity: number) {
+  const match = /^#?([0-9a-f]{6})$/i.exec(hex);
+  if (!match) return `rgba(18, 18, 22, ${Math.max(0, Math.min(1, opacity / 100))})`;
+  const value = Number.parseInt(match[1], 16);
+  return `rgba(${value >> 16}, ${(value >> 8) & 255}, ${value & 255}, ${Math.max(0, Math.min(1, opacity / 100))})`;
+}
+
+type DrawStyledCaptionOptions = {
+  captionId?: number;
+  activeWordIndex: number;
+  activeWordProgress: number;
+  captionStyle: CaptionStyle;
+};
+
+/** Draws a timed, word-styled caption and returns its rendered box dimensions. */
+export function drawStyledCaption(
+  context: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxWidth: number,
+  fontSize: number,
+  customization: CaptionCustomization,
+  options: DrawStyledCaptionOptions,
+) {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (!words.length || maxWidth <= 0 || fontSize <= 0) return { width: 0, height: 0 };
+  const font = getCaptionFont(customization.font);
+  const manual = options.captionId === undefined
+    ? []
+    : customization.manualWordSelections[options.captionId] ?? [];
+  const accented = getCaptionAccentIndexes(words.length, customization.accentPlacement, customization.accentWordCount, manual);
+  const spacing = fontSize * 0.28;
+  const contentWidth = Math.max(1, maxWidth - fontSize * 0.6);
+  const lines: { indexes: number[]; width: number }[] = [];
+  context.save();
+  context.textAlign = "left";
+  context.textBaseline = "middle";
+  context.font = `${font.weight} ${fontSize}px ${font.family}`;
+
+  words.forEach((word, index) => {
+    const emphatic = isCaptionWordEmphasized(word, customization);
+    const visibleWord = emphatic && customization.emphasisStyle === "uppercase" ? word.toLocaleUpperCase() : word;
+    const visibleFontSize = emphatic && customization.emphasisStyle === "scale" ? fontSize * 1.14 : fontSize;
+    const visibleWeight = emphatic && customization.emphasisStyle === "bold" ? 900 : font.weight;
+    context.font = `${visibleWeight} ${visibleFontSize}px ${font.family}`;
+    const measured = context.measureText(visibleWord).width;
+    let line = lines[lines.length - 1];
+    if (!line || (line.width + spacing + measured > contentWidth && line.indexes.length > 0)) {
+      line = { indexes: [], width: 0 };
+      lines.push(line);
+    }
+    if (line.indexes.length) line.width += spacing;
+    line.indexes.push(index);
+    line.width += Math.min(measured, contentWidth);
+  });
+
+  const lineHeight = fontSize * 1.24;
+  const paddingX = fontSize * 0.3;
+  const paddingY = fontSize * 0.2;
+  const boxWidth = Math.min(maxWidth, Math.max(...lines.map((line) => line.width)) + paddingX * 2);
+  const boxHeight = lines.length * lineHeight + paddingY * 2;
+  const boxX = x - boxWidth / 2;
+  const boxY = y - boxHeight / 2;
+  if (customization.backgroundMode === "custom"
+    || (customization.backgroundMode === "preset" && options.captionStyle !== "minimal")) {
+    context.fillStyle = customization.backgroundMode === "custom"
+      ? getCaptionBackgroundColor(customization.backgroundColor, customization.backgroundOpacity)
+      : options.captionStyle === "highlight" ? "#b8a4ff" : "rgba(12, 12, 14, .78)";
+    context.beginPath();
+    context.roundRect(boxX, boxY, boxWidth, boxHeight, fontSize * 0.2);
+    context.fill();
+  }
+
+  const activeIndex = Math.max(0, Math.min(options.activeWordIndex, words.length - 1));
+  lines.forEach((line, lineIndex) => {
+    const lineY = y + (lineIndex - (lines.length - 1) / 2) * lineHeight;
+    let cursor = x - line.width / 2;
+    line.indexes.forEach((index) => {
+      if (index > activeIndex) return;
+      const originalWord = words[index];
+      const emphasized = isCaptionWordEmphasized(originalWord, customization);
+      const displayWord = emphasized && customization.emphasisStyle === "uppercase"
+        ? originalWord.toLocaleUpperCase()
+        : originalWord;
+      const fontSizeForWord = emphasized && customization.emphasisStyle === "scale" ? fontSize * 1.14 : fontSize;
+      const fontWeight = emphasized && customization.emphasisStyle === "bold" ? 900 : font.weight;
+      context.font = `${fontWeight} ${fontSizeForWord}px ${font.family}`;
+      const wordWidth = Math.min(context.measureText(displayWord).width, contentWidth);
+      const isActive = index === activeIndex;
+      let word = displayWord;
+      let alpha = 1;
+      let scale = 1;
+      let offsetY = 0;
+      const progress = Math.max(0, Math.min(1, options.activeWordProgress));
+      if (isActive) {
+        if (customization.revealAnimation === "fade") alpha = progress;
+        if (customization.revealAnimation === "pop") scale = 0.82 + progress * 0.18;
+        if (customization.revealAnimation === "slide-up") {
+          alpha = progress;
+          offsetY = (1 - progress) * fontSize * 0.35;
+        }
+        if (customization.revealAnimation === "scale-bounce") {
+          scale = 0.72 + progress * 0.28 + Math.sin(Math.PI * progress) * (1 - progress) * 0.25;
+        }
+        if (customization.revealAnimation === "typewriter") {
+          const characters = Array.from(displayWord);
+          word = characters.slice(0, Math.ceil(characters.length * progress)).join("");
+        }
+      }
+      if (isActive && customization.activeHighlight === "pill") {
+        context.fillStyle = customization.secondaryColor;
+        context.beginPath();
+        context.roundRect(cursor - fontSize * 0.1, lineY - lineHeight * 0.38, wordWidth + fontSize * 0.2, lineHeight * 0.76, fontSize * 0.16);
+        context.fill();
+      }
+      context.save();
+      context.globalAlpha *= alpha;
+      context.translate(cursor + wordWidth / 2, lineY + offsetY);
+      context.scale(scale, scale);
+      context.textAlign = "center";
+      context.font = `${fontWeight} ${fontSizeForWord}px ${font.family}`;
+      const useAccent = accented.has(index) || (isActive && customization.activeHighlight === "fill");
+      context.fillStyle = isActive && customization.activeHighlight === "pill"
+        ? customization.primaryColor
+        : useAccent ? customization.secondaryColor : customization.primaryColor;
+      context.lineWidth = Math.max(0, customization.strokeWidth);
+      context.lineJoin = "round";
+      context.strokeStyle = customization.strokeColor;
+      if (context.lineWidth > 0) context.strokeText(word, 0, 0, contentWidth);
+      context.shadowColor = emphasized && customization.emphasisStyle === "glow"
+        ? customization.secondaryColor
+        : customization.shadow ? "rgba(0, 0, 0, .7)" : "transparent";
+      context.shadowBlur = emphasized && customization.emphasisStyle === "glow"
+        ? fontSize * 0.32
+        : customization.shadow ? fontSize * 0.09 : 0;
+      context.shadowOffsetY = customization.shadow ? fontSize * 0.035 : 0;
+      context.fillText(word, 0, 0, contentWidth);
+      context.restore();
+      if (isActive && customization.activeHighlight === "underline") {
+        context.strokeStyle = customization.secondaryColor;
+        context.lineWidth = Math.max(2, fontSize * 0.045);
+        context.beginPath();
+        context.moveTo(cursor, lineY + lineHeight * 0.34);
+        context.lineTo(cursor + wordWidth, lineY + lineHeight * 0.34);
+        context.stroke();
+      }
+      cursor += wordWidth + spacing;
+    });
+  });
+  context.restore();
+  return { width: boxWidth, height: boxHeight };
+}
 
 /** Light "clean transcription": drops English hesitation sounds only. */
 export function cleanTranscript(text: string, language: string): string {
@@ -23,33 +292,4 @@ export function captionLines(words: string[], activeIndex: number, live: boolean
   const current = found === -1 ? lines.length - 1 : found;
   const start = live ? Math.max(0, current - 1) : current - (current % 2);
   return lines.slice(start, start + 2).map((line) => line.text);
-}
-
-export const SCRIPT_FONT = '"Great Vibes", cursive';
-
-/** Loads the script font once, for both the on-screen overlay and the recording canvas. */
-export function loadScriptFont(): void {
-  if (typeof document === "undefined" || document.getElementById("caption-script-font")) return;
-  const link = document.createElement("link");
-  link.id = "caption-script-font";
-  link.rel = "stylesheet";
-  link.href = "https://fonts.googleapis.com/css2?family=Great+Vibes&display=swap";
-  link.onload = () => void document.fonts.load(`48px ${SCRIPT_FONT}`);
-  document.head.appendChild(link);
-}
-
-/** Draws one tilted white script word, centred on (x, y). */
-export function drawScriptWord(context: CanvasRenderingContext2D, word: string, x: number, y: number, size: number, maxWidth: number): void {
-  context.save();
-  context.translate(x, y);
-  context.rotate((-8 * Math.PI) / 180);
-  context.font = `${size}px ${SCRIPT_FONT}`;
-  context.textAlign = "center";
-  context.textBaseline = "middle";
-  context.fillStyle = "#fff";
-  context.shadowColor = "rgba(0, 0, 0, .6)";
-  context.shadowBlur = size * 0.12;
-  context.shadowOffsetY = size * 0.03;
-  context.fillText(word, 0, 0, maxWidth);
-  context.restore();
 }

@@ -17,17 +17,20 @@ import { VideoLibrary } from "./components/VideoLibrary";
 import { useMediaStudio } from "./hooks/useMediaStudio";
 import { useVoiceoverTrack } from "./hooks/useVoiceoverTrack";
 import { captionsToSrt, captionsToText } from "./lib/captions";
+import { createDefaultCaptionCustomization } from "./lib/captionText";
 import { getTranslationLanguageCode, TRANSLATION_LANGUAGES } from "./lib/languages";
 import { APP_PATHS, getAppView, type AppView } from "./lib/routes";
 import type { TemplatePreset } from "./lib/templates";
 import { translateCaption } from "./lib/translate";
 import { renderEditedVideo } from "./lib/renderEditedVideo";
 import { extractAudioFromVideo } from "./lib/extractAudioFromVideo";
+import { separateAudioStem } from "./lib/voiceApi";
+import { openRecordingOverlay, type RecordingOverlayHandle } from "./lib/recordingOverlay";
 import { revokeHostedVideo, uploadRecordingForSharing, type HostedVideoLink } from "./lib/sharing";
 import {
   createId, findCaptionAt, findVoiceClipAt, MIN_SEGMENT_DURATION, resolvePlayableTime, sortCaptions,
 } from "./lib/timeline";
-import type { Caption, RecordedVideo, RecordedVideoEdits, VideoEffectId, VideoSegment, VoiceoverClip } from "./types";
+import type { Caption, RecordedVideo, RecordedVideoEdits, VideoEffectId, VideoSegment, VideoTransition, VoiceoverClip } from "./types";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { supabase } from "./lib/supabase";
 import type { User } from "@supabase/supabase-js";
@@ -60,6 +63,7 @@ function timestamp(seconds: number) {
 type EditSnapshot = {
   captions: Caption[];
   segments: VideoSegment[];
+  transitions: VideoTransition[];
   videoEffects: VideoEffectId[];
   voice: { trackId: string; clips: VoiceoverClip[] } | null;
 };
@@ -86,6 +90,7 @@ function App() {
   const [timelineTime, setTimelineTime] = useState(0);
   const [mediaDurationSeconds, setMediaDurationSeconds] = useState(0);
   const [segments, setSegments] = useState<VideoSegment[]>([]);
+  const [transitions, setTransitions] = useState<VideoTransition[]>([]);
   const [originalVolume, setOriginalVolume] = useState(1);
   const [videoDisabled, setVideoDisabled] = useState(false);
   const [clipAudioMuted, setClipAudioMuted] = useState(false);
@@ -94,12 +99,15 @@ function App() {
   const [cleanedAudioBlob, setCleanedAudioBlob] = useState<Blob | null>(null);
   const [cleanedAudioUrl, setCleanedAudioUrl] = useState("");
   const [cleanAudioProgress, setCleanAudioProgress] = useState<number | null>(null);
+  const [isCleaningAudio, setIsCleaningAudio] = useState(false);
   const [cleanAudioError, setCleanAudioError] = useState("");
+  const [voiceSeparationInProgress, setVoiceSeparationInProgress] = useState(false);
   const [selection, setSelection] = useState<TimelineSelection>(null);
   const [focusCaptionId, setFocusCaptionId] = useState<number | null>(null);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [isVideoPlaying, setIsVideoPlaying] = useState(false);
   const [isVoiceTrackPlaying, setIsVoiceTrackPlaying] = useState(false);
+  const [floatingOverlayOpen, setFloatingOverlayOpen] = useState(false);
   const [editedExportProgress, setEditedExportProgress] = useState<number | null>(null);
   const [targetLanguage, setTargetLanguage] = useState("es");
   const [translationEnabled, setTranslationEnabled] = useState(false);
@@ -130,18 +138,23 @@ function App() {
   const exportButtonRef = useRef<HTMLButtonElement>(null);
   const voiceoverAudioRef = useRef<HTMLAudioElement>(null);
   const cleanAudioAbortRef = useRef<AbortController | null>(null);
+  const recordingOverlayRef = useRef<RecordingOverlayHandle | null>(null);
+  const overlayRecordingStartedRef = useRef(false);
   const voicePlaybackClipIdRef = useRef<string | null>(null);
   const previousRecordingCount = useRef(0);
   const mediaDurationRef = useRef(mediaDurationSeconds);
   mediaDurationRef.current = mediaDurationSeconds;
   const segmentsRef = useRef(segments);
   segmentsRef.current = segments;
+  const transitionsRef = useRef(transitions);
+  transitionsRef.current = transitions;
   const historyRef = useRef<{ past: EditSnapshot[]; future: EditSnapshot[] }>({ past: [], future: [] });
   const textEditSession = useRef<{ id: number; at: number } | null>(null);
-  const editStateRef = useRef<EditSnapshot>({ captions: [], segments: [], videoEffects: [], voice: null });
+  const editStateRef = useRef<EditSnapshot>({ captions: [], segments: [], transitions: [], videoEffects: [], voice: null });
   editStateRef.current = {
     captions: studio.captions,
     segments,
+    transitions,
     videoEffects,
     voice: voiceover.track ? { trackId: voiceover.track.id, clips: voiceover.track.clips } : null,
   };
@@ -164,6 +177,54 @@ function App() {
     setToast(message);
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(""), 3800);
+  }, []);
+
+  const openFloatingRecordingOverlay = useCallback(async () => {
+    if (recordingOverlayRef.current) return;
+    let overlay: RecordingOverlayHandle | null = null;
+    try {
+      overlay = await openRecordingOverlay({
+        cameraStream: studio.cameraPreviewStream,
+        cameraCorner: studio.cameraCorner,
+        cameraPosition: studio.cameraPosition,
+        onCameraPositionChange: studio.setCameraPosition,
+        onClose: () => {
+          if (!overlay || recordingOverlayRef.current === overlay) {
+            recordingOverlayRef.current = null;
+            setFloatingOverlayOpen(false);
+          }
+        },
+        onError: (message) => notify(message),
+      });
+      recordingOverlayRef.current = overlay;
+      overlay.setStatus(studio.captureState);
+      setFloatingOverlayOpen(true);
+    } catch (error) {
+      notify(error instanceof Error
+        ? error.message
+        : "Could not open the floating camera overlay. Allow pop-up windows and try again.");
+    }
+  }, [
+    notify, studio.cameraCorner, studio.cameraPosition, studio.cameraPreviewStream,
+    studio.captureState, studio.setCameraPosition,
+  ]);
+
+  useEffect(() => {
+    const overlay = recordingOverlayRef.current;
+    if (!overlay) return;
+    overlay.setCameraStream(studio.cameraPreviewStream);
+    overlay.setStatus(studio.captureState);
+    if (studio.captureState === "recording" || studio.captureState === "paused") {
+      overlayRecordingStartedRef.current = true;
+    } else if (studio.captureState === "idle" && overlayRecordingStartedRef.current) {
+      overlayRecordingStartedRef.current = false;
+      overlay.close();
+    }
+  }, [studio.cameraPreviewStream, studio.captureState]);
+
+  useEffect(() => () => {
+    recordingOverlayRef.current?.close();
+    recordingOverlayRef.current = null;
   }, []);
 
   useEffect(() => {
@@ -229,6 +290,7 @@ function App() {
   const restoreSnapshot = useCallback((snapshot: EditSnapshot) => {
     studio.loadCaptions(snapshot.captions);
     setSegments(snapshot.segments);
+    setTransitions(snapshot.transitions);
     setVideoEffects(snapshot.videoEffects);
     if (snapshot.voice && voiceover.track?.id === snapshot.voice.trackId) voiceover.setClips(snapshot.voice.clips);
     textEditSession.current = null;
@@ -279,6 +341,7 @@ function App() {
     if (!selectedRecording) {
       setLoadedRecordingId(null);
       setCleanedAudioBlob(null);
+      studio.setCaptionCustomization(createDefaultCaptionCustomization());
       setVideoDisabled(false);
       setClipAudioMuted(false);
       setVideoEffects([]);
@@ -289,6 +352,7 @@ function App() {
     const edits = selectedRecording.edits;
     studio.loadCaptions(edits?.captions ?? selectedRecording.captions ?? []);
     studio.setCaptionStyle(edits?.captionStyle ?? selectedRecording.captionStyle ?? "highlight");
+    studio.setCaptionCustomization(edits?.captionCustomization ?? createDefaultCaptionCustomization());
     studio.setVideoFilter(edits?.videoFilter ?? selectedRecording.videoFilter ?? "none");
     studio.setSourceLanguage(edits?.sourceLanguage ?? "en-US");
     setOriginalVolume(edits?.originalVolume ?? 1);
@@ -300,12 +364,13 @@ function App() {
     setTargetLanguage(edits?.targetLanguage ?? "es");
     voiceover.loadTrack(edits?.voiceover ?? null);
     setLoadedRecordingId(selectedRecording.id);
-  }, [selectedRecording?.id, studio.loadCaptions, studio.setCaptionStyle, studio.setVideoFilter, voiceover.loadTrack]);
+  }, [selectedRecording?.id, studio.loadCaptions, studio.setCaptionCustomization, studio.setCaptionStyle, studio.setVideoFilter, voiceover.loadTrack]);
 
   useEffect(() => {
     cleanAudioAbortRef.current?.abort();
     cleanAudioAbortRef.current = null;
     setCleanAudioProgress(null);
+    setIsCleaningAudio(false);
     setCleanAudioError("");
     return () => cleanAudioAbortRef.current?.abort();
   }, [activeMediaUrl, selectedRecording?.id]);
@@ -324,6 +389,7 @@ function App() {
     setTimelineTime(0);
     setMediaDurationSeconds(0);
     setSegments([]);
+    setTransitions([]);
     setSelection(null);
     setIsVideoPlaying(false);
     setIsVoiceTrackPlaying(false);
@@ -335,6 +401,8 @@ function App() {
     const knownDuration = selectedRecording?.durationSeconds ?? 0;
     if (knownDuration > 0) setMediaDurationSeconds(knownDuration);
     const savedSegments = selectedRecording?.edits?.segments;
+    const savedTransitions = selectedRecording?.edits?.transitions;
+    if (savedTransitions?.length) setTransitions(savedTransitions);
     if (savedSegments?.length) {
       setSegments(savedSegments);
     } else if (knownDuration > 0) {
@@ -352,6 +420,7 @@ function App() {
     const edits: RecordedVideoEdits = {
       captions: studio.captions,
       segments,
+      transitions,
       voiceover: voiceover.track ? {
         id: voiceover.track.id,
         blob: voiceover.track.blob,
@@ -363,6 +432,7 @@ function App() {
       } : null,
       cleanedAudioBlob,
       captionStyle: studio.captionStyle,
+      captionCustomization: studio.captionCustomization,
       videoFilter: studio.videoFilter,
       videoEffects,
       originalVolume,
@@ -392,7 +462,8 @@ function App() {
     };
   }, [
     selectedRecording?.id, loadedRecordingId, studio.captureState, studio.captions,
-    studio.captionStyle, studio.videoFilter, studio.sourceLanguage, segments,
+    studio.captionStyle, studio.captionCustomization, studio.videoFilter, studio.sourceLanguage, segments,
+    transitions,
     videoEffects,
     voiceover.track, cleanedAudioBlob, originalVolume, videoDisabled, clipAudioMuted, translationEnabled, targetLanguage,
     studio.persistRecordingEdits,
@@ -514,7 +585,7 @@ function App() {
       const time = video.currentTime;
       const currentSegments = segmentsRef.current;
       if (currentSegments.length > 0) {
-        const playable = resolvePlayableTime(currentSegments, time);
+        const playable = resolvePlayableTime(currentSegments, time, transitionsRef.current);
         if (playable === null) {
           const end = currentSegments[currentSegments.length - 1].end;
           video.pause();
@@ -782,7 +853,7 @@ function App() {
       const currentSegments = segmentsRef.current;
       const firstStart = currentSegments[0]?.start ?? 0;
       const from = video.ended ? firstStart : video.currentTime;
-      const startAt = resolvePlayableTime(currentSegments, from) ?? firstStart;
+      const startAt = resolvePlayableTime(currentSegments, from, transitionsRef.current) ?? firstStart;
       if (Math.abs(startAt - video.currentTime) > 0.001) video.currentTime = startAt;
       try {
         await video.play();
@@ -812,6 +883,13 @@ function App() {
     setTimelineTime(targetTime);
   }, [activeMediaUrl, studio.captureState, studio.setMediaError, studio.videoRef]);
 
+  const startVideoRecording = useCallback(() => {
+    if (studio.recordingSource === "screen-camera" && !recordingOverlayRef.current) {
+      void openFloatingRecordingOverlay();
+    }
+    void studio.startRecording();
+  }, [openFloatingRecordingOverlay, studio.recordingSource, studio.startRecording]);
+
   const exportEditedVideo = useCallback(async () => {
     if (!activeMediaUrl || !mediaDurationSeconds) {
       notify("Load a video before exporting an edited version.");
@@ -839,6 +917,7 @@ function App() {
       const blob = await renderEditedVideo({
         sourceUrl: activeMediaUrl,
         segments: exportSegments,
+        transitions,
         originalVolume: clipAudioMuted ? 0 : originalVolume,
         videoDisabled,
         keepSourceShape: previewOrientation === "landscape",
@@ -846,6 +925,7 @@ function App() {
         translationEnabled,
         targetLanguage,
         captionStyle: studio.captionStyle,
+        captionCustomization: studio.captionCustomization,
         videoFilter: studio.videoFilter,
         videoEffects,
         voiceover: voiceover.track,
@@ -854,16 +934,16 @@ function App() {
         onProgress: setEditedExportProgress,
       });
       downloadFile(blob, `${projectTitle.trim().replace(/[\\/:*?"<>|]+/g, "-") || "speakytrans-edit"}.${studio.recordingFormat}`);
-      notify(`Edited video exported with your trims, cuts, captions,${cleanedAudioBlob ? " cleaned audio, and" : ""} voiceover.`);
+      notify("Edited video exported with your trims, transitions, captions, and voiceover.");
     } catch (error) {
       studio.setMediaError(error instanceof Error ? error.message : "Could not export the edited video.");
     } finally {
       setEditedExportProgress(null);
     }
   }, [
-    activeMediaUrl, mediaDurationSeconds, studio.captureState, studio.captions, studio.captionStyle,
+    activeMediaUrl, mediaDurationSeconds, studio.captureState, studio.captions, studio.captionStyle, studio.captionCustomization,
     studio.videoFilter, studio.recordingFormat, studio.setMediaError, voiceover.isRecording,
-    voiceover.track, notify, segments, originalVolume, videoDisabled, clipAudioMuted, projectTitle,
+    voiceover.track, notify, segments, transitions, originalVolume, videoDisabled, clipAudioMuted, projectTitle,
     translationEnabled, translationLoading, liveTranslationLoading, videoEffects,
     targetLanguage, previewOrientation,
     cleanedAudioBlob,
@@ -967,7 +1047,7 @@ function App() {
   }, [activeMediaUrl, mediaDurationSeconds, mediaName, notify, voiceover.setError, voiceover.uploadAudio]);
 
   const cleanSourceAudio = useCallback(async () => {
-    if (!activeMediaUrl || mediaDurationSeconds <= 0) {
+    if (!activeMediaUrl || !Number.isFinite(mediaDurationSeconds) || mediaDurationSeconds <= 0) {
       setCleanAudioError("Load a video with a known duration before cleaning its audio.");
       return;
     }
@@ -977,9 +1057,19 @@ function App() {
     cleanAudioAbortRef.current = controller;
     setCleanAudioError("");
     setCleanAudioProgress(0);
+    setIsCleaningAudio(true);
     try {
       const { cleanAudioFromVideo } = await import("./lib/cleanAudioFromVideo");
-      const blob = await cleanAudioFromVideo(activeMediaUrl, mediaDurationSeconds, setCleanAudioProgress, controller.signal);
+      const blob = await cleanAudioFromVideo(
+        activeMediaUrl,
+        mediaDurationSeconds,
+        (progress) => {
+          setCleanAudioProgress(Number.isFinite(progress)
+            ? Math.min(100, Math.max(0, progress))
+            : null);
+        },
+        controller.signal,
+      );
       if (controller.signal.aborted) return;
       setCleanedAudioBlob(blob);
       notify("Noise-reduced audio is ready. Your original audio and voiceover are preserved.");
@@ -991,9 +1081,40 @@ function App() {
       if (cleanAudioAbortRef.current === controller) {
         cleanAudioAbortRef.current = null;
         setCleanAudioProgress(null);
+        setIsCleaningAudio(false);
       }
     }
   }, [activeMediaUrl, mediaDurationSeconds, notify]);
+
+  const handleAiVoiceoverGenerated = useCallback(async (
+    audio: Blob,
+    voiceName: string,
+    start: number,
+    preserveBackground: boolean,
+  ) => {
+    let accompaniment: Blob | null = null;
+    if (preserveBackground) {
+      if (!activeMediaUrl) throw new Error("Load a video before separating its original vocals.");
+      setVoiceSeparationInProgress(true);
+      try {
+        const sourceAudio = await extractAudioFromVideo(activeMediaUrl);
+        accompaniment = await separateAudioStem(sourceAudio, selectedRecordingId ?? undefined);
+      } finally {
+        setVoiceSeparationInProgress(false);
+      }
+    }
+
+    const voiceFile = new File([audio], `AI voiceover - ${voiceName}.mp3`, { type: audio.type || "audio/mpeg" });
+    const attached = await voiceover.uploadAudio(voiceFile, start);
+    if (!attached) throw new Error("Could not attach the generated audio to the voiceover timeline.");
+    if (accompaniment) {
+      setCleanedAudioBlob(accompaniment);
+      setCleanAudioError("");
+    }
+    notify(preserveBackground
+      ? "AI voiceover attached. Original vocals were separated while music and system audio were kept."
+      : "AI voiceover attached. The original audio track remains unchanged.");
+  }, [activeMediaUrl, notify, selectedRecordingId, voiceover.uploadAudio]);
 
   const exportTranscript = useCallback(() => {
     if (studio.captions.length === 0) {
@@ -1012,10 +1133,10 @@ function App() {
     }
     // When the video was trimmed or cut, subtitle times follow the edited output.
     const outputSegments = activeMediaUrl && mediaDurationSeconds > 0 ? segments : [];
-    downloadFile(new Blob([captionsToSrt(studio.captions, outputSegments)], { type: "text/srt;charset=utf-8" }), "speakytrans-captions.srt");
+    downloadFile(new Blob([captionsToSrt(studio.captions, outputSegments, transitions)], { type: "text/srt;charset=utf-8" }), "speakytrans-captions.srt");
     setIsExportMenuOpen(false);
     notify("SRT subtitles downloaded.");
-  }, [activeMediaUrl, mediaDurationSeconds, notify, segments, studio.captions]);
+  }, [activeMediaUrl, mediaDurationSeconds, notify, segments, transitions, studio.captions]);
 
   const exportRecording = useCallback((recording: RecordedVideo) => {
     const extension = recording.blob.type.toLowerCase().includes("mp4") ? "mp4" : "webm";
@@ -1207,6 +1328,9 @@ function App() {
             )}
           </div>
           <div className="topbar-actions">
+            <span role="status" style={{ fontSize: 12, fontWeight: 600, whiteSpace: "nowrap" }}>
+              {studio.isTranscribing ? "Transcribing…" : ""}
+            </span>
             {activeView !== "Studio" ? (
               <button type="button" className="export-button" onClick={() => navigateToView("Studio")}><Clapperboard size={15} /><span>Open studio</span></button>
             ) : (
@@ -1328,8 +1452,12 @@ function App() {
                 translationPending={translationPending}
                 template={selectedTemplate}
                 captionStyle={studio.captionStyle}
+                captionCustomization={studio.captionCustomization}
+                captionId={latestCaption?.id ?? null}
                 videoFilter={studio.videoFilter}
                 videoEffects={videoEffects}
+                segments={segments}
+                transitions={transitions}
                 effectsUnavailableReason={effectsUnavailableReason}
                 volume={clipAudioMuted ? 0 : originalVolume}
                 videoDisabled={videoDisabled}
@@ -1337,6 +1465,12 @@ function App() {
                 orientation={previewOrientation}
                 isCapturing={studio.captureState === "starting" || studio.captureState === "recording" || studio.captureState === "paused"}
                 isRecording={studio.captureState === "recording"}
+                isScreenRecording={studio.captureState === "recording" && studio.recordingSource !== "camera"}
+                isScreenCameraRecording={studio.captureState === "recording" && studio.recordingSource === "screen-camera"}
+                cameraPreviewStream={studio.cameraPreviewStream}
+                cameraCorner={studio.cameraCorner}
+                cameraPosition={studio.cameraPosition}
+                onCameraPositionChange={studio.setCameraPosition}
                 showCaptionOverlay={showCaptionOverlay}
                 onTimeChange={handlePreviewTimeChange}
                 onDurationChange={handlePreviewDurationChange}
@@ -1409,6 +1543,16 @@ function App() {
                 </label>
                 {studio.captureState === "recording" || studio.captureState === "paused" ? (
                   <div className="capture-actions">
+                    {studio.recordingSource === "screen-camera" && !floatingOverlayOpen && (
+                      <button
+                        type="button"
+                        className="record-button capture-pause-button floating-overlay-button"
+                        onClick={() => void openFloatingRecordingOverlay()}
+                        title="Reopen the floating camera and recording-status overlay"
+                      >
+                        <PictureInPicture2 size={11} /> Show floating overlay
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="record-button capture-pause-button"
@@ -1422,17 +1566,32 @@ function App() {
                     </button>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    className="record-button"
-                    onClick={() => void studio.startRecording()}
-                    disabled={disableCapture || studio.availableRecordingFormats.length === 0}
-                  >
-                    {studio.captureState === "starting" || studio.captureState === "stopping"
-                      ? null
-                      : <span className="record-icon" />}
-                    {studio.captureState === "starting" ? "Preparing…" : studio.captureState === "stopping" ? "Saving…" : "Start recording"}
-                  </button>
+                  <div className="capture-actions">
+                    {studio.recordingSource === "screen-camera" && (
+                      <button
+                        type="button"
+                        className="record-button capture-pause-button floating-overlay-button"
+                        onClick={() => void openFloatingRecordingOverlay()}
+                        disabled={floatingOverlayOpen}
+                        aria-pressed={floatingOverlayOpen}
+                        title="Open the floating camera and recording-status overlay"
+                      >
+                        <PictureInPicture2 size={11} />
+                        {floatingOverlayOpen ? "Floating overlay open" : "Open floating overlay"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="record-button"
+                      onClick={startVideoRecording}
+                      disabled={disableCapture || studio.availableRecordingFormats.length === 0}
+                    >
+                      {studio.captureState === "starting" || studio.captureState === "stopping"
+                        ? null
+                        : <span className="record-icon" />}
+                      {studio.captureState === "starting" ? "Preparing…" : studio.captureState === "stopping" ? "Saving…" : "Start recording"}
+                    </button>
+                  </div>
                 )}
               </div>
               {studio.mediaError && <div className="media-error" role="alert"><span>{studio.mediaError}</span><button type="button" onClick={() => studio.setMediaError("")} aria-label="Dismiss error"><X size={15} /></button></div>}
@@ -1450,6 +1609,7 @@ function App() {
                 isPlaying={isVideoPlaying || isVoiceTrackPlaying}
                 hasVideo={studio.captureState === "idle" && Boolean(activeMediaUrl) && mediaDurationSeconds > 0}
                 segments={segments}
+                transitions={transitions}
                 voiceoverTrack={voiceover.track}
                 selection={selection}
                 focusCaptionId={focusCaptionId}
@@ -1465,6 +1625,7 @@ function App() {
                 onSeek={seekTimeline}
                 onTogglePlayback={() => void toggleTimelinePlayback()}
                 onSegmentsChange={setSegments}
+                onTransitionsChange={setTransitions}
                 onVoiceClipsChange={voiceover.setClips}
                 onVoiceVolumeChange={voiceover.setVolume}
                 onCaptionChange={changeCaptionText}
@@ -1483,6 +1644,8 @@ function App() {
               translationLoading={translationLoading || liveTranslationLoading}
               translationError={translationError}
               captionStyle={studio.captionStyle}
+              captionCustomization={studio.captionCustomization}
+              onCaptionCustomizationChange={studio.setCaptionCustomization}
               videoFilter={studio.videoFilter}
               voiceoverPlaying={voiceoverPlaying}
               voiceoverTrack={voiceover.track}
@@ -1494,10 +1657,17 @@ function App() {
               voiceoverMuted={Boolean(voiceover.track?.muted)}
               canExtractAudio={Boolean(activeMediaUrl) && mediaDurationSeconds > 0 && studio.captureState === "idle"}
               extractingAudio={extractingAudio}
-              canCleanAudio={Boolean(activeMediaUrl) && mediaDurationSeconds > 0 && studio.captureState === "idle" && !voiceover.isRecording && editedExportProgress === null}
+              canCleanAudio={Boolean(activeMediaUrl) && Number.isFinite(mediaDurationSeconds) && mediaDurationSeconds > 0 && studio.captureState === "idle" && !voiceover.isRecording && editedExportProgress === null && !extractingAudio}
               cleaningAudioProgress={cleanAudioProgress}
+              isCleaningAudio={isCleaningAudio}
               cleanAudioError={cleanAudioError}
               hasCleanedAudio={Boolean(cleanedAudioBlob)}
+              voiceGenerationEnabled={Boolean(activeMediaUrl)
+                && studio.captureState === "idle"
+                && !voiceover.isRecording
+                && editedExportProgress === null}
+              voiceSeparationInProgress={voiceSeparationInProgress}
+              projectId={selectedRecordingId ?? projectTitle}
               selectedCaptionId={selection?.kind === "caption" ? selection.id : null}
               activeCaptionId={latestCaption?.id ?? null}
               onOriginalVolumeChange={setOriginalVolume}
@@ -1510,6 +1680,8 @@ function App() {
               onClearCleanedAudio={() => {
                 cleanAudioAbortRef.current?.abort();
                 setCleanedAudioBlob(null);
+                setCleanAudioProgress(null);
+                setIsCleaningAudio(false);
                 setCleanAudioError("");
                 notify("Cleaned audio removed. The original video audio will be used.");
               }}
@@ -1549,6 +1721,7 @@ function App() {
               onVoiceoverUpload={uploadVoiceover}
               onVoiceoverDelete={voiceover.deleteTrack}
               onVoiceoverErrorDismiss={() => voiceover.setError("")}
+              onAiVoiceoverGenerated={handleAiVoiceoverGenerated}
               onCaptionChange={changeCaptionText}
               onCaptionDelete={deleteCaption}
               onCaptionBulkDelete={deleteCaptions}

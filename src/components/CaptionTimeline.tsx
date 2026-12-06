@@ -10,7 +10,11 @@ import {
   clamp, createId, findCaptionAt, formatTimecode, FRAME_STEP, MIN_CAPTION_DURATION, MIN_SEGMENT_DURATION,
   MIN_VOICE_CLIP_DURATION, outputDuration, parseTimecode, pickRulerStep, snapTime, sortCaptions,
 } from "../lib/timeline";
-import type { Caption, VideoSegment, VoiceoverClip, VoiceoverTrack } from "../types";
+import type { Caption, VideoSegment, VideoTransition, VideoTransitionId, VoiceoverClip, VoiceoverTrack } from "../types";
+import {
+  TRANSITION_DEFAULT_DURATION, TRANSITION_MAX_DURATION, TRANSITION_MIN_DURATION,
+  getTransitionDurationForJoin, VIDEO_TRANSITIONS, type VideoTransitionCategory,
+} from "../lib/videoTransitions";
 
 export type TimelineSelection =
   | { kind: "caption"; id: number }
@@ -31,6 +35,7 @@ type Props = {
   isPlaying: boolean;
   hasVideo: boolean;
   segments: VideoSegment[];
+  transitions: VideoTransition[];
   voiceoverTrack: VoiceoverTrack | null;
   selection: TimelineSelection;
   focusCaptionId: number | null;
@@ -47,6 +52,7 @@ type Props = {
   onSeek: (seconds: number) => void;
   onTogglePlayback: () => void;
   onSegmentsChange: (segments: VideoSegment[]) => void;
+  onTransitionsChange: (transitions: VideoTransition[]) => void;
   onVoiceClipsChange: (clips: VoiceoverClip[]) => void;
   onVoiceVolumeChange: (volume: number) => void;
   onCaptionChange: (id: number, text: string) => void;
@@ -57,6 +63,8 @@ type Props = {
 
 type EdgeMode = "move" | "start" | "end";
 type DragBase = { pointerId: number; startX: number; moved: boolean; bounds: [number, number]; snaps: number[] };
+type TransitionJoin = { fromSegmentId: string; toSegmentId: string };
+type TransitionResize = { pointerId: number; startX: number; startDuration: number; side: "left" | "right"; join: TransitionJoin };
 type DragState =
   | { type: "scrub"; pointerId: number }
   | (DragBase & { type: "caption"; id: number; mode: EdgeMode; start: number; end: number })
@@ -65,6 +73,7 @@ type DragState =
 
 const SNAP_PIXELS = 8;
 const DRAG_THRESHOLD_PIXELS = 3;
+const MIN_PIXELS_PER_SECOND = 48;
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 24;
 
@@ -176,19 +185,23 @@ function TimecodeField({ label, value, disabled, onCommit }: TimecodeFieldProps)
 export function CaptionTimeline(props: Props) {
   const {
     videoRef, mediaUrl, captions, interimCaption, currentTime, durationSeconds, isCaptureActive, canPlayback, isPlaying,
-    isCaptureRecording, hasVideo, segments,
+    isCaptureRecording, hasVideo, segments, transitions,
     voiceoverTrack, selection, focusCaptionId, shortcutsEnabled, canUndo, canRedo, onUndo, onRedo, onCheckpoint,
-    onNotify, onSelectionChange, onAddCaption, onSeek, onTogglePlayback, onSegmentsChange, onVoiceClipsChange,
+    onNotify, onSelectionChange, onAddCaption, onSeek, onTogglePlayback, onSegmentsChange, onTransitionsChange, onVoiceClipsChange,
     onVoiceVolumeChange, onCaptionChange, onCaptionTimingChange, onSplitCaption, onDeleteCaption,
   } = props;
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const captionTextRef = useRef<HTMLTextAreaElement>(null);
   const dragRef = useRef<DragState | null>(null);
+  const transitionResizeRef = useRef<TransitionResize | null>(null);
   const [viewportWidth, setViewportWidth] = useState(600);
   const [zoom, setZoom] = useState(1);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showTransitionPicker, setShowTransitionPicker] = useState(false);
+  const [transitionCategory, setTransitionCategory] = useState<VideoTransitionCategory | "All">("All");
+  const [selectedJoin, setSelectedJoin] = useState<TransitionJoin | null>(null);
   const [videoFrames, setVideoFrames] = useState<VideoFrame[]>([]);
   const liveElapsedRef = useRef(currentTime);
   const liveCaptureRef = useRef(isCaptureRecording);
@@ -314,15 +327,35 @@ export function CaptionTimeline(props: Props) {
   const voiceEnd = voiceClips.reduce((latest, clip) => Math.max(latest, clip.start + clip.duration), 0);
   const contentEnd = Math.max(durationSeconds, maxCaptionEnd, voiceEnd, currentTime, 5);
   const timelineDuration = contentEnd + Math.max(1, contentEnd * 0.04);
-  const contentWidth = Math.max(1, viewportWidth * zoom);
+  const basePixelsPerSecond = Math.max(viewportWidth / timelineDuration, MIN_PIXELS_PER_SECOND);
+  const contentWidth = Math.max(viewportWidth, timelineDuration * basePixelsPerSecond * zoom);
   const pixelsPerSecond = contentWidth / timelineDuration;
   const rulerStep = pickRulerStep(pixelsPerSecond);
   const rulerTicks = Array.from({ length: Math.floor(timelineDuration / rulerStep) + 1 }, (_, index) => index * rulerStep);
   const percent = (seconds: number) => `${(seconds / timelineDuration) * 100}%`;
+  const transitionPairs = segments.slice(0, -1).map((from, index) => ({ from, to: segments[index + 1] }));
+  const selectedTransition = selectedJoin
+    ? transitions.find((item) => item.fromSegmentId === selectedJoin.fromSegmentId && item.toSegmentId === selectedJoin.toSegmentId) ?? null
+    : null;
+  const selectedJoinMaximum = selectedJoin
+    ? (() => {
+      const from = segments.find((item) => item.id === selectedJoin.fromSegmentId);
+      const to = segments.find((item) => item.id === selectedJoin.toSegmentId);
+      return from && to ? Math.max(TRANSITION_MIN_DURATION, Math.min(TRANSITION_MAX_DURATION, (from.end - from.start) / 2, (to.end - to.start) / 2)) : TRANSITION_MAX_DURATION;
+    })()
+    : TRANSITION_MAX_DURATION;
+  useEffect(() => {
+    if (!selectedJoin) return;
+    const stillAdjacent = segments.some((item, index) =>
+      item.id === selectedJoin.fromSegmentId && segments[index + 1]?.id === selectedJoin.toSegmentId);
+    if (!stillAdjacent) setSelectedJoin(null);
+  }, [segments, selectedJoin]);
   const selectedCaption = selection?.kind === "caption" ? captions.find((item) => item.id === selection.id) ?? null : null;
   const selectedSegment = selection?.kind === "video" ? segments.find((item) => item.id === selection.id) ?? null : null;
   const selectedVoiceClip = selection?.kind === "voice" ? voiceClips.find((item) => item.id === selection.id) ?? null : null;
-  const keptDuration = hasVideo ? outputDuration(segments) : 0;
+  const transitionOverlap = transitionPairs.reduce((total, pair) =>
+    total + getTransitionDurationForJoin(transitions, pair.from, pair.to), 0);
+  const keptDuration = hasVideo ? Math.max(0, outputDuration(segments) - transitionOverlap) : 0;
   const hasCuts = hasVideo && Math.abs(keptDuration - durationSeconds) > 0.05;
   const cutRanges = hasVideo ? (() => {
     const ranges: { start: number; end: number }[] = [];
@@ -348,7 +381,7 @@ export function CaptionTimeline(props: Props) {
   // Keep the playhead visible while playing or after zooming.
   useEffect(() => {
     const element = scrollRef.current;
-    if (!element || zoom <= 1) return;
+    if (!element || contentWidth <= element.clientWidth) return;
     const x = (currentTime / timelineDuration) * contentWidth;
     if (x < element.scrollLeft + 24 || x > element.scrollLeft + element.clientWidth - 24) {
       element.scrollLeft = Math.max(0, x - element.clientWidth * (isPlaying ? 0.15 : 0.5));
@@ -596,6 +629,72 @@ export function CaptionTimeline(props: Props) {
       : { ...segment, end: clamp(value, segment.start + MIN_SEGMENT_DURATION, high) })));
   }
 
+  function applyTransition(join: TransitionJoin, type: VideoTransitionId) {
+    const from = segments.find((item) => item.id === join.fromSegmentId);
+    const to = segments.find((item) => item.id === join.toSegmentId);
+    if (!from || !to) return;
+    const maxDuration = Math.min(TRANSITION_MAX_DURATION, (from.end - from.start) / 2, (to.end - to.start) / 2);
+    if (type !== "hard-cut" && type !== "match-cut" && maxDuration < TRANSITION_MIN_DURATION) {
+      onNotify("These clips are too short for a transition. Extend them to at least 0.4 seconds each.");
+      return;
+    }
+    const existing = transitions.find((item) => item.fromSegmentId === join.fromSegmentId && item.toSegmentId === join.toSegmentId);
+    onCheckpoint();
+    onTransitionsChange([
+      ...transitions.filter((item) => item.fromSegmentId !== join.fromSegmentId || item.toSegmentId !== join.toSegmentId),
+      {
+        id: existing?.id ?? createId(),
+        ...join,
+        type,
+        duration: type === "hard-cut" || type === "match-cut"
+          ? 0
+          : Math.min(TRANSITION_DEFAULT_DURATION, maxDuration),
+        ...(type === "j-l-cut" ? { audioMode: existing?.audioMode ?? "j-cut" as const } : {}),
+      },
+    ]);
+    setSelectedJoin(join);
+  }
+
+  function resizeTransition(event: ReactPointerEvent<HTMLElement>, join: TransitionJoin, transition: VideoTransition, side: "left" | "right") {
+    if (event.button !== 0 || transition.type === "hard-cut" || transition.type === "match-cut") return;
+    event.preventDefault();
+    event.stopPropagation();
+    onCheckpoint();
+    setSelectedJoin(join);
+    transitionResizeRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startDuration: transition.duration,
+      side,
+      join,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function moveTransitionResize(event: ReactPointerEvent<HTMLElement>) {
+    const drag = transitionResizeRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const from = segments.find((item) => item.id === drag.join.fromSegmentId);
+    const to = segments.find((item) => item.id === drag.join.toSegmentId);
+    if (!from || !to) return;
+    const direction = drag.side === "left" ? -1 : 1;
+    const delta = (event.clientX - drag.startX) / pixelsPerSecond * direction * 2;
+    const maximum = Math.max(TRANSITION_MIN_DURATION, Math.min(TRANSITION_MAX_DURATION, (from.end - from.start) / 2, (to.end - to.start) / 2));
+    const duration = clamp(drag.startDuration + delta, TRANSITION_MIN_DURATION, maximum);
+    onTransitionsChange(transitions.map((item) => item.fromSegmentId === drag.join.fromSegmentId
+      && item.toSegmentId === drag.join.toSegmentId ? { ...item, duration } : item));
+  }
+
+  function endTransitionResize(event: ReactPointerEvent<HTMLElement>) {
+    if (transitionResizeRef.current?.pointerId === event.pointerId) transitionResizeRef.current = null;
+  }
+
+  function dropTransition(event: React.DragEvent<HTMLElement>, join: TransitionJoin) {
+    event.preventDefault();
+    const type = event.dataTransfer.getData("application/x-speakytrans-transition");
+    if (VIDEO_TRANSITIONS.some((item) => item.id === type)) applyTransition(join, type as VideoTransitionId);
+  }
+
   function commitVoiceStart(item: VoiceoverClip, start: number) {
     const [low, high] = voiceBounds(item);
     onCheckpoint();
@@ -653,14 +752,15 @@ export function CaptionTimeline(props: Props) {
     return () => window.removeEventListener("keydown", listener);
   }, []);
 
-  // Ctrl/⌘ + wheel zooms the timeline around the pointer, like most video editors.
+  // The timeline captures the wheel so its horizontal scale can be adjusted without modifier keys.
   useEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
     const onWheel = (event: WheelEvent) => {
-      if (!(event.ctrlKey || event.metaKey)) return;
+      if (event.deltaY === 0) return;
       event.preventDefault();
-      setZoom((current) => clamp(current * (event.deltaY < 0 ? 1.2 : 1 / 1.2), MIN_ZOOM, MAX_ZOOM));
+      const factor = Math.exp(-event.deltaY * 0.0015);
+      setZoom((current) => clamp(current * factor, MIN_ZOOM, MAX_ZOOM));
     };
     element.addEventListener("wheel", onWheel, { passive: false });
     return () => element.removeEventListener("wheel", onWheel);
@@ -702,12 +802,47 @@ export function CaptionTimeline(props: Props) {
           <span className="timeline-divider" />
           <button className="tl-tool" type="button" onClick={() => setSnapEnabled((value) => !value)} aria-pressed={snapEnabled} aria-label="Snap to clips and playhead" title="Snapping (hold Alt while dragging to bypass)"><Magnet size={13} /></button>
           <button className="tl-tool" type="button" onClick={() => changeZoom(zoom / 1.5)} disabled={zoom <= MIN_ZOOM} aria-label="Zoom out" title="Zoom out (-)"><Minus size={12} /></button>
-          <input className="tl-zoom" type="range" min={MIN_ZOOM} max={MAX_ZOOM} step={0.1} value={zoom} onChange={(event) => changeZoom(Number(event.target.value))} aria-label="Timeline zoom" />
-          <button className="tl-tool" type="button" onClick={() => changeZoom(zoom * 1.5)} disabled={zoom >= MAX_ZOOM} aria-label="Zoom in" title="Zoom in (+, or Ctrl+scroll)"><Plus size={12} /></button>
+          <input className="tl-zoom" type="range" min={MIN_ZOOM} max={MAX_ZOOM} step={0.1} value={zoom} onChange={(event) => changeZoom(Number(event.target.value))} aria-label="Timeline zoom" aria-valuetext={`${Math.round(pixelsPerSecond)} pixels per second`} title="Adjust horizontal timeline scale" />
+          <span className="tl-zoom-readout" aria-hidden="true">{Math.round(pixelsPerSecond)} px/s</span>
+          <button className="tl-tool" type="button" onClick={() => changeZoom(zoom * 1.5)} disabled={zoom >= MAX_ZOOM} aria-label="Zoom in" title="Zoom in (+, or scroll up over the timeline)"><Plus size={12} /></button>
           <button className="tl-tool" type="button" onClick={() => setShowShortcuts((value) => !value)} aria-pressed={showShortcuts} aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><Keyboard size={13} /></button>
           <button className="timeline-tool add-clip" onClick={onAddCaption} type="button" title="Add a caption at the playhead"><Plus size={14} /><span>Add caption</span></button>
+          <button className={`timeline-tool transition-tool${showTransitionPicker ? " active" : ""}`} type="button" onClick={() => setShowTransitionPicker((value) => !value)} disabled={!hasVideo || transitionPairs.length === 0 || isCaptureActive} aria-expanded={showTransitionPicker} aria-label="Open transitions picker" title="Choose and drag a transition onto a cut"><Film size={13} /><span>Transitions</span></button>
         </div>
       </div>
+
+      {showTransitionPicker && (
+        <section className="transition-picker" aria-label="Video transition library">
+          <header><div><strong>Transition library</strong><small>Drag an effect onto a join, or click to apply it to the selected join.</small></div><button type="button" onClick={() => setShowTransitionPicker(false)} aria-label="Close transition picker"><X size={13} /></button></header>
+          <nav aria-label="Transition categories">
+            {(["All", "Essential", "Directional", "Geometric", "Creative"] as const).map((category) => (
+              <button type="button" key={category} className={transitionCategory === category ? "active" : ""} aria-pressed={transitionCategory === category} onClick={() => setTransitionCategory(category)}>{category}</button>
+            ))}
+          </nav>
+          <div className="transition-picker-grid">
+            {VIDEO_TRANSITIONS.filter((item) => transitionCategory === "All" || item.category === transitionCategory).map((item) => (
+              <button
+                type="button"
+                key={item.id}
+                className="transition-picker-card"
+                draggable={!isCaptureActive}
+                title={`${item.name}: ${item.description}`}
+                onDragStart={(event) => {
+                  event.dataTransfer.setData("application/x-speakytrans-transition", item.id);
+                  event.dataTransfer.effectAllowed = "copy";
+                }}
+                onClick={() => {
+                  const join = selectedJoin ?? (transitionPairs[0] ? { fromSegmentId: transitionPairs[0].from.id, toSegmentId: transitionPairs[0].to.id } : null);
+                  if (join) applyTransition(join, item.id);
+                }}
+              >
+                <span className={`transition-preview transition-preview-${item.id}`} aria-hidden="true"><i /><b /></span>
+                <span><strong>{item.name}</strong><small>{item.description}</small></span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {showShortcuts && (
         <div className="tl-shortcuts" role="note">
@@ -717,7 +852,7 @@ export function CaptionTimeline(props: Props) {
           <span><kbd>Ctrl+Z</kbd> Undo</span>
           <span><kbd>Ctrl+Shift+Z</kbd> Redo</span>
           <span><kbd>←</kbd>/<kbd>→</kbd> Frame step (Shift = 1s)</span>
-          <span><kbd>+</kbd>/<kbd>-</kbd> Zoom</span>
+          <span><kbd>+</kbd>/<kbd>-</kbd> or wheel over timeline: Zoom</span>
           <span><kbd>Alt</kbd> while dragging: no snap</span>
         </div>
       )}
@@ -726,14 +861,15 @@ export function CaptionTimeline(props: Props) {
         <div className="tl-labels" aria-hidden="true">
           <span className="tl-label-ruler" />
           <span className="tl-label"><Film size={12} /></span>
+          {transitionPairs.length > 0 && <span className="tl-label transition-lane-label">FX</span>}
           <span className="tl-label">CC</span>
           {voiceoverTrack && <span className="tl-label voice"><AudioLines size={12} /></span>}
         </div>
-        <div className="tl-scroll" ref={scrollRef}>
+        <div className="tl-scroll" ref={scrollRef} title="Scroll over the timeline to zoom; use the slider or +/− controls.">
           <div
             ref={contentRef}
             className={`tl-content${isCaptureActive ? " live" : ""}`}
-            style={{ width: `${zoom * 100}%` }}
+            style={{ width: `${contentWidth}px` }}
             onPointerDown={handleContentPointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerEnd}
@@ -806,6 +942,55 @@ export function CaptionTimeline(props: Props) {
                 </>
               ) : <div className="tl-empty">Import or record a video to trim and cut it.</div>}
             </div>
+
+            {transitionPairs.length > 0 && (
+              <div className="tl-lane tl-transition-lane" role="group" aria-label="Video transitions">
+                {transitionPairs.map(({ from, to }) => {
+                  const join = { fromSegmentId: from.id, toSegmentId: to.id };
+                  const transition = transitions.find((item) => item.fromSegmentId === from.id && item.toSegmentId === to.id);
+                  const definition = transition ? VIDEO_TRANSITIONS.find((item) => item.id === transition.type) : null;
+                  const center = (from.end + to.start) / 2;
+                  const width = transition && transition.type !== "hard-cut" && transition.type !== "match-cut"
+                    ? Math.max(26, transition.duration * pixelsPerSecond)
+                    : 26;
+                  return (
+                    <button
+                      type="button"
+                      key={`${from.id}-${to.id}`}
+                      className={`tl-transition-clip${transition ? " has-transition" : " empty-transition"}${selectedJoin?.fromSegmentId === from.id && selectedJoin.toSegmentId === to.id ? " selected" : ""}`}
+                      style={{ left: `calc(${percent(center)} - ${width / 2}px)`, width }}
+                      aria-label={transition ? `${definition?.name ?? "Transition"} between clips, ${transition.duration.toFixed(1)} seconds` : "Drop a transition between clips"}
+                      title={transition ? `${definition?.name}: ${transition.duration.toFixed(1)}s · drag the edges to change duration` : "Drop a transition here, or click to select this cut"}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setSelectedJoin(join);
+                      }}
+                      onDragOver={(event) => {
+                        event.preventDefault();
+                        event.dataTransfer.dropEffect = "copy";
+                      }}
+                      onDrop={(event) => dropTransition(event, join)}
+                      onPointerDown={(event) => {
+                        if (!transition || (event.target as HTMLElement).closest("[data-transition-edge]") === null) {
+                          event.stopPropagation();
+                          setSelectedJoin(join);
+                          return;
+                        }
+                        const side = (event.target as HTMLElement).closest<HTMLElement>("[data-transition-edge]")?.dataset.transitionEdge;
+                        if (side === "left" || side === "right") resizeTransition(event, join, transition, side);
+                      }}
+                      onPointerMove={moveTransitionResize}
+                      onPointerUp={endTransitionResize}
+                      onPointerCancel={endTransitionResize}
+                      onLostPointerCapture={endTransitionResize}
+                    >
+                      {transition && <><i className="transition-edge left" data-transition-edge="left" aria-hidden="true" /><strong>{width > 72 ? definition?.name : ""}</strong><i className="transition-edge right" data-transition-edge="right" aria-hidden="true" /></>}
+                      {!transition && <span aria-hidden="true">+</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="tl-lane tl-caption-lane" role="group" aria-label={`Caption track, ${captions.length} captions`}>
               {captions.length === 0 && !interimCaption && <div className="tl-empty">Captions appear here as you speak — or press “Add caption”.</div>}
@@ -891,6 +1076,51 @@ export function CaptionTimeline(props: Props) {
           </div>
         </div>
       </div>
+
+      {selectedTransition && selectedJoin && (
+        <div className="transition-inspector">
+          <strong>{VIDEO_TRANSITIONS.find((item) => item.id === selectedTransition.type)?.name}</strong>
+          {selectedTransition.type === "j-l-cut" && (
+            <label>Audio timing
+              <select
+                value={selectedTransition.audioMode ?? "j-cut"}
+                onChange={(event) => {
+                  const audioMode = event.target.value as "j-cut" | "l-cut";
+                  onCheckpoint();
+                  onTransitionsChange(transitions.map((item) => item.id === selectedTransition.id ? { ...item, audioMode } : item));
+                }}
+              >
+                <option value="j-cut">J-cut · incoming audio leads</option>
+                <option value="l-cut">L-cut · outgoing audio trails</option>
+              </select>
+            </label>
+          )}
+          {selectedTransition.type !== "hard-cut" && selectedTransition.type !== "match-cut" && (
+            <label>Duration <span>{selectedTransition.duration.toFixed(1)}s</span>
+              <input
+                type="range"
+                min={TRANSITION_MIN_DURATION}
+                max={selectedJoinMaximum}
+                step={0.05}
+                value={selectedTransition.duration}
+                onPointerDown={onCheckpoint}
+                onKeyDown={(event) => {
+                  if (event.key.startsWith("Arrow")) onCheckpoint();
+                }}
+                onChange={(event) => {
+                  const duration = clamp(Number(event.target.value), TRANSITION_MIN_DURATION, selectedJoinMaximum);
+                  onTransitionsChange(transitions.map((item) => item.id === selectedTransition.id ? { ...item, duration } : item));
+                }}
+              />
+            </label>
+          )}
+          <button type="button" onClick={() => {
+            onCheckpoint();
+            onTransitionsChange(transitions.filter((item) => item.id !== selectedTransition.id));
+            setSelectedJoin(null);
+          }}>Remove</button>
+        </div>
+      )}
 
       {selectedCaption && (
         <div className="timeline-caption-editor">

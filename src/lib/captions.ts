@@ -1,4 +1,4 @@
-import type { Caption, VideoSegment } from "../types";
+import type { Caption, VideoSegment, VideoTransition } from "../types";
 import { mapCaptionsToOutput, sortCaptions } from "./timeline";
 
 function formatTime(seconds: number): string {
@@ -11,8 +11,8 @@ function formatTime(seconds: number): string {
 }
 
 /** Builds SRT. When `segments` are given, timings follow the trimmed/cut output video. */
-export function captionsToSrt(captions: Caption[], segments: VideoSegment[] = []): string {
-  return mapCaptionsToOutput(captions.filter((caption) => caption.text.trim()), segments)
+export function captionsToSrt(captions: Caption[], segments: VideoSegment[] = [], transitions: VideoTransition[] = []): string {
+  return mapCaptionsToOutput(captions.filter((caption) => caption.text.trim()), segments, transitions)
     .map(
       (caption, index) =>
         `${index + 1}\n${formatTime(caption.start)} --> ${formatTime(caption.end)}\n${caption.text}${caption.translation ? `\n${caption.translation}` : ""}`,

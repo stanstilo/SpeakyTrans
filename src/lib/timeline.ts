@@ -1,4 +1,5 @@
-import type { Caption, VideoSegment, VoiceoverClip } from "../types";
+import type { Caption, VideoSegment, VideoTransition, VoiceoverClip } from "../types";
+import { getTransitionDurationForJoin } from "./videoTransitions";
 
 export const MIN_CAPTION_DURATION = 0.2;
 export const MIN_SEGMENT_DURATION = 0.1;
@@ -56,11 +57,16 @@ export function findVoiceClipAt(clips: VoiceoverClip[], time: number): Voiceover
 }
 
 /** Where playback should continue from `time`: inside a segment returns `time`, inside a cut jumps to the next segment, after the last returns null. */
-export function resolvePlayableTime(segments: VideoSegment[], time: number): number | null {
+export function resolvePlayableTime(segments: VideoSegment[], time: number, transitions: VideoTransition[] = []): number | null {
   if (segments.length === 0) return time;
   if (findSegmentAt(segments, time)) return time;
-  const next = segments.find((segment) => segment.start >= time - 1e-3);
-  return next ? next.start : null;
+  const ordered = [...segments].sort((first, second) => first.start - second.start);
+  const nextIndex = ordered.findIndex((segment) => segment.start >= time - 1e-3);
+  if (nextIndex < 0) return null;
+  const next = ordered[nextIndex];
+  const previous = ordered[nextIndex - 1];
+  const overlap = previous ? getTransitionDurationForJoin(transitions, previous, next) : 0;
+  return Math.min(next.end, next.start + overlap);
 }
 
 export function outputDuration(segments: VideoSegment[]): number {
@@ -68,7 +74,7 @@ export function outputDuration(segments: VideoSegment[]): number {
 }
 
 /** Maps captions from source time onto the cut/trimmed output timeline (used for SRT export). */
-export function mapCaptionsToOutput(captions: Caption[], segments: VideoSegment[]): Caption[] {
+export function mapCaptionsToOutput(captions: Caption[], segments: VideoSegment[], transitions: VideoTransition[] = []): Caption[] {
   if (segments.length === 0) return sortCaptions(captions);
   const ordered = [...segments].sort((first, second) => first.start - second.start);
   const mapped: Caption[] = [];
@@ -76,7 +82,7 @@ export function mapCaptionsToOutput(captions: Caption[], segments: VideoSegment[
     let outputCursor = 0;
     let mappedStart: number | null = null;
     let mappedEnd: number | null = null;
-    ordered.forEach((segment) => {
+    ordered.forEach((segment, index) => {
       const overlapStart = Math.max(caption.start, segment.start);
       const overlapEnd = Math.min(caption.end, segment.end);
       if (overlapEnd - overlapStart > 0.01) {
@@ -85,7 +91,9 @@ export function mapCaptionsToOutput(captions: Caption[], segments: VideoSegment[
         mappedStart = mappedStart === null ? startInOutput : mappedStart;
         mappedEnd = endInOutput;
       }
-      outputCursor += segment.end - segment.start;
+      const next = ordered[index + 1];
+      const overlap = next ? getTransitionDurationForJoin(transitions, segment, next) : 0;
+      outputCursor += segment.end - segment.start - overlap;
     });
     if (mappedStart !== null && mappedEnd !== null) mapped.push({ ...caption, start: mappedStart, end: mappedEnd });
   });

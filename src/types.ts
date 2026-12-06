@@ -8,12 +8,39 @@ export type Caption = {
 };
 
 export type CaptionStyle = "classic" | "highlight" | "minimal";
+export type CaptionFont = "dm-sans" | "manrope" | "noto-sans" | "arial" | "impact";
+export type CaptionAccentPlacement = "start" | "middle" | "end" | "alternating" | "manual";
+export type CaptionActiveHighlight = "fill" | "pill" | "underline" | "off";
+export type CaptionEmphasisMode = "off" | "automatic" | "manual";
+export type CaptionEmphasisStyle = "scale" | "bold" | "uppercase" | "glow";
+export type CaptionRevealAnimation = "none" | "pop" | "fade" | "slide-up" | "scale-bounce" | "typewriter";
+export type CaptionBackgroundMode = "preset" | "custom" | "none";
+export type CaptionCustomization = {
+  font: CaptionFont;
+  fontSize: number;
+  primaryColor: string;
+  secondaryColor: string;
+  accentPlacement: CaptionAccentPlacement;
+  accentWordCount: number;
+  manualWordSelections: Record<number, number[]>;
+  strokeWidth: number;
+  strokeColor: string;
+  shadow: boolean;
+  backgroundMode: CaptionBackgroundMode;
+  backgroundColor: string;
+  backgroundOpacity: number;
+  activeHighlight: CaptionActiveHighlight;
+  emphasisMode: CaptionEmphasisMode;
+  emphasisStyle: CaptionEmphasisStyle;
+  emphasisWords: string[];
+  revealAnimation: CaptionRevealAnimation;
+};
 export type VideoFilter = "none" | "warm" | "mono" | "cool";
 export type VideoEffectId =
   | "brightness" | "contrast" | "exposure" | "saturation" | "black-white" | "sepia"
   | "vignette" | "glow" | "invert" | "vhs" | "film-grain" | "glitch" | "halftone"
   | "cartoon" | "thermal" | "night-vision" | "crt-scanlines" | "soft-blur"
-  | "mirror" | "flip-vertical" | "zoom" | "camera-shake";
+  | "mirror" | "flip-vertical" | "zoom" | "camera-shake" | "remove-background";
 
 export type RecordedVideo = {
   id: string;
@@ -40,6 +67,21 @@ export type VideoSegment = {
   end: number;
 };
 
+export type VideoTransitionId =
+  | "hard-cut" | "cross-dissolve" | "fade-black" | "fade-white" | "match-cut" | "j-l-cut"
+  | "whip-pan" | "zoom-blur" | "push" | "slide" | "camera-fly-through"
+  | "shape-wipe" | "mask-reveal" | "morph" | "glitch" | "flash" | "light-leak"
+  | "rgb-split" | "particle-dissolve" | "logo-stinger";
+
+export type VideoTransition = {
+  id: string;
+  fromSegmentId: string;
+  toSegmentId: string;
+  type: VideoTransitionId;
+  duration: number;
+  audioMode?: "j-cut" | "l-cut";
+};
+
 /** A piece of the voiceover audio placed on the timeline. `offset` is where the clip begins inside the audio file. */
 export type VoiceoverClip = {
   id: string;
@@ -64,9 +106,11 @@ export type PersistedVoiceoverTrack = Omit<VoiceoverTrack, "previewUrl">;
 export type RecordedVideoEdits = {
   captions: Caption[];
   segments: VideoSegment[];
+  transitions?: VideoTransition[];
   voiceover: PersistedVoiceoverTrack | null;
   cleanedAudioBlob?: Blob | null;
   captionStyle: CaptionStyle;
+  captionCustomization?: CaptionCustomization;
   videoFilter: VideoFilter;
   videoEffects?: VideoEffectId[];
   originalVolume: number;

@@ -1,9 +1,20 @@
+import { handleVoiceApi } from "./voiceApi";
+
 interface Env {
   MEDIA_BUCKET: R2Bucket;
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
   ALLOWED_ORIGINS: string;
   R2_CLEANUP_SECRET: string;
+  AZURE_SPEECH_KEY?: string;
+  AZURE_SPEECH_REGION?: string;
+  AZURE_SPEECH_ENDPOINT?: string;
+  ELEVENLABS_API_KEY?: string;
+  VOICE_SEPARATION_URL?: string;
+  VOICE_SEPARATION_SERVICE_TOKEN?: string;
+  VOICE_AZURE_COST_PER_MILLION_CHARS?: string;
+  VOICE_ELEVENLABS_COST_PER_MILLION_CHARS?: string;
 }
 
 type VideoShare = {
@@ -537,6 +548,12 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
 
   const mediaMatch = /^\/media\/([0-9a-f-]{36})\/(video|thumbnail)$/.exec(url.pathname);
   if (mediaMatch) return handlePublicMedia(request, env, mediaMatch[1], mediaMatch[2]);
+
+  if (url.pathname.startsWith("/api/v1/voice/")) {
+    const user = await getAuthenticatedUser(request, env);
+    if (!user) return jsonResponse({ error: "A valid Supabase session is required." }, 401);
+    return handleVoiceApi(request, env, user);
+  }
 
   const shareMatch = /^\/api\/shares\/([0-9a-f-]{36})(?:\/(video\/multipart|video\/part|video\/complete|video\/abort|thumbnail|assets))?$/.exec(url.pathname);
   if (!shareMatch) return jsonResponse({ error: "Not found." }, 404);

@@ -1,3 +1,13 @@
 SUPABASE_URL=https://your-project-ref.supabase.co
 SUPABASE_ANON_KEY=your-supabase-anon-key
+SUPABASE_SERVICE_ROLE_KEY=server-only-supabase-service-role-key
 R2_CLEANUP_SECRET=replace-with-a-random-32-byte-secret
+AZURE_SPEECH_KEY=server-only-azure-speech-key
+AZURE_SPEECH_REGION=your-azure-region
+AZURE_SPEECH_ENDPOINT=https://your-speech-resource.cognitiveservices.azure.com
+ELEVENLABS_API_KEY=server-only-elevenlabs-key
+VOICE_SEPARATION_URL=https://your-cloud-run-service-url/separate
+VOICE_SEPARATION_SERVICE_TOKEN=replace-with-a-random-32-byte-secret
+# Optional price estimates in USD per million characters; leave blank until verified against your plan.
+VOICE_AZURE_COST_PER_MILLION_CHARS=
+VOICE_ELEVENLABS_COST_PER_MILLION_CHARS=

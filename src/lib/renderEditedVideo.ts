@@ -1,13 +1,17 @@
-import type { Caption, CaptionStyle, VideoEffectId, VideoFilter, VideoSegment, VoiceoverTrack } from "../types";
+import type { Caption, CaptionCustomization, CaptionStyle, VideoEffectId, VideoFilter, VideoSegment, VideoTransition, VoiceoverTrack } from "../types";
 import { outputSize } from "./screenCapture";
 import { findCaptionAt, findVoiceClipAt, outputDuration } from "./timeline";
 import { getSupportedRecordingFormats, type VideoFormat } from "./videoFormats";
+import { drawStyledCaption, getCaptionWordTiming } from "./captionText";
+import { createBackgroundMaskCanvas, drawBackgroundRemovedFrame, segmentVideoFrame } from "./backgroundRemoval";
 import { createVideoEffectPatterns, drawVideoEffectOverlays, getCombinedVideoFilter, hasVideoEffect } from "./videoEffects";
+import { drawVideoTransition, getTransitionDurationForJoin } from "./videoTransitions";
 
 type RenderEditedVideoOptions = {
   sourceUrl: string;
   /** Kept ranges of the source video, in order. Everything outside them is cut. */
   segments: VideoSegment[];
+  transitions?: VideoTransition[];
   originalVolume: number;
   videoDisabled?: boolean;
   /** Keep the source's own shape (screen recordings) instead of cropping to 9:16. */
@@ -16,6 +20,7 @@ type RenderEditedVideoOptions = {
   translationEnabled: boolean;
   targetLanguage: string;
   captionStyle: CaptionStyle;
+  captionCustomization: CaptionCustomization;
   videoFilter: VideoFilter;
   videoEffects?: VideoEffectId[];
   voiceover: VoiceoverTrack | null;
@@ -124,47 +129,43 @@ function drawCaption(
   translationEnabled: boolean,
   targetLanguage: string,
   style: CaptionStyle,
+  customization: CaptionCustomization,
   width: number,
   height: number,
+  alpha = 1,
 ) {
+  if (alpha <= 0) return;
   const active = findCaptionAt(captions, time);
+  if (!active) return;
   const text = (translationEnabled
-    ? active?.translationLanguage === targetLanguage ? active.translation : ""
-    : active?.text)?.trim();
+    ? active.translationLanguage === targetLanguage ? active.translation : ""
+    : active.text)?.trim();
   if (!text) return;
+  context.save();
+  context.globalAlpha *= alpha;
   const landscape = width > height;
-  const fontSize = Math.round(Math.min(width, height) * 0.044);
-  const maxWidth = width * (landscape ? 0.7 : 0.82);
-  context.font = `700 ${fontSize}px Arial, sans-serif`;
-  context.textAlign = "center";
-  context.textBaseline = "middle";
-  const lines: string[] = [];
-  text.split(/\s+/).forEach((word) => {
-    const current = lines[lines.length - 1];
-    const next = current ? `${current} ${word}` : word;
-    if (context.measureText(next).width > maxWidth && current) lines.push(word);
-    else if (current) lines[lines.length - 1] = next;
-    else lines.push(next);
-  });
-  const lineHeight = fontSize * 1.24;
-  const boxHeight = lines.length * lineHeight + 24;
-  const boxWidth = Math.min(maxWidth + 26, width - 32);
-  const boxX = (width - boxWidth) / 2;
-  const boxY = height * (landscape ? 0.85 : 0.78) - boxHeight / 2;
-  if (style !== "minimal") {
-    context.fillStyle = style === "highlight" ? "#b8a4ff" : "rgba(12, 12, 14, .78)";
-    context.beginPath();
-    context.roundRect(boxX, boxY, boxWidth, boxHeight, 14);
-    context.fill();
-  }
-  context.fillStyle = style === "highlight" ? "#1c1830" : "#ffffff";
-  lines.forEach((line, index) => {
-    context.fillText(line, width / 2, boxY + 12 + lineHeight * (index + 0.5), maxWidth);
-  });
+  const fontSize = Math.round(Math.min(width, height) * 0.044 * customization.fontSize / 100);
+  const timing = getCaptionWordTiming(text, time, active.start, active.end);
+  drawStyledCaption(
+    context,
+    text,
+    width / 2,
+    height * (landscape ? 0.85 : 0.78),
+    width * (landscape ? 0.7 : 0.82),
+    fontSize,
+    customization,
+    {
+      captionId: active.id,
+      activeWordIndex: timing.index,
+      activeWordProgress: timing.progress,
+      captionStyle: style,
+    },
+  );
+  context.restore();
 }
 
 export async function renderEditedVideo(options: RenderEditedVideoOptions): Promise<Blob> {
-  const { sourceUrl, captions, translationEnabled, targetLanguage, captionStyle, videoFilter, voiceover, format, onProgress } = options;
+  const { sourceUrl, captions, translationEnabled, targetLanguage, captionStyle, captionCustomization, videoFilter, voiceover, format, onProgress } = options;
   const formats = getSupportedRecordingFormats();
   const recordingFormat = formats.find((item) => item.id === format);
   if (!recordingFormat) throw new Error(`This browser cannot export ${format.toUpperCase()} video.`);
@@ -184,7 +185,24 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     .filter((segment) => segment.end - segment.start >= 0.05)
     .sort((first, second) => first.start - second.start);
   if (segments.length === 0) throw new Error("Keep at least one part of the video before exporting.");
-  const totalDuration = outputDuration(segments);
+  const transitions = options.transitions ?? [];
+  const joinDurations = segments.slice(0, -1).map((segment, index) =>
+    getTransitionDurationForJoin(transitions, segment, segments[index + 1]));
+  const totalDuration = Math.max(0.05, outputDuration(segments) - joinDurations.reduce((total, item) => total + item, 0));
+
+  const incomingVideo = document.createElement("video");
+  incomingVideo.crossOrigin = "anonymous";
+  incomingVideo.preload = "auto";
+  incomingVideo.playsInline = true;
+  incomingVideo.src = sourceUrl;
+  await waitForVideoMetadata(incomingVideo);
+
+  const outgoingTailVideo = document.createElement("video");
+  outgoingTailVideo.crossOrigin = "anonymous";
+  outgoingTailVideo.preload = "auto";
+  outgoingTailVideo.playsInline = true;
+  outgoingTailVideo.src = sourceUrl;
+  await waitForVideoMetadata(outgoingTailVideo);
 
   const canvas = document.createElement("canvas");
   const keepSourceShape = Boolean(options.keepSourceShape);
@@ -194,6 +212,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   const context = canvas.getContext("2d");
   if (!context) throw new Error("This browser could not create the video rendering canvas.");
   const videoEffects = options.videoEffects ?? [];
+  const backgroundRemovalEnabled = hasVideoEffect(videoEffects, "remove-background");
   const effectPatterns = videoEffects.includes("film-grain") || videoEffects.includes("halftone")
     ? createVideoEffectPatterns(context)
     : { grain: null, halftone: null };
@@ -209,17 +228,44 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   const sourceGain = audioContext.createGain();
   sourceGain.gain.value = options.cleanedAudioBlob ? 0 : Math.max(0, Math.min(1, options.originalVolume));
   sourceAudio.connect(sourceGain).connect(audioDestination);
+  const incomingAudio = audioContext.createMediaElementSource(incomingVideo);
+  const incomingGain = audioContext.createGain();
+  incomingGain.gain.value = 0;
+  incomingAudio.connect(incomingGain).connect(audioDestination);
+  incomingVideo.muted = false;
+  const outgoingTailAudio = audioContext.createMediaElementSource(outgoingTailVideo);
+  const outgoingTailGain = audioContext.createGain();
+  outgoingTailGain.gain.value = 0;
+  outgoingTailAudio.connect(outgoingTailGain).connect(audioDestination);
+  outgoingTailVideo.muted = false;
+  const originalSourceVolume = sourceGain.gain.value;
 
   let cleanedAudio: HTMLAudioElement | null = null;
   let cleanedAudioGain: GainNode | null = null;
+  let cleanedIncomingAudio: HTMLAudioElement | null = null;
+  let cleanedIncomingGain: GainNode | null = null;
+  let cleanedTailAudio: HTMLAudioElement | null = null;
+  let cleanedTailGain: GainNode | null = null;
   let cleanedAudioUrl: string | null = null;
   const cleanupAudioSetup = async () => {
     video.pause();
+    incomingVideo.pause();
+    outgoingTailVideo.pause();
     video.removeAttribute("src");
     video.load();
+    incomingVideo.removeAttribute("src");
+    incomingVideo.load();
+    outgoingTailVideo.removeAttribute("src");
+    outgoingTailVideo.load();
     cleanedAudio?.pause();
     cleanedAudio?.removeAttribute("src");
     cleanedAudio?.load();
+    cleanedIncomingAudio?.pause();
+    cleanedIncomingAudio?.removeAttribute("src");
+    cleanedIncomingAudio?.load();
+    cleanedTailAudio?.pause();
+    cleanedTailAudio?.removeAttribute("src");
+    cleanedTailAudio?.load();
     if (cleanedAudioUrl) URL.revokeObjectURL(cleanedAudioUrl);
     outputStream.getTracks().forEach((track) => track.stop());
     await audioContext.close();
@@ -235,6 +281,22 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       cleanedAudioGain = audioContext.createGain();
       cleanedAudioGain.gain.value = 0;
       cleanedAudioSource.connect(cleanedAudioGain).connect(audioDestination);
+      cleanedIncomingAudio = document.createElement("audio");
+      cleanedIncomingAudio.src = cleanedAudioUrl;
+      cleanedIncomingAudio.preload = "auto";
+      await waitForAudioMetadata(cleanedIncomingAudio, "cleaned transition");
+      const incomingSource = audioContext.createMediaElementSource(cleanedIncomingAudio);
+      cleanedIncomingGain = audioContext.createGain();
+      cleanedIncomingGain.gain.value = 0;
+      incomingSource.connect(cleanedIncomingGain).connect(audioDestination);
+      cleanedTailAudio = document.createElement("audio");
+      cleanedTailAudio.src = cleanedAudioUrl;
+      cleanedTailAudio.preload = "auto";
+      await waitForAudioMetadata(cleanedTailAudio, "cleaned transition tail");
+      const tailSource = audioContext.createMediaElementSource(cleanedTailAudio);
+      cleanedTailGain = audioContext.createGain();
+      cleanedTailGain.gain.value = 0;
+      tailSource.connect(cleanedTailGain).connect(audioDestination);
     } catch (error) {
       await cleanupAudioSetup();
       throw error;
@@ -268,45 +330,126 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   const chunks: BlobPart[] = [];
   let animationId = 0;
   let cancelled = false;
+  let segmentationError: Error | null = null;
+  const backgroundMasks = new WeakMap<HTMLVideoElement, HTMLCanvasElement>();
+  const foregroundCanvases = new WeakMap<HTMLVideoElement, HTMLCanvasElement>();
+  const maskRequestTimes = new WeakMap<HTMLVideoElement, number>();
+  const maskRequests = new WeakSet<HTMLVideoElement>();
+  const requestBackgroundMask = (source: HTMLVideoElement, time: number) => {
+    if (!backgroundRemovalEnabled || maskRequests.has(source)) return;
+    const previousRequestTime = maskRequestTimes.get(source);
+    if (previousRequestTime !== undefined && Math.abs(time - previousRequestTime) < 0.12) return;
+    maskRequests.add(source);
+    maskRequestTimes.set(source, time);
+    void segmentVideoFrame(source).then((mask) => {
+      if (!cancelled) backgroundMasks.set(source, createBackgroundMaskCanvas(mask));
+    }).catch((error: unknown) => {
+      segmentationError = error instanceof Error ? error : new Error("Could not remove the video background.");
+    }).finally(() => {
+      maskRequests.delete(source);
+    });
+  };
+  const getForegroundCanvas = (source: HTMLVideoElement, time: number, offsetX = 0, offsetY = 0) => {
+    requestBackgroundMask(source, time);
+    let foreground = foregroundCanvases.get(source);
+    if (!foreground) {
+      foreground = document.createElement("canvas");
+      foregroundCanvases.set(source, foreground);
+    }
+    drawBackgroundRemovedFrame(foreground, source, backgroundMasks.get(source) ?? null, {
+      width: canvas.width,
+      height: canvas.height,
+      contain: keepSourceShape,
+      filter: getCombinedVideoFilter(videoFilter, videoEffects),
+      zoom: hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1,
+      flipX: hasVideoEffect(videoEffects, "mirror"),
+      flipY: hasVideoEffect(videoEffects, "flip-vertical"),
+      offsetX,
+      offsetY,
+    });
+    return foreground;
+  };
   const cleanup = () => {
     cancelled = true;
     cancelAnimationFrame(animationId);
     video.pause();
+    incomingVideo.pause();
+    outgoingTailVideo.pause();
     cleanedAudio?.pause();
+    cleanedIncomingAudio?.pause();
+    cleanedTailAudio?.pause();
     voiceAudio?.pause();
     outputStream.getTracks().forEach((track) => track.stop());
     void audioContext.close();
     video.removeAttribute("src");
     video.load();
+    incomingVideo.removeAttribute("src");
+    incomingVideo.load();
+    outgoingTailVideo.removeAttribute("src");
+    outgoingTailVideo.load();
     cleanedAudio?.removeAttribute("src");
     cleanedAudio?.load();
+    cleanedIncomingAudio?.removeAttribute("src");
+    cleanedIncomingAudio?.load();
+    cleanedTailAudio?.removeAttribute("src");
+    cleanedTailAudio?.load();
     if (cleanedAudioUrl) URL.revokeObjectURL(cleanedAudioUrl);
   };
 
-  const drawFrame = (videoTime: number) => {
+  const drawFrame = (videoTime: number, transition?: { type: VideoTransition["type"]; progress: number }) => {
     context.fillStyle = "#19191c";
     context.fillRect(0, 0, canvas.width, canvas.height);
     if (!options.videoDisabled && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
-      const scale = keepSourceShape
-        ? Math.min(canvas.width / video.videoWidth, canvas.height / video.videoHeight)
-        : Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
-      const drawnWidth = video.videoWidth * scale;
-      const drawnHeight = video.videoHeight * scale;
-      const zoom = hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1;
-      const shakeX = hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
-      const shakeY = hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
-      context.save();
-      context.translate(canvas.width / 2 + shakeX, canvas.height / 2 + shakeY);
-      context.scale(
-        zoom * (hasVideoEffect(videoEffects, "mirror") ? -1 : 1),
-        zoom * (hasVideoEffect(videoEffects, "flip-vertical") ? -1 : 1),
-      );
-      context.filter = getCombinedVideoFilter(videoFilter, videoEffects);
-      context.drawImage(video, -drawnWidth / 2, -drawnHeight / 2, drawnWidth, drawnHeight);
-      context.restore();
+      if (transition) {
+        context.save();
+        if (backgroundRemovalEnabled) {
+          const shakeX = hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
+          const shakeY = hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
+          drawVideoTransition(
+            context,
+            getForegroundCanvas(video, videoTime, shakeX, shakeY),
+            getForegroundCanvas(incomingVideo, incomingVideo.currentTime),
+            transition.type,
+            transition.progress,
+            canvas.width,
+            canvas.height,
+          );
+        } else {
+          context.filter = getCombinedVideoFilter(videoFilter, videoEffects);
+          drawVideoTransition(context, video, incomingVideo, transition.type, transition.progress, canvas.width, canvas.height);
+        }
+        context.restore();
+      } else {
+        const scale = keepSourceShape
+          ? Math.min(canvas.width / video.videoWidth, canvas.height / video.videoHeight)
+          : Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
+        const drawnWidth = video.videoWidth * scale;
+        const drawnHeight = video.videoHeight * scale;
+        const zoom = hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1;
+        const shakeX = hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
+        const shakeY = hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
+        if (backgroundRemovalEnabled) {
+          context.drawImage(getForegroundCanvas(video, videoTime, shakeX, shakeY), 0, 0, canvas.width, canvas.height);
+        } else {
+          context.save();
+          context.translate(canvas.width / 2 + shakeX, canvas.height / 2 + shakeY);
+          context.scale(
+            zoom * (hasVideoEffect(videoEffects, "mirror") ? -1 : 1),
+            zoom * (hasVideoEffect(videoEffects, "flip-vertical") ? -1 : 1),
+          );
+          context.filter = getCombinedVideoFilter(videoFilter, videoEffects);
+          context.drawImage(video, -drawnWidth / 2, -drawnHeight / 2, drawnWidth, drawnHeight);
+          context.restore();
+        }
+      }
       drawVideoEffectOverlays(context, videoEffects, canvas.width, canvas.height, videoTime, effectPatterns);
     }
-    drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, canvas.width, canvas.height);
+    if (transition) {
+      drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, 1 - transition.progress);
+      drawCaption(context, captions, incomingVideo.currentTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, transition.progress);
+    } else {
+      drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height);
+    }
   };
 
   /** Keeps the voiceover element playing whichever clip sits under `videoTime`, and silent elsewhere. */
@@ -324,41 +467,136 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     if (playing && voiceAudio.paused) void voiceAudio.play().catch(() => undefined);
   };
 
-  let cleanedAudioPlaybackError: Error | null = null;
+  let playbackError: Error | null = null;
   let cleanedAudioPlayStarting = false;
-  const syncCleanedAudio = (videoTime: number, playing: boolean) => {
+  const syncCleanedAudio = (videoTime: number, playing: boolean, mix = 1) => {
     if (!cleanedAudio || !cleanedAudioGain) return;
     if (Math.abs(cleanedAudio.currentTime - videoTime) > 0.2) cleanedAudio.currentTime = videoTime;
-    cleanedAudioGain.gain.value = playing ? Math.max(0, Math.min(1, options.originalVolume)) : 0;
-    if (playing && cleanedAudio.paused && !cleanedAudioPlayStarting && !cleanedAudioPlaybackError) {
+    cleanedAudioGain.gain.value = playing ? Math.max(0, Math.min(1, options.originalVolume * mix)) : 0;
+    if (playing && cleanedAudio.paused && !cleanedAudioPlayStarting && !playbackError) {
       cleanedAudioPlayStarting = true;
       void cleanedAudio.play().then(() => {
         cleanedAudioPlayStarting = false;
       }, (error: unknown) => {
         cleanedAudioPlayStarting = false;
-        cleanedAudioPlaybackError = error instanceof Error ? error : new Error("Could not play the cleaned audio during export.");
+        playbackError = error instanceof Error ? error : new Error("Could not play the cleaned audio during export.");
       });
     }
   };
 
-  const playSegment = (segment: VideoSegment, completedBefore: number) => new Promise<void>((resolve, reject) => {
+  const playSegment = (
+    segment: VideoSegment,
+    sourceStart: number,
+    completedBefore: number,
+    nextSegment?: VideoSegment,
+    transition?: VideoTransition,
+    transitionDuration = 0,
+    audioTail?: { from: number; duration: number; at: number },
+  ) => new Promise<void>((resolve, reject) => {
+    let incomingStarted = false;
     const tick = () => {
       if (cancelled) {
         resolve();
         return;
       }
       const videoTime = video.currentTime;
-      drawFrame(videoTime);
+      const inTransition = Boolean(nextSegment && transition && transitionDuration > 0
+        && videoTime >= segment.end - transitionDuration);
+      const progress = inTransition
+        ? Math.max(0, Math.min(1, (videoTime - (segment.end - transitionDuration)) / transitionDuration))
+        : 0;
+      let cleanedAudioMix = 1;
+      if (inTransition && nextSegment && transition) {
+        if (!incomingStarted) {
+          incomingStarted = true;
+          incomingVideo.currentTime = nextSegment.start;
+          void incomingVideo.play().catch((error: unknown) => {
+            playbackError = error instanceof Error ? error : new Error("Could not play the incoming transition clip.");
+          });
+        }
+        const desiredIncomingTime = nextSegment.start + progress * transitionDuration;
+        if (Math.abs(incomingVideo.currentTime - desiredIncomingTime) > 0.15) incomingVideo.currentTime = desiredIncomingTime;
+        const incomingMix = transition.audioMode === "l-cut" ? 0 : progress;
+        const outgoingMix = transition.audioMode === "l-cut" ? 1 : 1 - progress;
+        if (!options.cleanedAudioBlob) {
+          incomingGain.gain.value = originalSourceVolume * incomingMix;
+          sourceGain.gain.value = originalSourceVolume * outgoingMix;
+        } else {
+          cleanedAudioMix = transition.audioMode === "l-cut" ? 1 : 1 - progress;
+          if (cleanedIncomingAudio && cleanedIncomingGain) {
+            const desiredCleanTime = nextSegment.start + progress * transitionDuration;
+            if (Math.abs(cleanedIncomingAudio.currentTime - desiredCleanTime) > 0.15) cleanedIncomingAudio.currentTime = desiredCleanTime;
+            cleanedIncomingGain.gain.value = options.originalVolume * incomingMix;
+            if (transition.audioMode !== "l-cut" && cleanedIncomingAudio.paused) {
+              void cleanedIncomingAudio.play().catch((error: unknown) => {
+                playbackError = error instanceof Error ? error : new Error("Could not play cleaned transition audio.");
+              });
+            }
+          }
+        }
+        drawFrame(videoTime, { type: transition.type, progress });
+      } else {
+        if (incomingStarted) {
+          incomingVideo.pause();
+          incomingStarted = false;
+        }
+        incomingGain.gain.value = 0;
+        sourceGain.gain.value = originalSourceVolume;
+        cleanedIncomingGain && (cleanedIncomingGain.gain.value = 0);
+        if (cleanedIncomingAudio && !cleanedIncomingAudio.paused) cleanedIncomingAudio.pause();
+        drawFrame(videoTime);
+      }
+      if (audioTail && videoTime >= audioTail.at && videoTime < audioTail.at + audioTail.duration) {
+        const tailProgress = Math.max(0, Math.min(1, (videoTime - audioTail.at) / audioTail.duration));
+        const desiredTailTime = audioTail.from + (videoTime - audioTail.at);
+        if (options.cleanedAudioBlob) cleanedAudioMix = tailProgress;
+        else sourceGain.gain.value = originalSourceVolume * tailProgress;
+        if (options.cleanedAudioBlob && cleanedTailAudio && cleanedTailGain) {
+          if (Math.abs(cleanedTailAudio.currentTime - desiredTailTime) > 0.15) cleanedTailAudio.currentTime = desiredTailTime;
+          cleanedTailGain.gain.value = options.originalVolume * (1 - tailProgress);
+          if (cleanedTailAudio.paused) {
+            void cleanedTailAudio.play().catch((error: unknown) => {
+              playbackError = error instanceof Error ? error : new Error("Could not play the cleaned transition tail.");
+            });
+          }
+        } else {
+          if (Math.abs(outgoingTailVideo.currentTime - desiredTailTime) > 0.15) outgoingTailVideo.currentTime = desiredTailTime;
+          outgoingTailGain.gain.value = originalSourceVolume * (1 - tailProgress);
+          if (outgoingTailVideo.paused) {
+            void outgoingTailVideo.play().catch((error: unknown) => {
+              playbackError = error instanceof Error ? error : new Error("Could not play the outgoing transition audio.");
+            });
+          }
+        }
+      } else {
+        outgoingTailGain.gain.value = 0;
+        if (!outgoingTailVideo.paused) outgoingTailVideo.pause();
+        if (cleanedTailGain) cleanedTailGain.gain.value = 0;
+        if (cleanedTailAudio && !cleanedTailAudio.paused) cleanedTailAudio.pause();
+      }
       syncVoice(videoTime, true);
-      syncCleanedAudio(videoTime, true);
-      if (cleanedAudioPlaybackError) {
-        reject(cleanedAudioPlaybackError);
+      syncCleanedAudio(videoTime, true, cleanedAudioMix);
+      if (segmentationError) {
+        reject(segmentationError);
         return;
       }
-      const done = Math.max(0, Math.min(segment.end, videoTime) - segment.start);
+      if (playbackError) {
+        reject(playbackError);
+        return;
+      }
+      const done = Math.max(0, Math.min(segment.end, videoTime) - sourceStart);
       onProgress(Math.min(99, Math.max(0, ((completedBefore + done) / totalDuration) * 100)));
       if (videoTime >= segment.end - 0.01 || video.ended) {
         video.pause();
+        incomingVideo.pause();
+        outgoingTailVideo.pause();
+        outgoingTailGain.gain.value = 0;
+        cleanedIncomingAudio?.pause();
+        cleanedIncomingGain && (cleanedIncomingGain.gain.value = 0);
+        cleanedTailAudio?.pause();
+        cleanedTailGain && (cleanedTailGain.gain.value = 0);
+        incomingGain.gain.value = 0;
+        sourceGain.gain.value = originalSourceVolume;
         cleanedAudio?.pause();
         voiceAudio?.pause();
         resolve();
@@ -393,18 +631,43 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       try {
         await audioContext.resume();
         let completed = 0;
+        let pendingAudioTail: { from: number; duration: number; at: number } | undefined;
         for (const [index, segment] of segments.entries()) {
-          await waitForSeek(video, segment.start);
-          drawFrame(segment.start);
-          syncVoice(segment.start, false);
-          syncCleanedAudio(segment.start, false);
+          const previousOverlap = index > 0 ? joinDurations[index - 1] : 0;
+          const sourceStart = Math.min(segment.end, segment.start + previousOverlap);
+          const nextSegment = segments[index + 1];
+          const transition = nextSegment
+            ? transitions.find((item) => item.fromSegmentId === segment.id && item.toSegmentId === nextSegment.id)
+            : undefined;
+          const transitionDuration = nextSegment
+            ? getTransitionDurationForJoin(transitions, segment, nextSegment)
+            : 0;
+          const audioTail = pendingAudioTail;
+          pendingAudioTail = undefined;
+          await waitForSeek(video, sourceStart);
+          if (nextSegment && transitionDuration > 0) await waitForSeek(incomingVideo, nextSegment.start);
+          if (backgroundRemovalEnabled && index === 0) {
+            const firstMask = await segmentVideoFrame(video);
+            backgroundMasks.set(video, createBackgroundMaskCanvas(firstMask));
+            maskRequestTimes.set(video, video.currentTime);
+          }
+          drawFrame(sourceStart);
+          syncVoice(sourceStart, false);
+          syncCleanedAudio(sourceStart, false);
           // Record only while a kept segment plays; pausing across cuts joins the segments seamlessly.
           if (index === 0) recorder.start(250);
           else if (recorder.state === "paused") recorder.resume();
-          await playSegment(segment, completed);
+          await playSegment(segment, sourceStart, completed, nextSegment, transition, transitionDuration, audioTail);
           if (cancelled) return;
           if (recorder.state === "recording" && index < segments.length - 1) recorder.pause();
-          completed += segment.end - segment.start;
+          completed += segment.end - sourceStart;
+          if (transition?.audioMode === "l-cut" && nextSegment && transitionDuration > 0) {
+            pendingAudioTail = {
+              from: segment.end,
+              duration: transitionDuration,
+              at: nextSegment.start + transitionDuration,
+            };
+          }
         }
         if (recorder.state !== "inactive") recorder.stop();
       } catch (error) {

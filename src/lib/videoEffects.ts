@@ -5,6 +5,7 @@ export const VIDEO_EFFECT_CATEGORIES = [
   "Retro & Stylistic",
   "Blur & Lens",
   "Motion & Camera",
+  "AI & Background",
 ] as const;
 
 export type VideoEffectCategory = typeof VIDEO_EFFECT_CATEGORIES[number];
@@ -37,6 +38,7 @@ export const VIDEO_EFFECTS: {
   { id: "flip-vertical", name: "Flip Vertical", category: "Blur & Lens", description: "Turn the image upside down." },
   { id: "zoom", name: "Zoom", category: "Motion & Camera", description: "Magnify the image slightly." },
   { id: "camera-shake", name: "Handheld Shake", category: "Motion & Camera", description: "Add a subtle moving camera shake." },
+  { id: "remove-background", name: "Remove Background", category: "AI & Background", description: "Cut out the foreground with an on-device AI model." },
 ];
 
 const effectFilters: Partial<Record<VideoEffectId, string>> = {

@@ -1,9 +1,10 @@
-import { AudioLines, Captions, Check, CircleStop, Eye, EyeOff, FileAudio, Globe2, Mic2, Play, Sparkles, Trash2, Upload, Volume2, VolumeX, WandSparkles } from "lucide-react";
+import { AudioLines, Captions, Check, CircleStop, FileAudio, Globe2, Mic2, Play, Sparkles, Trash2, Upload, Volume2, WandSparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatTimecode, sortCaptions } from "../lib/timeline";
 import { getTranslationLanguageCode, LANGUAGES, TRANSLATION_LANGUAGES } from "../lib/languages";
-import type { Caption, CaptionStyle, VideoFilter } from "../types";
-import type { VoiceoverTrack } from "../types";
+import type { Caption, CaptionCustomization, CaptionStyle, VideoFilter, VoiceoverTrack } from "../types";
+import { CaptionCustomizer } from "./CaptionCustomizer";
+import { VoiceoverStudio } from "./VoiceoverStudio";
 
 type Props = {
   captions: Caption[];
@@ -15,6 +16,7 @@ type Props = {
   translationLoading: boolean;
   translationError: string;
   captionStyle: CaptionStyle;
+  captionCustomization: CaptionCustomization;
   videoFilter: VideoFilter;
   voiceoverPlaying: boolean;
   voiceoverTrack: VoiceoverTrack | null;
@@ -28,8 +30,12 @@ type Props = {
   extractingAudio: boolean;
   canCleanAudio: boolean;
   cleaningAudioProgress: number | null;
+  isCleaningAudio: boolean;
   cleanAudioError: string;
   hasCleanedAudio: boolean;
+  voiceGenerationEnabled: boolean;
+  voiceSeparationInProgress: boolean;
+  projectId?: string;
   selectedCaptionId: number | null;
   activeCaptionId: number | null;
   onOriginalVolumeChange: (value: number) => void;
@@ -46,6 +52,7 @@ type Props = {
   onTargetLanguageChange: (value: string) => void;
   onTranslationToggle: (value: boolean) => void;
   onCaptionStyleChange: (value: CaptionStyle) => void;
+  onCaptionCustomizationChange: (value: CaptionCustomization) => void;
   onVideoFilterChange: (value: VideoFilter) => void;
   onVoiceover: () => void;
   onVoiceoverRecord: () => void;
@@ -53,6 +60,7 @@ type Props = {
   onVoiceoverUpload: (file: File) => void;
   onVoiceoverDelete: () => void;
   onVoiceoverErrorDismiss: () => void;
+  onAiVoiceoverGenerated: (audio: Blob, voiceName: string, start: number, preserveBackground: boolean) => Promise<void>;
   onCaptionChange: (id: number, value: string) => void;
   onCaptionDelete: (id: number) => void;
   onCaptionBulkDelete: (ids: number[]) => void;
@@ -72,29 +80,45 @@ const filterOptions: { id: VideoFilter; name: string; className: string }[] = [
   { id: "cool", name: "Cool", className: "filter-chip-cool" },
 ];
 
+const EDITOR_TABS = [
+  { id: "captions", label: "Captions" },
+  { id: "style", label: "Style & Effects" },
+  { id: "voice", label: "AI Voice" },
+  { id: "settings", label: "Settings" },
+] as const;
+
+type EditorTab = (typeof EDITOR_TABS)[number]["id"];
+type CaptionSubtab = "live" | "library";
+
 export function EditorPanel(props: Props) {
   const {
     captions, sourceLanguage, liveCaptionsEnabled, liveCaptionsSupported, targetLanguage, translationEnabled, translationLoading, translationError,
-    captionStyle, videoFilter, voiceoverPlaying, onSourceLanguageChange, onTargetLanguageChange,
+    captionStyle, captionCustomization, videoFilter, voiceoverPlaying, onSourceLanguageChange, onTargetLanguageChange,
     voiceoverTrack, voiceoverRecording, voiceoverError,
-    onTranslationToggle, onCaptionStyleChange, onVideoFilterChange, onVoiceover, onCaptionChange,
+    onTranslationToggle, onCaptionStyleChange, onCaptionCustomizationChange, onVideoFilterChange, onVoiceover, onCaptionChange,
     onCaptionDelete, onCaptionBulkDelete, onAddCaption, onVoiceoverRecord, onVoiceoverStop, onVoiceoverUpload,
     onVoiceoverDelete, onVoiceoverErrorDismiss, originalVolume, selectedCaptionId, activeCaptionId,
     onOriginalVolumeChange, onVideoDisableToggle, onClipAudioMuteToggle, onVoiceoverVolumeChange, onVoiceoverMuteToggle, onExtractAudio,
     videoDisabled, clipAudioMuted, voiceoverMuted, canExtractAudio, extractingAudio, onSelectCaption,
-    canCleanAudio, cleaningAudioProgress, cleanAudioError, hasCleanedAudio,
+    canCleanAudio, cleaningAudioProgress, isCleaningAudio, cleanAudioError, hasCleanedAudio,
     onCleanAudio, onClearCleanedAudio,
     onLiveCaptionsToggle,
+    voiceGenerationEnabled, voiceSeparationInProgress, projectId, onAiVoiceoverGenerated,
   } = props;
   const voiceoverFileRef = useRef<HTMLInputElement>(null);
   const captionListRef = useRef<HTMLDivElement>(null);
   const selectAllCaptionRef = useRef<HTMLInputElement>(null);
   const [selectedCaptionIds, setSelectedCaptionIds] = useState<Set<number>>(() => new Set());
+  const [activeTab, setActiveTab] = useState<EditorTab>("captions");
+  const [captionSubtab, setCaptionSubtab] = useState<CaptionSubtab>("live");
   const orderedCaptions = sortCaptions(captions);
   const selectedIdsInList = orderedCaptions.filter((item) => selectedCaptionIds.has(item.id)).map((item) => item.id);
   const allCaptionsSelected = orderedCaptions.length > 0 && selectedIdsInList.length === orderedCaptions.length;
   const firstVoiceClip = voiceoverTrack?.clips[0];
   const voiceClipTotal = voiceoverTrack?.clips.reduce((total, clip) => total + clip.duration, 0) ?? 0;
+  const cleanAudioPercent = Number.isFinite(cleaningAudioProgress) && cleaningAudioProgress !== null
+    ? Math.round(cleaningAudioProgress)
+    : null;
 
   useEffect(() => {
     const captionIds = new Set(captions.map((item) => item.id));
@@ -108,7 +132,7 @@ export function EditorPanel(props: Props) {
     if (selectAllCaptionRef.current) {
       selectAllCaptionRef.current.indeterminate = selectedIdsInList.length > 0 && !allCaptionsSelected;
     }
-  }, [allCaptionsSelected, selectedIdsInList.length]);
+  }, [allCaptionsSelected, captionSubtab, selectedIdsInList.length]);
 
   // Keep the selected (or currently playing) caption scrolled into view in the list.
   const highlightedId = selectedCaptionId ?? activeCaptionId;
@@ -122,7 +146,7 @@ export function EditorPanel(props: Props) {
     else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight) {
       list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
     }
-  }, [highlightedId]);
+  }, [captionSubtab, highlightedId]);
   const spokenTranslationCode = getTranslationLanguageCode(sourceLanguage);
   const availableTargetLanguages = TRANSLATION_LANGUAGES.filter((language) => language.code !== spokenTranslationCode);
 
@@ -150,11 +174,46 @@ export function EditorPanel(props: Props) {
   return (
     <aside className="editor-panel" aria-label="Video editing controls">
       <div className="panel-title-row">
-        <div><span className="eyebrow">YOUR EDITOR</span><h2>Make it yours</h2></div>
+        <div><span className="eyebrow">YOUR EDITOR</span><h2>Edit your video</h2></div>
+      </div>
+      <div
+        className="editor-main-tabs"
+        role="tablist"
+        aria-label="Editor sections"
+        onKeyDown={(event) => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          const currentIndex = EDITOR_TABS.findIndex((tab) => tab.id === activeTab);
+          const nextIndex = event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? EDITOR_TABS.length - 1
+              : (currentIndex + (event.key === "ArrowRight" ? 1 : EDITOR_TABS.length - 1)) % EDITOR_TABS.length;
+          const nextTab = EDITOR_TABS[nextIndex];
+          setActiveTab(nextTab.id);
+          event.currentTarget.querySelector<HTMLButtonElement>(`[data-editor-tab="${nextTab.id}"]`)?.focus();
+        }}
+      >
+        {EDITOR_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            id={`editor-tab-${tab.id}`}
+            data-editor-tab={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            aria-controls={`editor-panel-${tab.id}`}
+            tabIndex={activeTab === tab.id ? 0 : -1}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
       </div>
 
+      <div className="editor-tab-content" id="editor-panel-settings" role="tabpanel" aria-labelledby="editor-tab-settings" tabIndex={0} hidden={activeTab !== "settings"}>
       <section className="editor-section voice-track-section">
-        <div className="section-heading"><span className="section-icon blue"><FileAudio size={15} /></span><div><h3>Track controls</h3><p>Disable the picture or mute recorded audio and voiceover.</p></div></div>
+        <div className="section-heading"><span className="section-icon blue"><FileAudio size={15} /></span><div><h3>Track controls</h3><p>Record, add, or extract audio for your edit.</p></div></div>
         <div className="voice-track-actions">
           <button type="button" className={`voice-track-button${voiceoverRecording ? " recording" : ""}`} onClick={voiceoverRecording ? onVoiceoverStop : onVoiceoverRecord}>
             {voiceoverRecording ? <CircleStop size={13} /> : <Mic2 size={13} />}
@@ -166,14 +225,6 @@ export function EditorPanel(props: Props) {
           <button type="button" className="voice-track-button secondary" onClick={onExtractAudio} disabled={!canExtractAudio || extractingAudio || voiceoverRecording}>
             <FileAudio size={13} /> {extractingAudio ? "Extracting audio…" : "Extract video audio"}
           </button>
-          <button type="button" className="voice-track-button secondary" onClick={onCleanAudio} disabled={!canCleanAudio || cleaningAudioProgress !== null || voiceoverRecording}>
-            <WandSparkles size={13} /> {cleaningAudioProgress !== null ? `Cleaning audio · ${Math.round(cleaningAudioProgress)}%` : hasCleanedAudio ? "Clean audio again" : "Clean audio"}
-          </button>
-          {hasCleanedAudio && (
-            <button type="button" className="voice-track-button secondary" onClick={onClearCleanedAudio} disabled={cleaningAudioProgress !== null}>
-              <Volume2 size={13} /> Use original audio
-            </button>
-          )}
           <input
             ref={voiceoverFileRef}
             className="visually-hidden"
@@ -187,8 +238,6 @@ export function EditorPanel(props: Props) {
             }}
           />
         </div>
-        <small className="audio-track-hint">Noise reduction runs on this device. Original audio and voiceover remain preserved.</small>
-        {cleanAudioError && <p className="inline-error voice-track-error" role="alert">{cleanAudioError}</p>}
         {voiceoverTrack && (
           <div className="voice-track-card">
             <div className="voice-track-wave" aria-hidden="true"><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /></div>
@@ -196,39 +245,40 @@ export function EditorPanel(props: Props) {
             <button type="button" className="voice-track-delete" onClick={onVoiceoverDelete} aria-label="Delete voiceover track"><Trash2 size={13} /></button>
           </div>
         )}
-        <div className="volume-controls">
-          <div className="volume-control">
-            <div className="volume-control-heading">
-              <span>Video picture <b>{videoDisabled ? "Disabled" : "Enabled"}</b></span>
-              <button type="button" className="track-toggle-button" onClick={onVideoDisableToggle} aria-pressed={!videoDisabled} aria-label={videoDisabled ? "Enable video clip" : "Disable video clip"}>
-                {videoDisabled ? <Eye size={12} /> : <EyeOff size={12} />}{videoDisabled ? "Enable video" : "Disable video"}
-              </button>
-            </div>
+        <div className="editor-settings-list">
+          <div className="editor-setting-row">
+            <div className="editor-setting-copy"><strong id="video-picture-title">Video picture</strong><small>Show or hide the video in your edit.</small></div>
+            <button type="button" className="setting-switch" role="switch" aria-labelledby="video-picture-title" aria-checked={!videoDisabled} onClick={onVideoDisableToggle} />
           </div>
-          <div className="volume-control">
-            <div className="volume-control-heading">
-              <span>Recorded voice / clip audio <b>{clipAudioMuted ? "Muted" : "Unmuted"}</b></span>
-              <button type="button" className="track-toggle-button" onClick={onClipAudioMuteToggle} aria-pressed={!clipAudioMuted} aria-label={clipAudioMuted ? "Unmute recorded video audio" : "Mute recorded video audio"} title="Mutes all audio captured with this video clip">
-                {clipAudioMuted ? <Volume2 size={12} /> : <VolumeX size={12} />}{clipAudioMuted ? "Unmute voice" : "Mute voice"}
-              </button>
-            </div>
-            <input type="range" min={0} max={1} step={0.01} value={originalVolume} onChange={(event) => onOriginalVolumeChange(Number(event.target.value))} aria-label="Recorded video audio volume" />
+          <div className="editor-setting-row">
+            <div className="editor-setting-copy"><strong id="source-audio-title">Source audio</strong><small>Audio recorded with the video clip.</small></div>
+            <button type="button" className="setting-switch" role="switch" aria-labelledby="source-audio-title" aria-checked={!clipAudioMuted} onClick={onClipAudioMuteToggle} />
           </div>
-          <div className="volume-control">
-            <div className="volume-control-heading">
-              <span>Voiceover track <b>{voiceoverTrack ? voiceoverMuted ? "Muted" : "Unmuted" : "No track"}</b></span>
-              <button type="button" className="track-toggle-button" onClick={onVoiceoverMuteToggle} disabled={!voiceoverTrack} aria-pressed={Boolean(voiceoverTrack) && !voiceoverMuted} aria-label={voiceoverMuted ? "Unmute voiceover" : "Mute voiceover"} title={voiceoverTrack ? undefined : "Record, add, or extract a voiceover track first"}>
-                {voiceoverMuted ? <Volume2 size={12} /> : <VolumeX size={12} />}{voiceoverMuted ? "Unmute voice" : "Mute voice"}
-              </button>
-            </div>
-            {voiceoverTrack
-              ? <input type="range" min={0} max={1} step={0.01} value={voiceoverTrack.volume} onChange={(event) => onVoiceoverVolumeChange(Number(event.target.value))} aria-label="Voiceover volume" />
-              : <small className="audio-track-hint">Record, add, or extract a voiceover track to control it.</small>}
+          <div className="editor-setting-row editor-setting-row-stacked">
+            <div className="editor-setting-copy"><strong id="source-volume-title">Source volume</strong><small>Adjust the original video audio level.</small></div>
+            <input type="range" min={0} max={1} step={0.01} value={originalVolume} onChange={(event) => onOriginalVolumeChange(Number(event.target.value))} aria-labelledby="source-volume-title" />
           </div>
+          <div className="editor-setting-row">
+            <div className="editor-setting-copy"><strong id="voiceover-track-title">Voiceover track</strong><small>{voiceoverTrack ? "Control voiceover playback in your edit." : "Add or record a voiceover to enable this."}</small></div>
+            <button type="button" className="setting-switch" role="switch" aria-labelledby="voiceover-track-title" aria-checked={Boolean(voiceoverTrack) && !voiceoverMuted} onClick={onVoiceoverMuteToggle} disabled={!voiceoverTrack} />
+          </div>
+          {voiceoverTrack && (
+            <div className="editor-setting-row editor-setting-row-stacked">
+              <div className="editor-setting-copy"><strong id="voiceover-volume-title">Voiceover volume</strong><small>Adjust the voiceover level in your edit.</small></div>
+              <input type="range" min={0} max={1} step={0.01} value={voiceoverTrack.volume} onChange={(event) => onVoiceoverVolumeChange(Number(event.target.value))} aria-labelledby="voiceover-volume-title" />
+            </div>
+          )}
         </div>
         {voiceoverError && <p className="inline-error voice-track-error" role="alert">{voiceoverError}<button type="button" onClick={onVoiceoverErrorDismiss} aria-label="Dismiss voiceover error">×</button></p>}
       </section>
+      </div>
 
+      <div className="editor-tab-content" id="editor-panel-captions" role="tabpanel" aria-labelledby="editor-tab-captions" tabIndex={0} hidden={activeTab !== "captions"}>
+          <div className="editor-subtabs" role="group" aria-label="Caption views">
+            <button type="button" className={captionSubtab === "live" ? "active" : ""} aria-pressed={captionSubtab === "live"} onClick={() => setCaptionSubtab("live")}>Live captions</button>
+            <button type="button" className={captionSubtab === "library" ? "active" : ""} aria-pressed={captionSubtab === "library"} onClick={() => setCaptionSubtab("library")}>Your captions / translations</button>
+          </div>
+          {captionSubtab === "live" && (
       <section className="editor-section language-section">
         <div className="section-heading">
           <span className="section-icon purple"><Captions size={15} /></span>
@@ -249,7 +299,10 @@ export function EditorPanel(props: Props) {
         <label className="field-label" htmlFor="source-language">Spoken language</label>
         <div className="select-wrap"><select id="source-language" value={sourceLanguage} onChange={(event) => onSourceLanguageChange(event.target.value)}>{LANGUAGES.map((language) => <option value={language.code} key={language.code}>{language.name}</option>)}</select></div>
       </section>
+          )}
 
+          {captionSubtab === "library" && (
+      <>
       <section className="editor-section translation-section">
         <div className="section-heading"><span className="section-icon mint"><Globe2 size={15} /></span><div><h3>Instant translation</h3><p>Share your words worldwide.</p></div></div>
         <label className="toggle-row">
@@ -267,35 +320,6 @@ export function EditorPanel(props: Props) {
           </div>
         )}
       </section>
-
-      <section className="editor-section style-section">
-        <div className="section-heading"><span className="section-icon coral"><WandSparkles size={15} /></span><div><h3>Caption style</h3><p>Make every word stand out.</p></div></div>
-        <div className="style-options" role="group" aria-label="Caption appearance">
-          {styleOptions.map((option) => (
-            <button type="button" className={`style-option${captionStyle === option.id ? " selected" : ""}`} key={option.id} onClick={() => onCaptionStyleChange(option.id)} aria-pressed={captionStyle === option.id}>
-              <span className={`style-demo ${option.className}`}><span>Make it</span><b>matter</b></span>
-              <span className="style-name">{option.name}{captionStyle === option.id && <Check size={11} />}</span>
-            </button>
-          ))}
-        </div>
-      </section>
-
-      <section className="editor-section filter-section">
-        <div className="section-heading"><span className="section-icon amber"><Sparkles size={15} /></span><div><h3>Quick filters</h3><p>A little mood goes a long way.</p></div></div>
-        <div className="filter-options" role="group" aria-label="Video color filter">
-          {filterOptions.map((option) => <button key={option.id} type="button" className={`filter-option${videoFilter === option.id ? " selected" : ""}`} onClick={() => onVideoFilterChange(option.id)} aria-pressed={videoFilter === option.id}><span className={`filter-chip ${option.className}`} /><span>{option.name}</span></button>)}
-        </div>
-      </section>
-
-      <section className="editor-section voice-section">
-        <div className="voice-copy"><span className="section-icon blue"><AudioLines size={15} /></span><div><h3>Voiceover & dub preview</h3><p>Hear source or translated captions.</p></div></div>
-        <button className={`voiceover-button${voiceoverPlaying ? " speaking" : ""}`} type="button" onClick={onVoiceover}>
-          {voiceoverPlaying ? <AudioLines size={14} /> : <Play size={13} fill="currentColor" />}
-          {voiceoverPlaying ? "Speaking…" : "Play voiceover"}
-        </button>
-        <div className="local-voice-note"><Mic2 size={12} /> Uses a voice available on this device</div>
-      </section>
-
       <section className="caption-list-section">
         <div className="caption-list-heading"><div><h3>Your captions</h3><span>{captions.length} {captions.length === 1 ? "line" : "lines"}</span></div><button type="button" onClick={onAddCaption}>+ Add</button></div>
         {captions.length > 0 && <p className="caption-list-hint">Click a time to jump there. Drag clips on the timeline to retime them.</p>}
@@ -351,6 +375,75 @@ export function EditorPanel(props: Props) {
           </>
         )}
       </section>
+      </>
+          )}
+        </div>
+
+      <div className="editor-tab-content" id="editor-panel-style" role="tabpanel" aria-labelledby="editor-tab-style" tabIndex={0} hidden={activeTab !== "style"}>
+      <section className="editor-section style-section">
+        <div className="section-heading"><span className="section-icon coral"><WandSparkles size={15} /></span><div><h3>Caption style</h3><p>Make every word stand out.</p></div></div>
+        <div className="style-options" role="group" aria-label="Caption appearance">
+          {styleOptions.map((option) => (
+            <button type="button" className={`style-option${captionStyle === option.id ? " selected" : ""}`} key={option.id} onClick={() => onCaptionStyleChange(option.id)} aria-pressed={captionStyle === option.id}>
+              <span className={`style-demo ${option.className}`}><span>Make it</span><b>matter</b></span>
+              <span className="style-name">{option.name}{captionStyle === option.id && <Check size={11} />}</span>
+            </button>
+          ))}
+        </div>
+        <CaptionCustomizer
+          captions={captions}
+          selectedCaptionId={selectedCaptionId}
+          activeCaptionId={activeCaptionId}
+          value={captionCustomization}
+          onChange={onCaptionCustomizationChange}
+        />
+      </section>
+
+      <section className="editor-section filter-section">
+        <div className="section-heading"><span className="section-icon amber"><Sparkles size={15} /></span><div><h3>Quick filters</h3><p>A little mood goes a long way.</p></div></div>
+        <div className="filter-options" role="group" aria-label="Video color filter">
+          {filterOptions.map((option) => <button key={option.id} type="button" className={`filter-option${videoFilter === option.id ? " selected" : ""}`} onClick={() => onVideoFilterChange(option.id)} aria-pressed={videoFilter === option.id}><span className={`filter-chip ${option.className}`} /><span>{option.name}</span></button>)}
+        </div>
+      </section>
+          <section className="editor-section audio-cleanup-section">
+            <div className="editor-setting-row">
+              <div className="editor-setting-copy">
+                <strong>Noise reduction</strong>
+                <small>Clean background noise on this device. Your original audio stays available.</small>
+              </div>
+              <div className="editor-setting-actions">
+                {hasCleanedAudio && <button type="button" className="setting-action-button secondary" onClick={onClearCleanedAudio} disabled={isCleaningAudio}><Volume2 size={12} /> Use original</button>}
+                <button type="button" className="setting-action-button" onClick={onCleanAudio} disabled={!canCleanAudio || isCleaningAudio || voiceoverRecording}>
+                  <WandSparkles size={12} /> {isCleaningAudio ? cleanAudioPercent === null ? "Preparing…" : `Cleaning · ${cleanAudioPercent}%` : hasCleanedAudio ? "Clean again" : "Clean audio"}
+                </button>
+              </div>
+            </div>
+            {cleanAudioError && <p className="inline-error voice-track-error" role="alert">{cleanAudioError}</p>}
+          </section>
+      </div>
+
+      <div className="editor-tab-content" id="editor-panel-voice" role="tabpanel" aria-labelledby="editor-tab-voice" tabIndex={0} hidden={activeTab !== "voice"}>
+      <section className="editor-section voice-section">
+        <div className="voice-copy"><span className="section-icon blue"><AudioLines size={15} /></span><div><h3>Voiceover & dub preview</h3><p>Hear source or translated captions.</p></div></div>
+        <button className={`voiceover-button${voiceoverPlaying ? " speaking" : ""}`} type="button" onClick={onVoiceover}>
+          {voiceoverPlaying ? <AudioLines size={14} /> : <Play size={13} fill="currentColor" />}
+          {voiceoverPlaying ? "Speaking…" : "Play voiceover"}
+        </button>
+        <div className="local-voice-note"><Mic2 size={12} /> Device speech is preview-only. Generated audio is attached to the timeline.</div>
+      </section>
+
+      <VoiceoverStudio
+        captions={captions}
+        sourceLanguage={sourceLanguage}
+        targetLanguage={targetLanguage}
+        translationEnabled={translationEnabled}
+        projectId={projectId}
+        canGenerate={voiceGenerationEnabled}
+        separatingAudio={voiceSeparationInProgress}
+        onGenerated={onAiVoiceoverGenerated}
+      />
+      </div>
+
     </aside>
   );
 }

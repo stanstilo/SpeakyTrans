@@ -106,3 +106,16 @@ npx supabase functions deploy share
 
 
 N/B live preview url - speakytrans-media.pages.dev
+
+## AI voice API
+
+The Voice API uses the same Worker and private R2 bucket. Apply [`supabase/voice-api.sql`](./supabase/voice-api.sql), configure the Azure/ElevenLabs and Supabase service-role secrets listed in [`docs/voice-api.md`](./docs/voice-api.md), then deploy the Worker and Pages Worker. Never add provider credentials to `.env.local` or a `VITE_` variable.
+
+Background-mix preservation additionally requires the Cloud Run Demucs service in [`cloudrun/voice-separation/README.md`](./cloudrun/voice-separation/README.md); the Cloudflare Worker forwards only authenticated, size-limited requests to that service.
+
+## After getting the credentials update on page
+npx wrangler pages secret put AZURE_SPEECH_KEY --project-name speakytrans-media
+npx wrangler pages secret put AZURE_SPEECH_REGION --project-name speakytrans-media
+npx wrangler pages secret put AZURE_SPEECH_ENDPOINT --project-name speakytrans-media
+npx wrangler pages secret put ELEVENLABS_API_KEY --project-name speakytrans-media
+npx wrangler pages secret put SUPABASE_SERVICE_ROLE_KEY --project-name speakytrans-media

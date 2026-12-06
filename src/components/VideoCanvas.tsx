@@ -1,17 +1,39 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Aperture, Captions, Check, Maximize2, Mic2, Pause, Play, Shrink, Sparkles, Upload, WandSparkles, X } from "lucide-react";
-import type { CaptionStyle, VideoEffectId, VideoFilter } from "../types";
+import type { CaptionCustomization, CaptionStyle, VideoEffectId, VideoFilter, VideoSegment, VideoTransition } from "../types";
 import type { TemplatePreset } from "../lib/templates";
-import { captionLines, loadScriptFont, SCRIPT_FONT } from "../lib/captionText";
+import type { CameraBubblePosition, CameraCorner } from "../lib/screenCapture";
+import {
+  getCaptionAccentIndexes,
+  getCaptionBackgroundColor,
+  getCaptionFont,
+  getCaptionWordTiming,
+  isCaptionWordEmphasized,
+} from "../lib/captionText";
+import { createBackgroundMaskCanvas, drawBackgroundRemovedFrame, segmentVideoFrame } from "../lib/backgroundRemoval";
 import { resolveMediaDuration } from "../lib/renderEditedVideo";
 import { getCombinedVideoFilter, getVideoEffectTransform, getVideoOverlayEffects, hasVideoEffect, VIDEO_EFFECTS, VIDEO_EFFECT_CATEGORIES, type VideoEffectCategory } from "../lib/videoEffects";
+import { drawVideoTransition, findActiveTransition, getTransitionDurationForJoin } from "../lib/videoTransitions";
 
 /** Seconds to hold words back during playback. Raise it if captions are still early. */
-const CAPTION_SYNC_DELAY = 0.4;
+const CAPTION_SYNC_DELAY = 0;
+const CAPTION_RESIZE_HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const;
+type CaptionResizeHandle = typeof CAPTION_RESIZE_HANDLES[number];
+type CaptionBounds = { left: number; top: number; width: number; height: number };
+type CaptionResizeSession = {
+  pointerId: number;
+  handle: CaptionResizeHandle;
+  startX: number;
+  startY: number;
+  frameWidth: number;
+  frameHeight: number;
+  initial: CaptionBounds;
+};
 
 type Props = {
   videoRef: React.RefObject<HTMLVideoElement>;
   mediaUrl: string;
+  cleanedAudioUrl: string;
   caption: string;
   captionStart: number | null;
   captionEnd: number | null;
@@ -20,8 +42,12 @@ type Props = {
   translationPending: boolean;
   template: TemplatePreset | null;
   captionStyle: CaptionStyle;
+  captionCustomization: CaptionCustomization;
+  captionId: number | null;
   videoFilter: VideoFilter;
   videoEffects: VideoEffectId[];
+  segments: VideoSegment[];
+  transitions: VideoTransition[];
   effectsUnavailableReason: string | null;
   volume: number;
   videoDisabled: boolean;
@@ -29,6 +55,12 @@ type Props = {
   orientation: "portrait" | "landscape";
   isCapturing: boolean;
   isRecording: boolean;
+  isScreenRecording: boolean;
+  isScreenCameraRecording: boolean;
+  cameraPreviewStream: MediaStream | null;
+  cameraCorner: CameraCorner;
+  cameraPosition: CameraBubblePosition | null;
+  onCameraPositionChange: (position: CameraBubblePosition) => void;
   showCaptionOverlay: boolean;
   onTimeChange: (seconds: number) => void;
   onDurationChange: (seconds: number) => void;
@@ -42,6 +74,7 @@ type Props = {
 export function VideoCanvas({
   videoRef,
   mediaUrl,
+  cleanedAudioUrl,
   caption,
   captionStart,
   captionEnd,
@@ -50,8 +83,12 @@ export function VideoCanvas({
   translationPending,
   template,
   captionStyle,
+  captionCustomization,
+  captionId,
   videoFilter,
   videoEffects,
+  segments,
+  transitions,
   effectsUnavailableReason,
   volume,
   videoDisabled,
@@ -59,6 +96,12 @@ export function VideoCanvas({
   orientation,
   isCapturing,
   isRecording,
+  isScreenRecording,
+  isScreenCameraRecording,
+  cameraPreviewStream,
+  cameraCorner,
+  cameraPosition,
+  onCameraPositionChange,
   showCaptionOverlay,
   onTimeChange,
   onDurationChange,
@@ -71,16 +114,39 @@ export function VideoCanvas({
   const [playing, setPlaying] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [effectsGalleryOpen, setEffectsGalleryOpen] = useState(false);
+  const [backgroundRemovalLoading, setBackgroundRemovalLoading] = useState(false);
   const [effectCategory, setEffectCategory] = useState<VideoEffectCategory | "All">("All");
   const [effectsGalleryPosition, setEffectsGalleryPosition] = useState<{ left: number; top: number } | null>(null);
+  const [captionBounds, setCaptionBounds] = useState<CaptionBounds | null>(null);
+  const [captionZoom, setCaptionZoom] = useState(1);
+  const [frameSize, setFrameSize] = useState({ width: 0, height: 0 });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
+  const transitionCanvasRef = useRef<HTMLCanvasElement>(null);
+  const backgroundRemovalCanvasRef = useRef<HTMLCanvasElement>(null);
+  const transitionVideoRef = useRef<HTMLVideoElement>(null);
+  const transitionTailVideoRef = useRef<HTMLVideoElement>(null);
+  const cameraPreviewRef = useRef<HTMLVideoElement>(null);
+  const cameraDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startLeft: number;
+    startTop: number;
+    maxLeft: number;
+    maxTop: number;
+  } | null>(null);
   const effectsTriggerRef = useRef<HTMLButtonElement>(null);
   const effectsPopoverRef = useRef<HTMLDivElement>(null);
   const captionViewportRef = useRef<HTMLDivElement>(null);
   const captionWordRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const captionPositionUpdater = useRef<(time: number) => void>(() => {});
   const activeWordIndexRef = useRef(0);
+  const cleanedAudioRef = useRef<HTMLAudioElement>(null);
+  const cleanedIncomingAudioRef = useRef<HTMLAudioElement>(null);
+  const cleanedTailAudioRef = useRef<HTMLAudioElement>(null);
+  const cleanedAudioMixRef = useRef(1);
+  const captionResizeRef = useRef<CaptionResizeSession | null>(null);
   const effectsDragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -91,6 +157,7 @@ export function VideoCanvas({
     height: number;
   } | null>(null);
   const resolvingDuration = useRef(false);
+  const removeBackground = hasVideoEffect(videoEffects, "remove-background");
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.volume = Math.min(1, Math.max(0, volume));
@@ -101,6 +168,33 @@ export function VideoCanvas({
     document.addEventListener("fullscreenchange", updateFullscreen);
     return () => document.removeEventListener("fullscreenchange", updateFullscreen);
   }, []);
+
+  useLayoutEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return;
+    const updateSize = () => setFrameSize({ width: frame.clientWidth, height: frame.clientHeight });
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const video = cameraPreviewRef.current;
+    if (!video) return;
+    video.srcObject = cameraPreviewStream;
+    if (cameraPreviewStream) {
+      void video.play().catch((error: unknown) => {
+        onError(error instanceof Error
+          ? `Could not display the live camera bubble: ${error.message}`
+          : "Could not display the live camera bubble.");
+      });
+    }
+    return () => {
+      video.pause();
+      if (video.srcObject === cameraPreviewStream) video.srcObject = null;
+    };
+  }, [cameraPreviewStream, onError]);
 
   useEffect(() => {
     if (!effectsGalleryOpen) return;
@@ -193,6 +287,158 @@ export function VideoCanvas({
     });
   }
 
+  function startCaptionResize(event: React.PointerEvent<HTMLButtonElement>, handle: CaptionResizeHandle) {
+    if (event.button !== 0) return;
+    const frame = frameRef.current;
+    const overlay = event.currentTarget.parentElement;
+    const frameRect = frame?.getBoundingClientRect();
+    const overlayRect = overlay?.getBoundingClientRect();
+    if (!frameRect || !overlayRect || frameRect.width <= 0 || frameRect.height <= 0) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    captionResizeRef.current = {
+      pointerId: event.pointerId,
+      handle,
+      startX: event.clientX,
+      startY: event.clientY,
+      frameWidth: frameRect.width,
+      frameHeight: frameRect.height,
+      initial: {
+        left: (overlayRect.left - frameRect.left) / frameRect.width,
+        top: (overlayRect.top - frameRect.top) / frameRect.height,
+        width: overlayRect.width / frameRect.width,
+        height: overlayRect.height / frameRect.height,
+      },
+    };
+  }
+
+  function moveCaptionResize(event: React.PointerEvent<HTMLButtonElement>) {
+    const resize = captionResizeRef.current;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+
+    const dx = (event.clientX - resize.startX) / resize.frameWidth;
+    const dy = (event.clientY - resize.startY) / resize.frameHeight;
+    const { initial, handle } = resize;
+    let left = initial.left;
+    let top = initial.top;
+    let width = initial.width;
+    let height = initial.height;
+    const right = initial.left + initial.width;
+    const bottom = initial.top + initial.height;
+    const minWidth = Math.min(1, 150 / resize.frameWidth);
+    const minHeight = Math.min(1, 42 / resize.frameHeight);
+
+    if (handle.includes("w")) {
+      left = Math.max(0, Math.min(right - minWidth, initial.left + dx));
+      width = right - left;
+    } else if (handle.includes("e")) {
+      width = Math.max(minWidth, Math.min(1 - left, initial.width + dx));
+    }
+
+    if (handle.includes("n")) {
+      top = Math.max(0, Math.min(bottom - minHeight, initial.top + dy));
+      height = bottom - top;
+    } else if (handle.includes("s")) {
+      height = Math.max(minHeight, Math.min(1 - top, initial.height + dy));
+    }
+
+    setCaptionBounds({ left, top, width, height });
+  }
+
+  function stopCaptionResize(event: React.PointerEvent<HTMLButtonElement>) {
+    if (captionResizeRef.current?.pointerId === event.pointerId) captionResizeRef.current = null;
+  }
+
+  function resizeCaptionWithKeyboard(event: React.KeyboardEvent<HTMLButtonElement>, handle: CaptionResizeHandle) {
+    const frameRect = frameRef.current?.getBoundingClientRect();
+    const overlayRect = event.currentTarget.parentElement?.getBoundingClientRect();
+    if (!frameRect || !overlayRect || frameRect.width <= 0 || frameRect.height <= 0) return;
+
+    const horizontal = event.key === "ArrowLeft" || event.key === "ArrowRight";
+    const vertical = event.key === "ArrowUp" || event.key === "ArrowDown";
+    if ((!horizontal || (!handle.includes("w") && !handle.includes("e")))
+      && (!vertical || (!handle.includes("n") && !handle.includes("s")))) return;
+    event.preventDefault();
+
+    const step = event.shiftKey ? 30 : 10;
+    const dx = horizontal ? (event.key === "ArrowRight" ? step : -step) / frameRect.width : 0;
+    const dy = vertical ? (event.key === "ArrowDown" ? step : -step) / frameRect.height : 0;
+    const initial = captionBounds ?? {
+      left: (overlayRect.left - frameRect.left) / frameRect.width,
+      top: (overlayRect.top - frameRect.top) / frameRect.height,
+      width: overlayRect.width / frameRect.width,
+      height: overlayRect.height / frameRect.height,
+    };
+    const right = initial.left + initial.width;
+    const bottom = initial.top + initial.height;
+    const minWidth = Math.min(1, 150 / frameRect.width);
+    const minHeight = Math.min(1, 42 / frameRect.height);
+    let left = initial.left;
+    let top = initial.top;
+    let width = initial.width;
+    let height = initial.height;
+
+    if (handle.includes("w")) {
+      left = Math.max(0, Math.min(right - minWidth, initial.left + dx));
+      width = right - left;
+    } else if (handle.includes("e")) {
+      width = Math.max(minWidth, Math.min(1 - left, initial.width + dx));
+    }
+    if (handle.includes("n")) {
+      top = Math.max(0, Math.min(bottom - minHeight, initial.top + dy));
+      height = bottom - top;
+    } else if (handle.includes("s")) {
+      height = Math.max(minHeight, Math.min(1 - top, initial.height + dy));
+    }
+
+    setCaptionBounds({ left, top, width, height });
+  }
+
+  function zoomCaption(event: React.WheelEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const zoomFactor = Math.exp(-event.deltaY * 0.001);
+    setCaptionZoom((current) => Math.min(1.8, Math.max(0.7, current * zoomFactor)));
+  }
+
+  function startCameraBubbleDrag(event: React.PointerEvent<HTMLVideoElement>) {
+    const frame = frameRef.current;
+    if (!isScreenCameraRecording || event.button !== 0 || !frame) return;
+    const frameRect = frame.getBoundingClientRect();
+    const bubbleRect = event.currentTarget.getBoundingClientRect();
+    const maxLeft = Math.max(0, frame.clientWidth - bubbleRect.width);
+    const maxTop = Math.max(0, frame.clientHeight - bubbleRect.height);
+
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    cameraDragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startLeft: bubbleRect.left - frameRect.left - frame.clientLeft,
+      startTop: bubbleRect.top - frameRect.top - frame.clientTop,
+      maxLeft,
+      maxTop,
+    };
+  }
+
+  function moveCameraBubble(event: React.PointerEvent<HTMLVideoElement>) {
+    const drag = cameraDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const left = Math.min(drag.maxLeft, Math.max(0, drag.startLeft + event.clientX - drag.startX));
+    const top = Math.min(drag.maxTop, Math.max(0, drag.startTop + event.clientY - drag.startY));
+    onCameraPositionChange({
+      x: drag.maxLeft > 0 ? left / drag.maxLeft : 0,
+      y: drag.maxTop > 0 ? top / drag.maxTop : 0,
+    });
+  }
+
+  function stopCameraBubbleDrag(event: React.PointerEvent<HTMLVideoElement>) {
+    if (cameraDragRef.current?.pointerId === event.pointerId) cameraDragRef.current = null;
+  }
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -206,6 +452,376 @@ export function VideoCanvas({
     onTimeChange(0);
     onDurationChange(0);
   }, [mediaUrl, onDurationChange, onPlaybackChange, onTimeChange, videoRef]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    const canvas = backgroundRemovalCanvasRef.current;
+    if (!removeBackground || !mediaUrl || isCapturing || videoDisabled || !video || !canvas) {
+      setBackgroundRemovalLoading(false);
+      return;
+    }
+
+    const context = canvas.getContext("2d");
+    if (!context) {
+      onError("Could not create the background-removal preview.");
+      return;
+    }
+    let active = true;
+    let frameId = 0;
+    let pending = false;
+    let failed = false;
+    let lastRequestedTime = -1;
+    let maskCanvas: HTMLCanvasElement | null = null;
+    const renderFrame = () => {
+      if (!active) return;
+      const width = Math.max(1, Math.round(frameSize.width));
+      const height = Math.max(1, Math.round(frameSize.height));
+      drawBackgroundRemovedFrame(canvas, video, maskCanvas, {
+        width,
+        height,
+        contain: orientation === "landscape",
+        filter: getCombinedVideoFilter(videoFilter, videoEffects),
+        zoom: hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1,
+        flipX: hasVideoEffect(videoEffects, "mirror"),
+        flipY: hasVideoEffect(videoEffects, "flip-vertical"),
+      });
+
+      if (!failed && !pending && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+        && Math.abs(video.currentTime - lastRequestedTime) >= 0.12) {
+        pending = true;
+        lastRequestedTime = video.currentTime;
+        if (!maskCanvas) setBackgroundRemovalLoading(true);
+        void segmentVideoFrame(video).then((mask) => {
+          if (!active) return;
+          maskCanvas = createBackgroundMaskCanvas(mask);
+          setBackgroundRemovalLoading(false);
+          renderFrame();
+        }).catch((error: unknown) => {
+          if (!active) return;
+          failed = true;
+          setBackgroundRemovalLoading(false);
+          onError(error instanceof Error
+            ? `Could not remove the video background: ${error.message}`
+            : "Could not remove the video background.");
+        }).finally(() => {
+          pending = false;
+        });
+      }
+
+      if (playing) frameId = requestAnimationFrame(renderFrame);
+    };
+
+    const renderOnSeek = () => renderFrame();
+    video.addEventListener("seeked", renderOnSeek);
+    video.addEventListener("loadeddata", renderOnSeek);
+    renderFrame();
+    return () => {
+      active = false;
+      cancelAnimationFrame(frameId);
+      video.removeEventListener("seeked", renderOnSeek);
+      video.removeEventListener("loadeddata", renderOnSeek);
+      setBackgroundRemovalLoading(false);
+    };
+  }, [
+    frameSize, isCapturing, mediaUrl, onError, orientation, playing, removeBackground,
+    videoDisabled, videoEffects, videoFilter, videoRef,
+  ]);
+
+  useEffect(() => {
+    const video = transitionVideoRef.current;
+    if (!video) return;
+    video.pause();
+    video.muted = true;
+    video.volume = 0;
+    if (mediaUrl) video.src = mediaUrl;
+    else video.removeAttribute("src");
+    video.load();
+    return () => {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    };
+  }, [mediaUrl]);
+
+  useEffect(() => {
+    const video = transitionTailVideoRef.current;
+    if (!video) return;
+    video.pause();
+    video.muted = true;
+    video.volume = 0;
+    if (mediaUrl) video.src = mediaUrl;
+    else video.removeAttribute("src");
+    video.load();
+    return () => {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    };
+  }, [mediaUrl]);
+
+  useEffect(() => {
+    const mainVideo = videoRef.current;
+    const incomingVideo = transitionVideoRef.current;
+    const tailVideo = transitionTailVideoRef.current;
+    const cleanedAudio = cleanedAudioRef.current;
+    const cleanedIncomingAudio = cleanedIncomingAudioRef.current;
+    const cleanedTailAudio = cleanedTailAudioRef.current;
+    const canvas = transitionCanvasRef.current;
+    const frame = frameRef.current;
+    if (!mainVideo || !incomingVideo || !tailVideo || !canvas || !frame || !mediaUrl || transitions.length === 0 || isCapturing || videoDisabled) return;
+    let frameId = 0;
+    let incomingPlayPending = false;
+    let incomingPlayRejected = false;
+    let tailPlayPending = false;
+    let tailPlayRejected = false;
+    let cleanIncomingPlayPending = false;
+    let cleanIncomingPlayRejected = false;
+    let cleanTailPlayPending = false;
+    let cleanTailPlayRejected = false;
+    const previewVolume = audioMuted || cleanedAudioUrl ? 0 : volume;
+    const cleanedPreviewVolume = audioMuted ? 0 : volume;
+    const paint = () => {
+      const active = findActiveTransition(segments, transitions, mainVideo.currentTime);
+      const ordered = [...segments].sort((first, second) => first.start - second.start);
+      const audioTail = ordered.slice(0, -1).map((from, index) => {
+        const to = ordered[index + 1];
+        const transition = transitions.find((item) => item.fromSegmentId === from.id && item.toSegmentId === to.id);
+        if (transition?.type !== "j-l-cut" || transition.audioMode !== "l-cut") return null;
+        const duration = getTransitionDurationForJoin(transitions, from, to);
+        const start = to.start + duration;
+        const progress = (mainVideo.currentTime - start) / duration;
+        return duration > 0 && progress >= 0 && progress < 1 ? { from, to, duration, progress } : null;
+      }).find(Boolean);
+      const context = canvas.getContext("2d");
+      if (active && context && frame.clientWidth > 0 && frame.clientHeight > 0) {
+        const duration = getTransitionDurationForJoin(transitions, active.from, active.to);
+        const incomingTime = duration > 0 ? active.to.start + active.progress * duration : active.to.start;
+        if (incomingVideo.readyState >= HTMLMediaElement.HAVE_METADATA
+          && Math.abs(incomingVideo.currentTime - incomingTime) > (playing ? 0.18 : 0.015)) {
+          incomingVideo.currentTime = incomingTime;
+        }
+        const incomingMix = active.transition.type === "j-l-cut" && active.transition.audioMode === "l-cut"
+          ? 0
+          : active.progress;
+        const cleanedMainMix = active.transition.type === "j-l-cut" && active.transition.audioMode === "l-cut"
+          ? 1
+          : 1 - active.progress;
+        cleanedAudioMixRef.current = cleanedMainMix;
+        if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * cleanedMainMix));
+        mainVideo.volume = Math.max(0, Math.min(1, previewVolume * (1 - active.progress)));
+        incomingVideo.muted = previewVolume === 0;
+        incomingVideo.volume = Math.max(0, Math.min(1, previewVolume * incomingMix));
+        if (cleanedIncomingAudio && cleanedAudioUrl && cleanedIncomingAudio.readyState >= HTMLMediaElement.HAVE_METADATA) {
+          const desiredCleanTime = active.to.start + active.progress * getTransitionDurationForJoin(transitions, active.from, active.to);
+          if (Math.abs(cleanedIncomingAudio.currentTime - desiredCleanTime) > (playing ? 0.18 : 0.015)) cleanedIncomingAudio.currentTime = desiredCleanTime;
+          cleanedIncomingAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * incomingMix));
+          if (playing && incomingMix > 0 && cleanedIncomingAudio.paused && !cleanIncomingPlayPending && !cleanIncomingPlayRejected) {
+            cleanIncomingPlayPending = true;
+            void cleanedIncomingAudio.play().then(() => {
+              cleanIncomingPlayPending = false;
+            }, (error: unknown) => {
+              cleanIncomingPlayPending = false;
+              cleanIncomingPlayRejected = true;
+              onError(error instanceof Error ? `Could not preview cleaned transition audio: ${error.message}` : "Could not preview cleaned transition audio.");
+            });
+          }
+        }
+        if (playing && incomingVideo.paused && !incomingPlayPending && !incomingPlayRejected) {
+          incomingPlayPending = true;
+          void incomingVideo.play().then(() => {
+            incomingPlayPending = false;
+          }, (error: unknown) => {
+            incomingPlayPending = false;
+            incomingPlayRejected = true;
+            onError(error instanceof Error ? `Could not preview the transition: ${error.message}` : "Could not preview the transition.");
+          });
+        } else if (!playing && !incomingVideo.paused) incomingVideo.pause();
+        tailVideo.muted = true;
+        tailVideo.volume = 0;
+        if (!tailVideo.paused) tailVideo.pause();
+        if (cleanedTailAudio) {
+          cleanedTailAudio.volume = 0;
+          if (!cleanedTailAudio.paused) cleanedTailAudio.pause();
+        }
+        if (incomingVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+          const width = frame.clientWidth;
+          const height = frame.clientHeight;
+          if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
+          }
+          context.filter = getCombinedVideoFilter(videoFilter, videoEffects);
+          drawVideoTransition(context, mainVideo, incomingVideo, active.transition.type, active.progress, width, height);
+          context.filter = "none";
+          canvas.style.opacity = "1";
+        } else canvas.style.opacity = "0";
+      } else if (audioTail) {
+        canvas.style.opacity = "0";
+        const tailProgress = audioTail.progress;
+        mainVideo.volume = Math.max(0, Math.min(1, previewVolume * tailProgress));
+        cleanedAudioMixRef.current = tailProgress;
+        if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * tailProgress));
+        incomingVideo.volume = 0;
+        incomingVideo.muted = true;
+        if (!incomingVideo.paused) incomingVideo.pause();
+        if (cleanedIncomingAudio) {
+          cleanedIncomingAudio.volume = 0;
+          if (!cleanedIncomingAudio.paused) cleanedIncomingAudio.pause();
+        }
+        if (cleanedTailAudio && cleanedAudioUrl && cleanedTailAudio.readyState >= HTMLMediaElement.HAVE_METADATA) {
+          const tailTime = audioTail.from.end + tailProgress * audioTail.duration;
+          if (Math.abs(cleanedTailAudio.currentTime - tailTime) > (playing ? 0.18 : 0.015)) cleanedTailAudio.currentTime = tailTime;
+          cleanedTailAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * (1 - tailProgress)));
+          if (playing && cleanedTailAudio.paused && !cleanTailPlayPending && !cleanTailPlayRejected) {
+            cleanTailPlayPending = true;
+            void cleanedTailAudio.play().then(() => {
+              cleanTailPlayPending = false;
+            }, (error: unknown) => {
+              cleanTailPlayPending = false;
+              cleanTailPlayRejected = true;
+              onError(error instanceof Error ? `Could not preview cleaned L-cut audio: ${error.message}` : "Could not preview cleaned L-cut audio.");
+            });
+          }
+        }
+        const tailTime = audioTail.from.end + tailProgress * audioTail.duration;
+        if (tailVideo.readyState >= HTMLMediaElement.HAVE_METADATA
+          && Math.abs(tailVideo.currentTime - tailTime) > (playing ? 0.18 : 0.015)) tailVideo.currentTime = tailTime;
+        tailVideo.muted = previewVolume === 0;
+        tailVideo.volume = Math.max(0, Math.min(1, previewVolume * (1 - tailProgress)));
+        if (playing && tailVideo.paused && !tailPlayPending && !tailPlayRejected) {
+          tailPlayPending = true;
+          void tailVideo.play().then(() => {
+            tailPlayPending = false;
+          }, (error: unknown) => {
+            tailPlayPending = false;
+            tailPlayRejected = true;
+            onError(error instanceof Error ? `Could not preview the L-cut audio tail: ${error.message}` : "Could not preview the L-cut audio tail.");
+          });
+        } else if (!playing && !tailVideo.paused) tailVideo.pause();
+        if (tailVideo.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) canvas.style.opacity = "0";
+      } else {
+        canvas.style.opacity = "0";
+        cleanedAudioMixRef.current = 1;
+        if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume));
+        mainVideo.volume = Math.max(0, Math.min(1, volume));
+        incomingVideo.volume = 0;
+        incomingVideo.muted = true;
+        if (!incomingVideo.paused) incomingVideo.pause();
+        tailVideo.volume = 0;
+        tailVideo.muted = true;
+        if (!tailVideo.paused) tailVideo.pause();
+        if (cleanedIncomingAudio) {
+          cleanedIncomingAudio.volume = 0;
+          if (!cleanedIncomingAudio.paused) cleanedIncomingAudio.pause();
+        }
+        if (cleanedTailAudio) {
+          cleanedTailAudio.volume = 0;
+          if (!cleanedTailAudio.paused) cleanedTailAudio.pause();
+        }
+      }
+      if (playing || (active && incomingVideo.readyState < HTMLMediaElement.HAVE_CURRENT_DATA)) {
+        frameId = requestAnimationFrame(paint);
+      }
+    };
+    paint();
+    mainVideo.addEventListener("seeked", paint);
+    return () => {
+      cancelAnimationFrame(frameId);
+      mainVideo.removeEventListener("seeked", paint);
+      incomingVideo.pause();
+      tailVideo.pause();
+      mainVideo.volume = Math.max(0, Math.min(1, volume));
+      incomingVideo.volume = 0;
+      incomingVideo.muted = true;
+      tailVideo.volume = 0;
+      tailVideo.muted = true;
+      cleanedAudioMixRef.current = 1;
+      if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume));
+      if (cleanedIncomingAudio) {
+        cleanedIncomingAudio.pause();
+        cleanedIncomingAudio.volume = 0;
+      }
+      if (cleanedTailAudio) {
+        cleanedTailAudio.pause();
+        cleanedTailAudio.volume = 0;
+      }
+      canvas.style.opacity = "0";
+    };
+  }, [mediaUrl, playing, segments, transitions, isCapturing, videoDisabled, videoEffects, videoFilter, audioMuted, cleanedAudioUrl, volume, onError, videoRef, frameSize]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    const audio = cleanedAudioRef.current;
+    if (!video || !audio || !cleanedAudioUrl || isCapturing) {
+      audio?.pause();
+      return;
+    }
+
+    let frameId = 0;
+    let playRejected = false;
+    let playStarting = false;
+    const alignAudio = () => {
+      if (audio.readyState < HTMLMediaElement.HAVE_METADATA) return;
+      const maxTime = Number.isFinite(audio.duration) ? Math.max(0, audio.duration - 0.02) : video.currentTime;
+      const targetTime = Math.min(video.currentTime, maxTime);
+      if (Math.abs(audio.currentTime - targetTime) > 0.12) audio.currentTime = targetTime;
+    };
+    const syncWhilePlaying = () => {
+      if (video.paused || video.ended) {
+        audio.pause();
+        alignAudio();
+        return;
+      }
+
+      alignAudio();
+      audio.volume = Math.min(1, Math.max(0, volume * cleanedAudioMixRef.current));
+      audio.muted = audioMuted;
+      audio.playbackRate = video.playbackRate;
+      if (audio.paused && !playRejected && !playStarting) {
+        playStarting = true;
+        void audio.play().then(() => {
+          playStarting = false;
+        }, (error: unknown) => {
+          playStarting = false;
+          playRejected = true;
+          onError(error instanceof Error
+            ? `Could not play cleaned audio: ${error.message}`
+            : "Could not play cleaned audio in this browser.");
+        });
+      }
+      frameId = requestAnimationFrame(syncWhilePlaying);
+    };
+    const syncPlaybackState = () => {
+      if (frameId) cancelAnimationFrame(frameId);
+      frameId = 0;
+      if (video.paused || video.ended) {
+        audio.pause();
+        alignAudio();
+      } else {
+        syncWhilePlaying();
+      }
+    };
+    const handlePlay = () => {
+      playRejected = false;
+      syncPlaybackState();
+    };
+
+    video.addEventListener("play", handlePlay);
+    video.addEventListener("pause", syncPlaybackState);
+    video.addEventListener("ended", syncPlaybackState);
+    video.addEventListener("seeked", syncPlaybackState);
+    audio.addEventListener("loadedmetadata", syncPlaybackState);
+    syncPlaybackState();
+    return () => {
+      if (frameId) cancelAnimationFrame(frameId);
+      video.removeEventListener("play", handlePlay);
+      video.removeEventListener("pause", syncPlaybackState);
+      video.removeEventListener("ended", syncPlaybackState);
+      video.removeEventListener("seeked", syncPlaybackState);
+      audio.removeEventListener("loadedmetadata", syncPlaybackState);
+      audio.pause();
+    };
+  }, [audioMuted, cleanedAudioUrl, isCapturing, mediaUrl, onError, videoRef, volume]);
 
   async function toggleFullscreen() {
     try {
@@ -222,21 +838,74 @@ export function VideoCanvas({
     ? template?.caption.join(" ") ?? "Your next story, beautifully understood."
     : "");
   const filterClass = `filter-${videoFilter}`;
-  const scriptCaption = !translationEnabled && (captionStyle === "minimal" || captionStyle === "highlight");
-  useEffect(() => loadScriptFont(), []);
+  const captionFont = getCaptionFont(captionCustomization.font);
+  const viewportWidth = window.innerWidth;
+  const normalCaptionBaseSize = viewportWidth <= 420
+    ? Math.min(12, Math.max(10, viewportWidth * 0.028))
+    : viewportWidth <= 700
+      ? Math.min(14, Math.max(11, viewportWidth * 0.027))
+      : Math.min(16, Math.max(12, viewportWidth * 0.0125));
+  const normalCaptionFontSize = normalCaptionBaseSize * captionZoom * captionCustomization.fontSize / 100;
+  const presetCaptionBackground = captionStyle === "classic"
+    ? "rgba(18, 17, 20, .78)"
+    : captionStyle === "highlight" ? "#bca8ff" : "transparent";
+  const captionViewportStyle: React.CSSProperties = {
+    background: captionCustomization.backgroundMode === "custom"
+      ? getCaptionBackgroundColor(captionCustomization.backgroundColor, captionCustomization.backgroundOpacity)
+      : captionCustomization.backgroundMode === "none" ? "transparent" : presetCaptionBackground,
+    borderRadius: "8px",
+    padding: captionCustomization.backgroundMode === "none" && captionStyle === "minimal" ? "4px 0" : "4px 8px",
+  };
+  const captionOverlayStyle: React.CSSProperties = {
+    fontSize: `${normalCaptionFontSize}px`,
+    fontFamily: captionFont.family,
+    fontWeight: captionFont.weight,
+    background: "transparent",
+    border: "none",
+    boxShadow: "none",
+    backdropFilter: "none",
+    ...(captionBounds ? {
+      left: `${captionBounds.left * 100}%`,
+      top: `${captionBounds.top * 100}%`,
+      right: "auto",
+      bottom: "auto",
+      width: `${captionBounds.width * 100}%`,
+      height: `${captionBounds.height * 100}%`,
+      minHeight: 0,
+      maxHeight: "100%",
+      maxWidth: "100%",
+      overflow: "auto",
+    } : {}),
+  };
+  const cameraBubbleDiameter = Math.min(frameSize.width, frameSize.height) * 0.26;
+  const cameraBubbleMargin = Math.min(frameSize.width, frameSize.height) * 0.035;
+  const cameraBubbleMaxLeft = Math.max(0, frameSize.width - cameraBubbleDiameter);
+  const cameraBubbleMaxTop = Math.max(0, frameSize.height - cameraBubbleDiameter);
+  const cameraBubbleStyle: React.CSSProperties = {
+    height: cameraBubbleDiameter,
+    left: cameraPosition
+      ? cameraPosition.x * cameraBubbleMaxLeft
+      : cameraCorner.endsWith("left") ? cameraBubbleMargin : cameraBubbleMaxLeft - cameraBubbleMargin,
+    top: cameraPosition
+      ? cameraPosition.y * cameraBubbleMaxTop
+      : cameraCorner.startsWith("top") ? cameraBubbleMargin : cameraBubbleMaxTop - cameraBubbleMargin,
+    visibility: cameraBubbleDiameter > 0 ? "visible" : "hidden",
+    width: cameraBubbleDiameter,
+  };
   const [activeWordIndex, setActiveWordIndex] = useState(0);
   const captionWords = previewText.trim().split(/\s+/).filter(Boolean);
   const isLiveCapture = isRecording || isCapturing;
   const visibleWordIndex = isLiveCapture ? captionWords.length - 1 : activeWordIndex;
+  const accentWordIndexes = getCaptionAccentIndexes(
+    captionWords.length,
+    captionCustomization.accentPlacement,
+    captionCustomization.accentWordCount,
+    captionId === null ? [] : captionCustomization.manualWordSelections[captionId] ?? [],
+  );
   const hasCaptionTiming = !isCapturing && !translationPending && captionStart !== null && captionEnd !== null && captionEnd > captionStart;
-  const captionWordWeights = captionWords.map((word) => {
-    const punctuationPause = /[.!?]$/.test(word) ? 4 : /[,;:]$/.test(word) ? 2 : 0;
-    return Math.max(2, word.replace(/[.,!?;:]/g, "").length) + punctuationPause;
-  });
-  const totalWordWeight = captionWordWeights.reduce((total, weight) => total + weight, 0);
   function updateActiveWord(time: number) {
     if (!showCaptionOverlay || !previewText || captionWords.length === 0) return;
-    if (!hasCaptionTiming || totalWordWeight === 0 || captionStart === null || captionEnd === null) {
+    if (!hasCaptionTiming || captionStart === null || captionEnd === null) {
       const lastIndex = captionWords.length - 1;
       if (activeWordIndexRef.current !== lastIndex) {
         activeWordIndexRef.current = lastIndex;
@@ -245,22 +914,7 @@ export function VideoCanvas({
       return;
     }
 
-    const progress = Math.max(0, Math.min(1,
-      (time - captionStart - CAPTION_SYNC_DELAY) /
-      Math.max(0.3, captionEnd - captionStart - CAPTION_SYNC_DELAY),
-    ));
-    const targetWeight = progress * totalWordWeight;
-    let wordIndex = captionWords.length - 1;
-    let spokenWeight = 0;
-    for (let index = 0; index < captionWords.length; index += 1) {
-      const weight = captionWordWeights[index];
-      if (targetWeight <= spokenWeight + weight || index === captionWords.length - 1) {
-        wordIndex = index;
-        break;
-      }
-      spokenWeight += weight;
-    }
-
+    const wordIndex = getCaptionWordTiming(previewText, time - CAPTION_SYNC_DELAY, captionStart, captionEnd).index;
     if (activeWordIndexRef.current !== wordIndex) {
       activeWordIndexRef.current = wordIndex;
       setActiveWordIndex(wordIndex);
@@ -271,7 +925,7 @@ export function VideoCanvas({
     if (playing) return;
     const time = videoRef.current?.currentTime;
     updateActiveWord(time !== undefined && Number.isFinite(time) ? time : currentTime);
-  }, [captionEnd, captionStart, currentTime, hasCaptionTiming, isFullscreen, orientation, playing, previewText, showCaptionOverlay]);
+  }, [captionEnd, captionStart, captionCustomization.fontSize, currentTime, hasCaptionTiming, isFullscreen, orientation, playing, previewText, showCaptionOverlay]);
 
   captionPositionUpdater.current = updateActiveWord;
 
@@ -314,7 +968,7 @@ export function VideoCanvas({
     if (wordLeft < viewport.scrollLeft + 12 || wordRight > viewport.scrollLeft + viewport.clientWidth - 16) {
       viewport.scrollLeft = Math.max(0, wordLeft - 12);
     }
-  }, [captionEnd, captionStart, hasCaptionTiming, isFullscreen, isLiveCapture, captionStyle, orientation, previewText, showCaptionOverlay, visibleWordIndex]);
+  }, [captionCustomization, captionEnd, captionStart, hasCaptionTiming, isFullscreen, isLiveCapture, captionStyle, captionBounds, captionZoom, orientation, previewText, showCaptionOverlay, visibleWordIndex]);
 
   function handleTimeUpdate(video: HTMLVideoElement) {
     if (!resolvingDuration.current) onTimeChange(video.currentTime);
@@ -407,7 +1061,7 @@ export function VideoCanvas({
                   })}
                 </div>
                 <footer className="effects-gallery-footer">
-                  <p>{videoEffects.length} selected. {effectsUnavailableReason ? `${effectsUnavailableReason} to apply effects. ` : "Effects are applied to preview and edited export. "}LUT imports, advanced distortions, AI/AR, tracking, speed ramps, and transitions aren’t included yet.</p>
+                  <p>{videoEffects.length} selected. {effectsUnavailableReason ? `${effectsUnavailableReason} to apply effects. ` : "Effects and timeline transitions are applied to preview and edited export. "}{backgroundRemovalLoading ? "Loading the background-removal model… " : ""}Tracking and speed ramps aren’t included yet.</p>
                   <button type="button" onClick={() => onVideoEffectsChange([])} disabled={videoEffects.length === 0}>Clear all</button>
                 </footer>
               </section>
@@ -429,9 +1083,10 @@ export function VideoCanvas({
               style={{
                 filter: getCombinedVideoFilter(videoFilter, videoEffects),
                 transform: getVideoEffectTransform(videoEffects) || undefined,
+                visibility: removeBackground && mediaUrl && !isCapturing && !videoDisabled ? "hidden" : undefined,
               }}
               playsInline
-              muted={!mediaUrl || isCapturing || audioMuted}
+              muted={!mediaUrl || isCapturing || audioMuted || Boolean(cleanedAudioUrl)}
               onTimeUpdate={(event) => handleTimeUpdate(event.currentTarget)}
               onPlay={() => {
                 setPlaying(true);
@@ -467,8 +1122,43 @@ export function VideoCanvas({
                 if (mediaUrl && event.currentTarget.currentSrc === mediaUrl) onError("This video could not be opened. Try another supported video file.");
               }}
             />
+            <canvas
+              ref={backgroundRemovalCanvasRef}
+              className={`background-removal-preview${removeBackground && mediaUrl && !isCapturing && !videoDisabled ? " active" : ""}`}
+              aria-hidden="true"
+            />
           </div>
+          <canvas ref={transitionCanvasRef} className="transition-preview-canvas" aria-hidden="true" />
+          <video ref={transitionVideoRef} className="transition-source-video" playsInline aria-hidden="true" />
+          <video ref={transitionTailVideoRef} className="transition-source-video" playsInline aria-hidden="true" />
+          <audio
+            ref={cleanedAudioRef}
+            className="visually-hidden"
+            src={cleanedAudioUrl || undefined}
+            preload="auto"
+            aria-hidden="true"
+          />
+          <audio ref={cleanedIncomingAudioRef} className="visually-hidden" src={cleanedAudioUrl || undefined} preload="auto" aria-hidden="true" />
+          <audio ref={cleanedTailAudioRef} className="visually-hidden" src={cleanedAudioUrl || undefined} preload="auto" aria-hidden="true" />
+          {cameraPreviewStream && (
+            <video
+              ref={cameraPreviewRef}
+              className={`camera-bubble-preview${isScreenCameraRecording ? "" : " is-hidden"}`}
+              style={cameraBubbleStyle}
+              autoPlay
+              muted
+              playsInline
+              aria-hidden="true"
+              title="Drag to reposition the camera bubble"
+              onPointerDown={startCameraBubbleDrag}
+              onPointerMove={moveCameraBubble}
+              onPointerUp={stopCameraBubbleDrag}
+              onPointerCancel={stopCameraBubbleDrag}
+              onLostPointerCapture={stopCameraBubbleDrag}
+            />
+          )}
           {!videoDisabled && getVideoOverlayEffects(videoEffects).map((effect) => <div key={effect} className={`video-effect-overlay overlay-${effect}`} aria-hidden="true" />)}
+          {isScreenRecording && <div className="screen-recording-border" aria-hidden="true" />}
           {isFullscreen && <button className="fullscreen-exit" type="button" onClick={() => void toggleFullscreen()} aria-label="Exit fullscreen preview"><Shrink size={15} /></button>}
           {!mediaUrl && !isCapturing && (
             <div className={`preview-art${template ? ` scene-${template.scene} template-preview-art` : ""}`} aria-hidden="true">
@@ -483,34 +1173,74 @@ export function VideoCanvas({
           {!isCapturing && !mediaUrl && <span className="sample-label"><Aperture size={12} /> Sample preview</span>}
           {showCaptionOverlay && previewText && (
             <div
-              className={`caption-overlay caption-${captionStyle}${!mediaUrl && !isCapturing ? " caption-preview-placeholder" : ""}`}
+              className={`caption-overlay caption-${captionStyle}${captionBounds ? " caption-resized" : ""}${!mediaUrl && !isCapturing ? " caption-preview-placeholder" : ""}`}
               aria-live="polite"
-              style={scriptCaption || captionStyle === "minimal" ? { background: "transparent", border: "none", boxShadow: "none", backdropFilter: "none" } : undefined}
+              aria-label="Video captions. Drag a resize handle to resize the caption box, or use the mouse wheel to zoom the text."
+              title="Drag the edge handles to resize; scroll to zoom the text."
+              onWheel={zoomCaption}
+              style={captionOverlayStyle}
             >
-              {scriptCaption ? (
-                <div style={{ width: "100%", textAlign: "center", color: "#fff", fontFamily: SCRIPT_FONT, fontWeight: 400, fontSize: isFullscreen ? "clamp(40px, 8vw, 110px)" : "clamp(32px, 3.6vw, 56px)", lineHeight: 1.2, transform: "rotate(-8deg)", textShadow: "0 2px 6px rgba(0,0,0,.6)" }}>
-                  {captionWords[Math.max(0, Math.min(visibleWordIndex, captionWords.length - 1))]}
-                </div>
-              ) : captionStyle === "minimal" ? (
-                <div style={{ width: "100%", textAlign: "center", color: "#fff", fontFamily: "Arial, sans-serif", fontWeight: 700, fontSize: isFullscreen ? "clamp(18px, 3vw, 40px)" : "clamp(13px, 1.3vw, 20px)", lineHeight: 1.25, textShadow: "0 1px 4px rgba(0,0,0,.85), 0 0 2px rgba(0,0,0,.8)" }}>
-                  {captionLines(captionWords, visibleWordIndex, isLiveCapture).map((line, index) => <div key={index}>{line}</div>)}
-                </div>
-              ) : (
-              <div ref={captionViewportRef} className="caption-scroll-viewport">
+              <div ref={captionViewportRef} className="caption-scroll-viewport" style={captionViewportStyle}>
                 <span className="caption-text-row">
-                  {captionWords.map((word, index) => (
+                  {captionWords.map((word, index) => {
+                    const emphasized = isCaptionWordEmphasized(word, captionCustomization);
+                    const active = index === visibleWordIndex;
+                    const pill = active && captionCustomization.activeHighlight === "pill";
+                    const fill = active && captionCustomization.activeHighlight === "fill";
+                    const underline = active && captionCustomization.activeHighlight === "underline";
+                    const accented = accentWordIndexes.has(index) || fill;
+                    const revealClass = active && captionCustomization.revealAnimation !== "none"
+                      ? ` caption-reveal-${captionCustomization.revealAnimation}`
+                      : "";
+                    return (
                     <span
                       ref={(element) => { captionWordRefs.current[index] = element; }}
-                      className="caption-word"
+                      className={`caption-word${active ? " caption-word-active" : ""}${revealClass}`}
                       key={`${index}-${word}`}
-                      style={{ visibility: index <= visibleWordIndex ? "visible" : "hidden" }}
+                      style={{
+                        visibility: index <= visibleWordIndex ? "visible" : "hidden",
+                        color: pill ? captionCustomization.primaryColor : accented ? captionCustomization.secondaryColor : captionCustomization.primaryColor,
+                        backgroundColor: pill ? captionCustomization.secondaryColor : "transparent",
+                        borderBottom: underline ? `0.12em solid ${captionCustomization.secondaryColor}` : "none",
+                        borderRadius: pill ? "0.22em" : undefined,
+                        padding: pill ? "0.02em 0.16em" : undefined,
+                        fontFamily: captionFont.family,
+                        fontSize: `${normalCaptionFontSize * (emphasized && captionCustomization.emphasisStyle === "scale" ? 1.14 : 1)}px`,
+                        fontWeight: emphasized && captionCustomization.emphasisStyle === "bold" ? 900 : captionFont.weight,
+                        textTransform: emphasized && captionCustomization.emphasisStyle === "uppercase" ? "uppercase" : undefined,
+                        textShadow: emphasized && captionCustomization.emphasisStyle === "glow"
+                          ? `0 0 0.45em ${captionCustomization.secondaryColor}`
+                          : captionCustomization.shadow ? "0 2px 6px rgba(0,0,0,.7)" : "none",
+                        WebkitTextStroke: captionCustomization.strokeWidth > 0
+                          ? `${captionCustomization.strokeWidth}px ${captionCustomization.strokeColor}`
+                          : undefined,
+                        transition: "color .16s ease, background-color .16s ease",
+                        ...(active && captionCustomization.revealAnimation === "typewriter"
+                          ? { animationTimingFunction: `steps(${Math.max(1, Array.from(word).length)}, end)` }
+                          : {}),
+                      }}
                     >
                       {word}
                     </span>
-                  ))}
+                    );
+                  })}
                 </span>
               </div>
-              )}
+              <span className="caption-interaction-hint" aria-hidden="true">Drag to resize · scroll to zoom</span>
+              {CAPTION_RESIZE_HANDLES.map((handle) => (
+                <button
+                  type="button"
+                  key={handle}
+                  className={`caption-resize-handle resize-${handle}`}
+                  aria-label={`Resize caption box from ${handle.replace("n", "top ").replace("s", "bottom ").replace("w", "left ").replace("e", "right ").trim()}`}
+                  onPointerDown={(event) => startCaptionResize(event, handle)}
+                  onPointerMove={moveCaptionResize}
+                  onPointerUp={stopCaptionResize}
+                  onPointerCancel={stopCaptionResize}
+                  onLostPointerCapture={stopCaptionResize}
+                  onKeyDown={(event) => resizeCaptionWithKeyboard(event, handle)}
+                />
+              ))}
             </div>
           )}
           {mediaUrl && !isCapturing && (
