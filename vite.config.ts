@@ -1,6 +1,37 @@
+import { copyFileSync, mkdirSync, readdirSync } from "node:fs";
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: "libmedia-runtime-chunks",
+      apply: "build",
+      closeBundle() {
+        const source = resolve(process.cwd(), "node_modules/@libmedia/avtranscoder/dist/esm");
+        const destination = resolve(process.cwd(), "dist/assets");
+        mkdirSync(destination, { recursive: true });
+        for (const file of readdirSync(source).filter((name) => name.endsWith(".avtranscoder.js"))) {
+          copyFileSync(resolve(source, file), resolve(destination, file));
+        }
+      },
+    },
+  ],
+  server: {
+    headers: {
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Embedder-Policy": "credentialless",
+    },
+  },
+  preview: {
+    headers: {
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Embedder-Policy": "credentialless",
+    },
+  },
+  optimizeDeps: {
+    exclude: ["@libmedia/avtranscoder"],
+  },
 });

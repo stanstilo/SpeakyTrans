@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Aperture, Captions, Check, Maximize2, Mic2, Pause, Play, Shrink, Sparkles, Upload, WandSparkles, X } from "lucide-react";
 import type { CaptionCustomization, CaptionStyle, VideoEffectId, VideoFilter, VideoSegment, VideoTransition } from "../types";
 import type { TemplatePreset } from "../lib/templates";
-import type { CameraBubblePosition, CameraCorner } from "../lib/screenCapture";
+import type { CameraBubblePosition, CameraCorner, RecordingSource } from "../lib/screenCapture";
 import {
   getCaptionAccentIndexes,
   getCaptionBackgroundColor,
@@ -53,9 +53,9 @@ type Props = {
   videoDisabled: boolean;
   audioMuted: boolean;
   orientation: "portrait" | "landscape";
+  recordingSource: RecordingSource;
   isCapturing: boolean;
   isRecording: boolean;
-  isScreenRecording: boolean;
   isScreenCameraRecording: boolean;
   cameraPreviewStream: MediaStream | null;
   cameraCorner: CameraCorner;
@@ -69,6 +69,7 @@ type Props = {
   onUpload: (file: File) => void;
   onVideoEffectsChange: (value: VideoEffectId[]) => void;
   onError: (message: string) => void;
+  onUnsupportedMedia: (sourceUrl: string) => boolean;
 };
 
 export function VideoCanvas({
@@ -94,9 +95,9 @@ export function VideoCanvas({
   videoDisabled,
   audioMuted,
   orientation,
+  recordingSource,
   isCapturing,
   isRecording,
-  isScreenRecording,
   isScreenCameraRecording,
   cameraPreviewStream,
   cameraCorner,
@@ -110,6 +111,7 @@ export function VideoCanvas({
   onUpload,
   onVideoEffectsChange,
   onError,
+  onUnsupportedMedia,
 }: Props) {
   const [playing, setPlaying] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -824,12 +826,16 @@ export function VideoCanvas({
   }, [audioMuted, cleanedAudioUrl, isCapturing, mediaUrl, onError, videoRef, volume]);
 
   async function toggleFullscreen() {
+    const exitingFullscreen = Boolean(document.fullscreenElement);
     try {
-      if (document.fullscreenElement) await document.exitFullscreen();
+      if (exitingFullscreen) await document.exitFullscreen();
       else if (frameRef.current?.requestFullscreen) await frameRef.current.requestFullscreen();
       else onError("Fullscreen preview is not supported in this browser.");
     } catch (error) {
-      onError(error instanceof Error ? `Could not open fullscreen preview: ${error.message}` : "Could not open fullscreen preview.");
+      const action = exitingFullscreen ? "exit" : "open";
+      onError(error instanceof Error
+        ? `Could not ${action} fullscreen preview: ${error.message}`
+        : `Could not ${action} fullscreen preview.`);
     }
   }
 
@@ -1119,7 +1125,19 @@ export function VideoCanvas({
                 if (Number.isFinite(duration)) onDurationChange(duration);
               }}
               onError={(event) => {
-                if (mediaUrl && event.currentTarget.currentSrc === mediaUrl) onError("This video could not be opened. Try another supported video file.");
+                const video = event.currentTarget;
+                if (!mediaUrl || video.currentSrc !== mediaUrl || video.error?.code === MediaError.MEDIA_ERR_ABORTED) return;
+                if (video.error?.code === MediaError.MEDIA_ERR_DECODE) {
+                  if (onUnsupportedMedia(mediaUrl)) return;
+                  onError("Your browser could not decode this video. Try a standard MP4 (H.264/AAC) or WebM (VP8/VP9) file, and verify that the file is not damaged.");
+                } else if (video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+                  if (onUnsupportedMedia(mediaUrl)) return;
+                  onError("This video format or codec is not supported by your browser. Try a standard MP4 (H.264/AAC) or WebM (VP8/VP9) file.");
+                } else if (video.error?.code === MediaError.MEDIA_ERR_NETWORK) {
+                  onError("The video file could not be read. Re-select the file and try again.");
+                } else {
+                  onError("This video could not be opened. Try another supported video file.");
+                }
               }}
             />
             <canvas
@@ -1158,8 +1176,25 @@ export function VideoCanvas({
             />
           )}
           {!videoDisabled && getVideoOverlayEffects(videoEffects).map((effect) => <div key={effect} className={`video-effect-overlay overlay-${effect}`} aria-hidden="true" />)}
-          {isScreenRecording && <div className="screen-recording-border" aria-hidden="true" />}
-          {isFullscreen && <button className="fullscreen-exit" type="button" onClick={() => void toggleFullscreen()} aria-label="Exit fullscreen preview"><Shrink size={15} /></button>}
+          {isFullscreen && isCapturing && recordingSource !== "camera" && (
+            <div className="screen-capture-preview-cover" role="status">
+              Live screen preview hidden in fullscreen to prevent screen-recording flicker.
+            </div>
+          )}
+          {isFullscreen && (
+            <button
+              className="fullscreen-exit"
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              aria-label="Exit fullscreen preview"
+              aria-keyshortcuts="Escape"
+              title="Press Esc to exit fullscreen"
+            >
+              <Shrink size={16} />
+              <span>Exit full screen</span>
+              <kbd>Esc</kbd>
+            </button>
+          )}
           {!mediaUrl && !isCapturing && (
             <div className={`preview-art${template ? ` scene-${template.scene} template-preview-art` : ""}`} aria-hidden="true">
               <div className="art-sun" />

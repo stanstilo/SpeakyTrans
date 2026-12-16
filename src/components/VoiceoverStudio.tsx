@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AudioLines, Check, Download, Mic2, Pause, Play, Search, Sparkles, Square, Trash2, Upload, WandSparkles } from "lucide-react";
-import type { Caption } from "../types";
+import type { Caption, VoiceoverSelection } from "../types";
 import {
   cloneVoice,
   deleteCustomVoice,
@@ -11,6 +11,7 @@ import {
   fetchVoiceProviders,
   fetchVoiceUsage,
   generateVoiceover,
+  MAX_CAPTION_SPEECH_SEGMENTS,
   previewVoice,
   type VoicePreset,
   type VoiceAssetHistory,
@@ -27,13 +28,20 @@ type Props = {
   projectId?: string;
   canGenerate: boolean;
   separatingAudio: boolean;
+  playhead: number;
+  canPreviewVoiceover: boolean;
+  voicePreviewPlaying: boolean;
+  onPreviewVoiceover: (audio: Blob | null, start: number) => Promise<void>;
+  onPlaybackHandlerChange: (handler: (() => Promise<void>) | null) => void;
+  onVoiceSelectionChange: (selection: VoiceoverSelection | null) => void;
   onGenerated: (audio: Blob, voiceName: string, start: number, preserveBackground: boolean) => Promise<void>;
 };
 
 const VOICE_FILTERS = ["All", "Female", "Male", "Calm", "Energetic", "Narrator", "Conversational", "Custom"] as const;
 const MAX_GENERATION_CHARACTERS = 5_000;
+const VOICE_SAMPLE_TEXT = "Hello, this is a preview of the selected voice.";
 
-function captionScript(props: Props) {
+function captionScript(props: Pick<Props, "captions" | "translationEnabled" | "targetLanguage">) {
   return sortCaptions(props.captions)
     .filter((caption) => caption.text.trim())
     .map((caption) => props.translationEnabled
@@ -63,6 +71,12 @@ export function VoiceoverStudio({
   projectId,
   canGenerate,
   separatingAudio,
+  playhead,
+  canPreviewVoiceover,
+  voicePreviewPlaying,
+  onPreviewVoiceover,
+  onPlaybackHandlerChange,
+  onVoiceSelectionChange,
   onGenerated,
 }: Props) {
   const [voices, setVoices] = useState<VoicePreset[]>([]);
@@ -75,7 +89,7 @@ export function VoiceoverStudio({
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<(typeof VOICE_FILTERS)[number]>("All");
   const [script, setScript] = useState(() => captionScript({
-    captions, sourceLanguage, targetLanguage, translationEnabled, canGenerate, separatingAudio, onGenerated,
+    captions, targetLanguage, translationEnabled,
   }));
   const [pace, setPace] = useState(1);
   const [preserveBackground, setPreserveBackground] = useState(false);
@@ -91,6 +105,9 @@ export function VoiceoverStudio({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [generatedAudio, setGeneratedAudio] = useState<Blob | null>(null);
+  const [previewingVoice, setPreviewingVoice] = useState(false);
+  const previewRequestIdRef = useRef(0);
+  const voicePreviewActiveRef = useRef(false);
   const automaticScriptRef = useRef(script);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const sampleUrlRef = useRef("");
@@ -101,6 +118,19 @@ export function VoiceoverStudio({
   const cloneInputRef = useRef<HTMLInputElement>(null);
   const orderedCaptions = useMemo(() => sortCaptions(captions).filter((item) => item.text.trim()), [captions]);
   const selectedVoice = voices.find((voice) => voice.id === selectedVoiceId && voice.provider === provider);
+
+  useEffect(() => {
+    onVoiceSelectionChange(selectedVoice ? {
+      provider: selectedVoice.provider,
+      voiceId: selectedVoice.id,
+      voiceName: selectedVoice.name,
+      language: selectedVoice.language === "multilingual"
+        ? translationEnabled ? targetLanguage : sourceLanguage
+        : selectedVoice.language,
+      pace,
+      preserveBackground,
+    } : null);
+  }, [onVoiceSelectionChange, pace, preserveBackground, selectedVoice, sourceLanguage, targetLanguage, translationEnabled]);
 
   useEffect(() => {
     let active = true;
@@ -132,11 +162,19 @@ export function VoiceoverStudio({
 
   useEffect(() => {
     const nextScript = captionScript({
-      captions, sourceLanguage, targetLanguage, translationEnabled, canGenerate, separatingAudio, onGenerated,
+      captions, targetLanguage, translationEnabled,
     });
     setScript((current) => current === automaticScriptRef.current ? nextScript : current);
     automaticScriptRef.current = nextScript;
   }, [captions, sourceLanguage, targetLanguage, translationEnabled]);
+
+  useEffect(() => {
+    setGeneratedAudio(null);
+  }, [selectedVoiceId, provider, pace, script, captions, sourceLanguage, targetLanguage, translationEnabled, projectId]);
+
+  useEffect(() => {
+    voicePreviewActiveRef.current = voicePreviewPlaying;
+  }, [voicePreviewPlaying]);
 
   useEffect(() => () => {
     audioRef.current?.pause();
@@ -180,6 +218,15 @@ export function VoiceoverStudio({
   async function playSample(voice: VoicePreset) {
     setError("");
     setNotice("");
+    if (canPreviewVoiceover) {
+      audioRef.current?.pause();
+      setSampleVoiceId("");
+      setProvider(voice.provider);
+      setSelectedVoiceId(voice.id);
+      await playVoiceoverPreview(voice);
+      return;
+    }
+
     if (sampleVoiceId === voice.id && audioRef.current && !audioRef.current.paused) {
       audioRef.current.pause();
       setSampleVoiceId("");
@@ -188,7 +235,12 @@ export function VoiceoverStudio({
     audioRef.current?.pause();
     setSampleVoiceId(voice.id);
     try {
-      const blob = await previewVoice(voice.provider, voice.id, voice.language === "multilingual" ? sourceLanguage : voice.language);
+      const blob = await previewVoice(
+        voice.provider,
+        voice.id,
+        voice.language === "multilingual" ? sourceLanguage : voice.language,
+        { text: VOICE_SAMPLE_TEXT },
+      );
       if (sampleUrlRef.current) URL.revokeObjectURL(sampleUrlRef.current);
       sampleUrlRef.current = URL.createObjectURL(blob);
       const audio = new Audio(sampleUrlRef.current);
@@ -202,6 +254,25 @@ export function VoiceoverStudio({
     } catch (caught) {
       setSampleVoiceId("");
       setError(caught instanceof Error ? caught.message : "Could not generate this voice sample.");
+    }
+  }
+
+  async function selectVoice(voice: VoicePreset) {
+    const deselect = selectedVoice?.id === voice.id && selectedVoice.provider === voice.provider;
+    previewRequestIdRef.current += 1;
+    setPreviewingVoice(false);
+    setGeneratedAudio(null);
+    audioRef.current?.pause();
+    setSampleVoiceId("");
+    setProvider(voice.provider);
+    setSelectedVoiceId(deselect ? "" : voice.id);
+    if (voicePreviewPlaying || voicePreviewActiveRef.current) {
+      voicePreviewActiveRef.current = false;
+      try {
+        await onPreviewVoiceover(null, playhead);
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : "Could not stop the AI voice preview.");
+      }
     }
   }
 
@@ -293,30 +364,129 @@ export function VoiceoverStudio({
     }
   }
 
-  function scriptSegments() {
-    const lines = script.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  function scriptSegments(sourceScript = script) {
+    const lines = sourceScript.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     if (lines.length === 0) return [];
     if (orderedCaptions.length === 0) {
-      return [{ text: lines.join(" "), start: 0, end: Math.max(2, lines.join(" ").length / 14) }];
+      return [{ text: lines.join(" "), start: Math.max(0, playhead), end: Math.max(2, lines.join(" ").length / 14) + Math.max(0, playhead) }];
     }
+    const groupSize = Math.ceil(orderedCaptions.length / MAX_CAPTION_SPEECH_SEGMENTS);
+    const groups = Array.from({ length: Math.ceil(orderedCaptions.length / groupSize) }, (_, index) => {
+      const start = index * groupSize;
+      return orderedCaptions.slice(start, start + groupSize);
+    });
     if (lines.length === orderedCaptions.length) {
-      const groupSize = Math.ceil(lines.length / 50);
-      return Array.from({ length: Math.ceil(lines.length / groupSize) }, (_, index) => {
-        const firstIndex = index * groupSize;
-        const lastIndex = Math.min(lines.length, firstIndex + groupSize) - 1;
+      return groups.map((group, index) => {
+        const firstLine = index * groupSize;
         return {
-          text: lines.slice(firstIndex, lastIndex + 1).join(" "),
-          start: orderedCaptions[firstIndex].start,
-          end: orderedCaptions[lastIndex].end,
+          text: lines.slice(firstLine, firstLine + group.length).join(" "),
+          start: group[0].start,
+          end: group[group.length - 1].end,
         };
       });
     }
-    return [{
-      text: lines.join(" "),
-      start: orderedCaptions[0].start,
-      end: orderedCaptions[orderedCaptions.length - 1].end,
-    }];
+
+    const words = lines.join(" ").split(/\s+/).filter(Boolean);
+    const groupWeights = groups.map((group) => group.reduce(
+      (total, caption) => total + caption.text.trim().split(/\s+/).filter(Boolean).length,
+      0,
+    ));
+    const totalWeight = groupWeights.reduce((total, weight) => total + weight, 0);
+    let wordIndex = 0;
+    let accumulatedWeight = 0;
+    return groups.flatMap((group, index) => {
+      accumulatedWeight += groupWeights[index];
+      const endWord = index === groups.length - 1
+        ? words.length
+        : Math.round(accumulatedWeight / totalWeight * words.length);
+      const text = words.slice(wordIndex, endWord).join(" ");
+      wordIndex = endWord;
+      return text ? [{
+        text,
+        start: group[0].start,
+        end: group[group.length - 1].end,
+      }] : [];
+    });
   }
+
+  async function playVoiceoverPreview(voiceOverride?: VoicePreset) {
+    if (previewingVoice) return;
+    const voice = voiceOverride ?? selectedVoice;
+    const isCurrentVoice = voice?.id === selectedVoice?.id && voice?.provider === selectedVoice?.provider;
+    if ((previewPlaying || voicePreviewActiveRef.current) && (!voiceOverride || isCurrentVoice)) {
+      voicePreviewActiveRef.current = false;
+      await onPreviewVoiceover(null, playhead);
+      return;
+    }
+    if (previewPlaying || voicePreviewActiveRef.current) {
+      voicePreviewActiveRef.current = false;
+      await onPreviewVoiceover(null, playhead);
+    }
+
+    const narrationText = script.trim() || captionScript({
+      captions, targetLanguage, translationEnabled,
+    });
+    if (!voice) {
+      setError("Select an AI voice before previewing the recording.");
+      return;
+    }
+    const segments = scriptSegments(narrationText);
+    const text = segments.map((segment) => segment.text).join(" ");
+    if (!text.trim()) {
+      setError("Add captions or enter a script before previewing the selected AI voice.");
+      return;
+    }
+
+    const previewStart = segments[0]?.start ?? Math.max(0, playhead);
+    if (generatedAudio && isCurrentVoice) {
+      voicePreviewActiveRef.current = true;
+      try {
+        await onPreviewVoiceover(generatedAudio, previewStart);
+      } catch (caught) {
+        voicePreviewActiveRef.current = false;
+        setError(caught instanceof Error ? caught.message : "Could not preview the selected voice.");
+      }
+      return;
+    }
+
+    const requestId = ++previewRequestIdRef.current;
+    setPreviewingVoice(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await generateVoiceover({
+        provider: voice.provider,
+        voiceId: voice.id,
+        language: voice.language === "multilingual"
+          ? translationEnabled ? targetLanguage : sourceLanguage
+          : voice.language,
+        segments,
+        projectId,
+        pace,
+      });
+      if (requestId !== previewRequestIdRef.current) return;
+      setGeneratedAudio(result.audio);
+      voicePreviewActiveRef.current = true;
+      await onPreviewVoiceover(result.audio, previewStart);
+    } catch (caught) {
+      voicePreviewActiveRef.current = false;
+      if (requestId === previewRequestIdRef.current) {
+        setGeneratedAudio(null);
+        setError(caught instanceof Error ? caught.message : "Could not preview the selected voice.");
+      }
+    } finally {
+      if (requestId === previewRequestIdRef.current) setPreviewingVoice(false);
+    }
+  }
+
+  const playVoiceoverPreviewRef = useRef(playVoiceoverPreview);
+  playVoiceoverPreviewRef.current = playVoiceoverPreview;
+
+  useEffect(() => {
+    const playSelectedVoice = () => playVoiceoverPreviewRef.current();
+    onPlaybackHandlerChange(playSelectedVoice);
+    return () => onPlaybackHandlerChange(null);
+  }, [onPlaybackHandlerChange]);
 
   async function generate() {
     const segments = scriptSegments();
@@ -378,6 +548,9 @@ export function VoiceoverStudio({
   const canClone = availableProviders.includes("elevenlabs");
   const currentScriptCharacters = script.trim().length;
   const scriptTooLong = currentScriptCharacters > MAX_GENERATION_CHARACTERS;
+  const previewText = script.trim() || captionScript({ captions, targetLanguage, translationEnabled });
+  const canPlayWithVoice = Boolean(selectedVoice && previewText.trim() && !scriptTooLong);
+  const previewPlaying = voicePreviewPlaying;
   return (
     <section className="editor-section ai-voice-studio" aria-labelledby="ai-voice-studio-title">
       <div className="section-heading">
@@ -406,18 +579,28 @@ export function VoiceoverStudio({
           : visibleVoices.length === 0
             ? <p className="audio-track-hint">{availableVoiceCount === 0 ? "This provider is not configured or has no available voices." : "No voices match this search."}</p>
             : visibleVoices.map((voice) => (
-              <article className={`ai-voice-card${selectedVoiceId === voice.id ? " selected" : ""}`} key={`${voice.provider}:${voice.id}`}>
-                <button type="button" className="ai-voice-select" onClick={() => setSelectedVoiceId(voice.id)} aria-pressed={selectedVoiceId === voice.id}>
+              <article className={`ai-voice-card${selectedVoice?.id === voice.id && selectedVoice.provider === voice.provider ? " selected" : ""}`} key={`${voice.provider}:${voice.id}`}>
+                <button type="button" className="ai-voice-select" onClick={() => void selectVoice(voice)} aria-pressed={selectedVoice?.id === voice.id && selectedVoice.provider === voice.provider}>
                   <span className="ai-voice-avatar" aria-hidden="true">{voice.name.slice(0, 1).toUpperCase()}</span>
                   <span className="ai-voice-copy">
                     <strong>{voice.name}</strong>
                     <small>{voice.gender} · {voice.accent} · {voice.language}</small>
                     <span>{voice.tags.slice(0, 2).join(" · ")}</span>
                   </span>
-                  {selectedVoiceId === voice.id && <Check size={14} aria-hidden="true" />}
+                  {selectedVoice?.id === voice.id && selectedVoice.provider === voice.provider && <Check size={14} aria-hidden="true" />}
                 </button>
-                <button type="button" className="ai-voice-sample" onClick={() => void playSample(voice)} aria-label={`${sampleVoiceId === voice.id ? "Stop" : "Play"} ${voice.name} sample`} title="Generate and play a short sample">
-                  {sampleVoiceId === voice.id ? <Pause size={13} /> : <Play size={13} />}
+                <button
+                  type="button"
+                  className="ai-voice-sample"
+                  onClick={() => void playSample(voice)}
+                  aria-label={canPreviewVoiceover
+                    ? `${voicePreviewPlaying && selectedVoice?.id === voice.id && selectedVoice.provider === voice.provider ? "Pause video with" : "Preview video with"} ${voice.name}`
+                    : `${sampleVoiceId === voice.id ? "Stop" : "Play"} ${voice.name} sample`}
+                  title={canPreviewVoiceover ? `Preview the selected video with ${voice.name}` : "Generate and play a short voice sample"}
+                >
+                  {canPreviewVoiceover
+                    ? voicePreviewPlaying && selectedVoice?.id === voice.id && selectedVoice.provider === voice.provider ? <Pause size={13} /> : <Play size={13} />
+                    : sampleVoiceId === voice.id ? <Pause size={13} /> : <Play size={13} />}
                 </button>
                 {voice.category === "custom" && voice.customId && (
                   <button type="button" className="ai-voice-delete" onClick={() => void removeClone(voice)} aria-label={`Delete custom voice ${voice.name}`} title="Delete custom voice"><Trash2 size={12} /></button>
@@ -441,6 +624,18 @@ export function VoiceoverStudio({
         && <p className="inline-note">Some translations are missing; those lines use the source captions. Confirm the script language before generating.</p>}
       <label className="ai-voice-range-label" htmlFor="ai-voice-pace"><span>Speaking pace</span><strong>{pace.toFixed(2)}×</strong></label>
       <input id="ai-voice-pace" className="ai-voice-range" type="range" min="0.7" max="1.2" step="0.05" value={pace} onChange={(event) => setPace(Number(event.target.value))} />
+      <button
+        type="button"
+        className={`voiceover-button ai-voice-preview${previewPlaying ? " speaking" : ""}`}
+        disabled={!canPreviewVoiceover || !canPlayWithVoice || previewingVoice || loadingVoices}
+        onClick={() => void playVoiceoverPreview()}
+        aria-label={previewPlaying ? "Pause video voice preview" : selectedVoice ? `Preview video with ${selectedVoice.name}` : "Select a voice to preview the video"}
+        title={previewPlaying ? "Pause video voice preview" : selectedVoice ? `Preview video with ${selectedVoice.name}` : "Select a voice to preview the video"}
+      >
+        {previewingVoice ? <Sparkles size={14} className="ai-voice-spinner" /> : previewPlaying ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
+        {previewingVoice ? "Preparing voice preview…" : previewPlaying ? "Pause video preview" : selectedVoice ? `Preview video with ${selectedVoice.name}` : "Select a voice to preview"}
+      </button>
+      <p className="inline-note">Select a voice and play the video to hear generated narration from this script and its captions. The play button beside a voice also previews the selected video when one is loaded; without a video, it plays a short voice sample. With no voice selected, the video's original audio plays.</p>
       <label className="ai-voice-preserve">
         <input type="checkbox" checked={preserveBackground} disabled={!separationAvailable || !canGenerate} onChange={(event) => setPreserveBackground(event.target.checked)} />
         <span><strong>Replace speech, keep background audio</strong><small>{separationAvailable ? "Separates vocals from music/system audio before attaching the new voice." : "Cloud Run separation is not configured; generated speech will be an overlay."}</small></span>

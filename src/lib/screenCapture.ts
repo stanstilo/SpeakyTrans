@@ -1,6 +1,8 @@
 export type RecordingSource = "camera" | "screen" | "screen-camera";
 export type CameraCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
 export type CameraBubblePosition = { x: number; y: number };
+export const CAMERA_ZOOM_LEVELS = [1, 1.5, 2, 2.5] as const;
+export type CameraZoom = (typeof CAMERA_ZOOM_LEVELS)[number];
 export type VideoOrientation = "portrait" | "landscape";
 
 export const RECORDING_SOURCES: { id: RecordingSource; label: string; description: string }[] = [
@@ -102,6 +104,7 @@ export async function openCaptureSession(
   source: RecordingSource,
   getCameraCorner: () => CameraCorner,
   getCameraPosition: () => CameraBubblePosition | null,
+  cameraZoom: CameraZoom = 1,
 ): Promise<CaptureSession> {
   const cleanups: (() => void)[] = [];
   const stop = () => {
@@ -121,11 +124,62 @@ export async function openCaptureSession(
         throw describeError(error, "camera");
       });
       cleanups.push(stopTracks(camera));
-      return { stream: camera, previewStream: camera, cameraStream: null, orientation: "portrait", screenTrack: null, warning: "", stop };
+      if (cameraZoom === 1) {
+        return { stream: camera, previewStream: camera, cameraStream: null, orientation: "portrait", screenTrack: null, warning: "", stop };
+      }
+
+      const cameraVideo = await playHidden(camera);
+      cleanups.push(() => {
+        cameraVideo.pause();
+        cameraVideo.srcObject = null;
+      });
+      if (!cameraVideo.videoWidth || !cameraVideo.videoHeight) {
+        throw new CaptureError("The camera did not provide live video frames for zoom. Check camera permissions and try again.");
+      }
+      const scale = Math.min(1, 1920 / Math.max(cameraVideo.videoWidth, cameraVideo.videoHeight));
+      const canvas = document.createElement("canvas");
+      canvas.width = even(cameraVideo.videoWidth * scale);
+      canvas.height = even(cameraVideo.videoHeight * scale);
+      const context = canvas.getContext("2d");
+      if (!context) throw new CaptureError("This browser could not apply the selected camera zoom.");
+
+      const draw = () => {
+        if (!cameraVideo.videoWidth || !cameraVideo.videoHeight) return;
+        const cropWidth = cameraVideo.videoWidth / cameraZoom;
+        const cropHeight = cameraVideo.videoHeight / cameraZoom;
+        const cropX = (cameraVideo.videoWidth - cropWidth) / 2;
+        const cropY = (cameraVideo.videoHeight - cropHeight) / 2;
+        context.drawImage(
+          cameraVideo,
+          cropX,
+          cropY,
+          cropWidth,
+          cropHeight,
+          0,
+          0,
+          canvas.width,
+          canvas.height,
+        );
+      };
+      draw();
+      cleanups.push(createFrameTicker(30, draw));
+      const zoomedVideo = canvas.captureStream(30);
+      cleanups.push(stopTracks(zoomedVideo));
+      const stream = new MediaStream([...zoomedVideo.getVideoTracks(), ...camera.getAudioTracks()]);
+      return { stream, previewStream: stream, cameraStream: null, orientation: "portrait", screenTrack: null, warning: "", stop };
     }
 
     if (!isScreenCaptureSupported()) throw new CaptureError("Screen recording isn't supported in this browser. Try a recent desktop Chrome, Edge, or Firefox.");
-    const display = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30 } }, audio: true }).catch((error: unknown) => {
+    const displayOptions: DisplayMediaStreamOptions & {
+      monitorTypeSurfaces?: "include";
+      surfaceSwitching?: "include";
+    } = {
+      video: { frameRate: { ideal: 30 } },
+      audio: true,
+      monitorTypeSurfaces: "include",
+      surfaceSwitching: "include",
+    };
+    const display = await navigator.mediaDevices.getDisplayMedia(displayOptions).catch((error: unknown) => {
       throw describeError(error, "screen");
     });
     cleanups.push(stopTracks(display));

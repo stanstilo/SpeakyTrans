@@ -24,14 +24,14 @@ Cloud Run is only used for Demucs source separation: a Worker is not an appropri
 - The editor has a searchable/filterable voice picker with 20 Azure Neural presets and the account's available ElevenLabs preset voices.
 - Samples are generated through the Voice API. Sample requests count against the same user quota as generation.
 - Azure is the default selection. ElevenLabs is selectable for premium voices and custom clones. Provider errors are explicit; the API does not silently switch to a different voice.
-- Generation uses the editor's caption text, or the matching translation when available. Caption start/end times are sent as segments; Azure uses per-segment prosody and short pauses, while ElevenLabs uses the selected pace and a combined script. Actual provider speech duration is approximate, so the existing timeline remains editable for final sync.
+- Generation uses the editor's caption text, or the matching translation when available. Caption start/end times are sent as segments; Azure uses per-segment prosody and short pauses, while ElevenLabs uses caption-aware line breaks and duration-adjusted pacing. Actual provider speech duration is approximate, so the existing timeline remains editable for final sync.
 - A generated MP3 is stored privately in R2, registered in Supabase, returned to the editor, and attached using the existing voiceover track model. The generated track can be downloaded, played in sync, and included in edited export.
 - With **Replace speech, keep background audio** enabled, the app extracts the video's mixed audio locally and sends it through the Cloudflare gateway to Cloud Run. Demucs returns the accompaniment stem; the app uses that as the original audio bed and layers the generated narration over it. If separation fails, the voice track is not attached.
 - Voice cloning is available through ElevenLabs Instant Voice Cloning only. The user must confirm ownership or explicit speaker permission. Samples are forwarded to ElevenLabs for creation and are not retained in R2. User-created provider voice IDs are stored behind owner-scoped reads and server-only writes.
 - Usage includes a fixed 20,000-character monthly cap and a 30-request hourly cap, enforced atomically in Postgres. Exact cost estimates are only shown when the corresponding per-million-character price is configured. Identical recent generation requests are cached per user/voice/language/pacing/timing.
 - Users can view, download, and delete their stored voice assets. This v1 has no automated R2 expiry job for generated voice assets; configure a retention policy before production launch.
 
-The generation request is bounded to 5,000 characters and at most 50 caption segments. Azure transcription is available for short, 16 kHz mono PCM WAV or OGG Opus audio (Azure's REST short-audio service is limited to 60 seconds). The existing browser transcription workflow is unchanged.
+The generation request is bounded to 5,000 characters and at most 250 caption segments so synthesized speech can follow transcript timing more closely. Azure transcription is available for short, 16 kHz mono PCM WAV or OGG Opus audio (Azure's REST short-audio service is limited to 60 seconds). The existing browser transcription workflow is unchanged.
 
 ## Voice API
 
@@ -41,7 +41,7 @@ All routes below are served from the configured `VITE_R2_WORKER_URL`, require `A
 |---|---|
 | `GET /providers` | Configured provider and source-separation availability |
 | `GET /voices?language=en-US` | Azure presets, ElevenLabs presets, and the caller's custom voices |
-| `POST /sample` | Generate a short preview (metered) |
+| `POST /sample` | Generate metered selected-voice preview audio from required caption-timed `segments` or `text` and optional `pace`; does not save an asset |
 | `POST /generate` | Generate caption/script audio; returns audio bytes with `X-Voice-Asset-Id` |
 | `POST /clones` | Create an authorized ElevenLabs instant clone from multipart audio |
 | `DELETE /clones/{id}` | Delete the caller's custom voice from ElevenLabs and its owner record |
@@ -53,6 +53,8 @@ All routes below are served from the configured `VITE_R2_WORKER_URL`, require `A
 | `DELETE /assets/{id}` | Delete an owned asset from metadata and R2 |
 
 Generation and separation use bounded synchronous HTTP requests in this release. There is no durable job queue, provider audio streaming endpoint, or automatic fallback yet. Those need an explicit queue/runtime and retry/idempotency policy; the UI reports errors instead of claiming work succeeded. Azure STT is exposed for short supported samples; current live captions continue to use browser speech recognition.
+
+The AI Voice **Play voiceover** action previews the selected provider voice from the editor's active caption script, using the matching translated captions when translation is enabled and caption timings where available. If no provider voice or narration text is selected, it falls back to playing the active video's original audio. The generic sample phrase is sent explicitly only by the small voice-selector sample buttons; the API does not substitute it when preview text is missing. During synthesized playback, the original video audio is muted. Voice previews count toward the same usage limits as other samples, but are not attached to the timeline or stored as assets.
 
 ## Database and storage
 

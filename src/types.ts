@@ -101,6 +101,15 @@ export type VoiceoverTrack = {
   clips: VoiceoverClip[];
 };
 
+export type VoiceoverSelection = {
+  provider: "azure" | "elevenlabs";
+  voiceId: string;
+  voiceName: string;
+  language: string;
+  pace: number;
+  preserveBackground: boolean;
+};
+
 export type PersistedVoiceoverTrack = Omit<VoiceoverTrack, "previewUrl">;
 
 export type RecordedVideoEdits = {

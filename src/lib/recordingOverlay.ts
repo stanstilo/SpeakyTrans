@@ -52,9 +52,7 @@ function buildOverlay(windowRef: Window, options: RecordingOverlayOptions): Reco
     #hint { bottom: 42px; color: #c5bdce; font-size: 9px; left: 10px; position: absolute; right: 10px; text-align: center; }
     #badge { align-items: center; background: rgba(36,31,43,.96); border: 1px solid #62596c; border-radius: 20px; bottom: 9px; color: #e9e3f2; display: flex; font-size: 10px; font-weight: 700; gap: 7px; justify-content: center; left: 10px; min-height: 25px; padding: 4px 10px; position: absolute; right: 10px; }
     #badge-dot { background: #9c91a9; border-radius: 50%; height: 7px; width: 7px; }
-    #border { border: 3px solid transparent; border-radius: 11px; inset: 0; pointer-events: none; position: fixed; transition: border-color .12s ease; z-index: 5; }
-    #surface[data-status="recording"] #border { border-color: #ef4444; }
-    #surface[data-status="recording"] #badge { background: rgba(91,24,31,.96); border-color: #ef4444; }
+    #surface[data-status="recording"] #badge { background: rgba(91,24,31,.96); }
     #surface[data-status="recording"] #badge-dot { animation: pulse 1s infinite; background: #ff414b; }
     #surface[data-status="paused"] #badge { background: rgba(93,67,22,.96); border-color: #c89b42; }
     #surface[data-status="paused"] #badge-dot { background: #f0bf50; }
@@ -87,9 +85,7 @@ function buildOverlay(windowRef: Window, options: RecordingOverlayOptions): Reco
   badgeDot.id = "badge-dot";
   const badgeText = documentRef.createElement("span");
   badge.append(badgeDot, badgeText);
-  const border = documentRef.createElement("div");
-  border.id = "border";
-  surface.append(heading, camera, empty, hint, badge, border);
+  surface.append(heading, camera, empty, hint, badge);
   documentRef.body.append(surface);
 
   let position = options.cameraPosition ?? defaultPosition(options.cameraCorner);

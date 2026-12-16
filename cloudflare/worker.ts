@@ -203,7 +203,14 @@ async function getAuthenticatedUser(request: Request, env: Env) {
   if (response.status === 401 || response.status === 403) return null;
   if (!response.ok) throw new Error("Supabase authentication could not be verified.");
 
-  const user = await response.json() as { id?: string };
+  const rawBody = await response.text();
+  if (!rawBody.trim()) throw new Error("Supabase authentication returned an empty response.");
+  let user: { id?: string };
+  try {
+    user = JSON.parse(rawBody) as { id?: string };
+  } catch {
+    throw new Error("Supabase authentication returned invalid JSON.");
+  }
   return user.id && UUID_PATTERN.test(user.id) ? { id: user.id, token } : null;
 }
 

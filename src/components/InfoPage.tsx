@@ -1,4 +1,4 @@
-import { ArrowRight, AudioLines, Camera, CircleHelp, Globe2, LockKeyhole, Settings2 } from "lucide-react";
+import { ArrowRight, AudioLines, Camera, CircleHelp, Film, Globe2, LockKeyhole, Monitor, Settings2 } from "lucide-react";
 import type { AppView } from "../lib/routes";
 
 type Props = {
@@ -14,6 +14,8 @@ const pageContent = {
     description: "A few quick answers to help you get from recording to export.",
     cards: [
       { icon: Camera, title: "Camera and microphone", text: "Allow camera and microphone access when your browser asks. Pause and resume an active recording to keep it in one clip, or stop to save it. If capture is unavailable, you can import a video and add captions in Studio." },
+      { icon: Monitor, title: "Screen sharing indicator", text: "Your browser manages the screen-sharing indicator and may provide a native control to switch the shared tab. SpeakyTrans does not draw a border into your recording, so it will not appear in the video or downloaded file." },
+      { icon: Film, title: "Unsupported video codecs", text: "If your browser cannot play an imported video, Studio can convert a playback copy to WebM on this device. Your original file is not changed or uploaded." },
       { icon: AudioLines, title: "Track controls", text: "At the top of Studio's editor panel, disable the video picture or mute captured audio and voiceover independently. Extract video audio into an editable timeline track." },
       { icon: Globe2, title: "Captions and translation", text: "Speech recognition depends on browser support. Translation is optional and sends caption text to MyMemory when enabled." },
       { icon: LockKeyhole, title: "Where are my videos?", text: "Recordings are stored in this browser across refreshes. Clearing browser data or deleting a video removes the local copy. Choosing Share uploads a separate public copy." },

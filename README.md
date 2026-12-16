@@ -15,6 +15,8 @@ ScreenApp's recording and transcription pages organize the journey around gettin
 
 Camera/microphone capture and speech recognition require a secure context (`localhost` is supported) and browser permissions. Live recognition is best supported in Chromium browsers; available locales and recognition quality vary by browser. Upload a video if camera access is unavailable.
 
+When a browser cannot play an imported video codec, Studio creates a VP8/Opus WebM playback copy locally; the original file is unchanged and is not uploaded. The LGPL-licensed libmedia converter and only the codec modules needed are loaded on demand. Hosted deployments must serve the COOP `same-origin` and COEP `credentialless` headers for this conversion; `public/_headers` configures them for Cloudflare Pages, and Vite applies them in development and preview.
+
 ## Hosted sharing setup
 
 Social sharing stores only an explicit copy of a recording in a private Cloudflare R2 bucket. Supabase provides account authentication and share metadata; a Cloudflare Worker authorizes uploads, serves public share media, and enforces R2 access. Anyone with the share link can watch or forward it, and the share dialog can revoke it.

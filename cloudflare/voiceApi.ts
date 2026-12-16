@@ -41,6 +41,7 @@ type GenerateRequest = {
 
 const MONTHLY_CHARACTER_LIMIT = 20_000;
 const MAX_GENERATION_CHARACTERS = 5_000;
+const MAX_GENERATION_SEGMENTS = 250;
 const MAX_SEPARATION_BYTES = 25 * 1024 * 1024;
 const PRESET_VOICES: VoiceEntry[] = [
   { id: "en-US-AriaNeural", name: "Aria", provider: "azure", language: "en-US", gender: "Female", accent: "US", tags: ["Conversational", "Energetic"], category: "preset" },
@@ -96,6 +97,27 @@ function configuredSupabaseUrl(env: VoiceEnv) {
   return url;
 }
 
+async function parseDatabaseResponse<T>(response: Response): Promise<T> {
+  if (response.status === 204) return undefined as T;
+  const body = await response.text();
+  if (!body.trim()) return undefined as T;
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    throw new Error("The voice database returned invalid JSON.");
+  }
+}
+
+async function parseJsonResponse<T>(response: Response, source: string): Promise<T> {
+  const body = await response.text();
+  if (!body.trim()) throw new Error(`${source} returned an empty response.`);
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    throw new Error(`${source} returned invalid JSON.`);
+  }
+}
+
 async function databaseRequest<T>(
   path: string,
   env: VoiceEnv,
@@ -110,8 +132,7 @@ async function databaseRequest<T>(
     const body = await response.text();
     throw new Error(body.slice(0, 500) || "The voice database request failed.");
   }
-  if (response.status === 204) return undefined as T;
-  return await response.json() as T;
+  return await parseDatabaseResponse<T>(response);
 }
 
 async function databaseAdminRequest<T>(
@@ -130,8 +151,7 @@ async function databaseAdminRequest<T>(
     const body = await response.text();
     throw new Error(body.slice(0, 500) || "The voice database request failed.");
   }
-  if (response.status === 204) return undefined as T;
-  return await response.json() as T;
+  return await parseDatabaseResponse<T>(response);
 }
 
 function escapeXml(text: string) {
@@ -176,7 +196,7 @@ async function getElevenLabsVoices(env: VoiceEnv) {
     signal: AbortSignal.timeout(20_000),
   });
   if (!response.ok) throw new Error(`ElevenLabs voice catalog failed (${response.status}).`);
-  const data = await response.json() as { voices?: Array<Record<string, unknown>> };
+  const data = await parseJsonResponse<{ voices?: Array<Record<string, unknown>> }>(response, "ElevenLabs voice catalog");
   return (data.voices ?? []).filter((voice) => voice.category === "premade").map((voice) => {
     const labels = voice.labels && typeof voice.labels === "object" ? voice.labels as Record<string, string> : {};
     const gender = labels.gender ?? "Voice";
@@ -314,6 +334,21 @@ async function hashText(text: string) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+async function providerAudioResponse(response: Response, provider: string) {
+  if (!response.ok) {
+    const detail = (await response.text()).trim().slice(0, 300);
+    throw new Error(`${provider} could not generate audio (${response.status})${detail ? `: ${detail}` : "."}`);
+  }
+  const mimeType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
+  if (!mimeType.startsWith("audio/")) {
+    const detail = (await response.text()).trim().slice(0, 300);
+    throw new Error(`${provider} returned ${mimeType || "no content type"} instead of audio${detail ? `: ${detail}` : "."}`);
+  }
+  const data = new Uint8Array(await response.arrayBuffer());
+  if (!data.byteLength) throw new Error(`${provider} returned an empty audio response.`);
+  return { data, mimeType };
+}
+
 async function synthesize(
   request: GenerateRequest,
   text: string,
@@ -336,14 +371,23 @@ async function synthesize(
       body: buildAzureSsml(request, text),
       signal: AbortSignal.timeout(90_000),
     });
-    if (!response.ok) throw new Error(`Azure Speech could not generate audio (${response.status}).`);
-    return { data: new Uint8Array(await response.arrayBuffer()), mimeType: "audio/mpeg" };
+    return await providerAudioResponse(response, "Azure Speech");
   }
 
   if (!env.ELEVENLABS_API_KEY) {
     throw new Error("ElevenLabs is not configured. Add ELEVENLABS_API_KEY as a Worker secret.");
   }
-  const pace = Math.max(0.7, Math.min(1.2, request.pace ?? 1));
+  const segments = request.segments ?? [];
+  const estimatedSpeechDuration = segments.length
+    ? segments.reduce((total, segment) => total + Math.max(0.35, segment.text.trim().length / 14), 0)
+    : Math.max(0.35, text.length / 14);
+  const targetSpeechDuration = segments.length
+    ? segments.reduce((total, segment) => total + Math.max(0.25, segment.end - segment.start), 0)
+    : estimatedSpeechDuration;
+  const pace = Math.max(0.7, Math.min(
+    1.2,
+    (request.pace ?? 1) * estimatedSpeechDuration / targetSpeechDuration,
+  ));
   const response = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(request.voiceId)}?output_format=mp3_44100_128`, {
     method: "POST",
     headers: {
@@ -352,14 +396,13 @@ async function synthesize(
       accept: "audio/mpeg",
     },
     body: JSON.stringify({
-      text,
+      text: segments.length ? segments.map((segment) => segment.text.trim()).join("\n") : text,
       model_id: "eleven_multilingual_v2",
       voice_settings: { stability: 0.5, similarity_boost: 0.75, style: 0.2, speed: pace, use_speaker_boost: true },
     }),
     signal: AbortSignal.timeout(90_000),
   });
-  if (!response.ok) throw new Error(`ElevenLabs could not generate audio (${response.status}).`);
-  return { data: new Uint8Array(await response.arrayBuffer()), mimeType: "audio/mpeg" };
+  return await providerAudioResponse(response, "ElevenLabs");
 }
 
 function requestCost(env: VoiceEnv, provider: ProviderId, characters: number) {
@@ -435,7 +478,9 @@ async function handleGeneration(
       provider: input.provider as ProviderId,
       voiceId: String(input.voiceId ?? ""),
       language: String(input.language ?? "en-US"),
-      pace: 1,
+      text: typeof input.text === "string" ? input.text : undefined,
+      segments: Array.isArray(input.segments) ? input.segments as CaptionSegment[] : undefined,
+      pace: input.pace === undefined ? 1 : Number(input.pace),
     };
   } else body = input as GenerateRequest;
   if (!["azure", "elevenlabs"].includes(body.provider)
@@ -455,20 +500,26 @@ async function handleGeneration(
   }
   const requestedSegments = body.segments ?? [];
   const safeSegments = requestedSegments.filter((item) => item && typeof item.text === "string" && item.text.trim());
-  if (safeSegments.length !== requestedSegments.length || safeSegments.length > 50
+  if (safeSegments.length !== requestedSegments.length || safeSegments.length > MAX_GENERATION_SEGMENTS
     || safeSegments.some((item, index) => !Number.isFinite(item.start) || !Number.isFinite(item.end)
       || item.start < 0 || item.end <= item.start
       || (index > 0 && item.start < safeSegments[index - 1].start))) {
     return jsonResponse({ error: "Caption timing data is invalid." }, 400);
   }
   const text = sample
-    ? "Hello, this is a preview of the selected voice."
+    ? String(body.text ?? (safeSegments.length > 0
+      ? safeSegments.map((item) => item.text.trim()).join(" ")
+      : "")).trim()
     : safeSegments.length > 0 ? safeSegments.map((item) => item.text.trim()).join(" ") : String(body.text ?? "").trim();
   const characters = text.length;
-  if (!characters || characters > (sample ? 100 : MAX_GENERATION_CHARACTERS)) {
-    return jsonResponse({ error: sample ? "The voice sample request is invalid." : "Keep each generation under 5,000 characters." }, 400);
+  if (!characters) {
+    return jsonResponse({ error: sample ? "Provide text or caption segments for the voice preview." : "Add text or caption segments before generating." }, 400);
+  }
+  if (characters > MAX_GENERATION_CHARACTERS) {
+    return jsonResponse({ error: sample ? "Keep each voice preview under 5,000 characters." : "Keep each generation under 5,000 characters." }, 400);
   }
   const cacheHash = sample ? "" : await hashText(JSON.stringify({
+    ...(body.provider === "elevenlabs" ? { captionTimingVersion: 2 } : {}),
     provider: body.provider,
     voiceId: body.voiceId,
     language: body.language,
@@ -577,7 +628,7 @@ async function handleClone(request: Request, env: VoiceEnv, user: AuthenticatedU
     signal: AbortSignal.timeout(90_000),
   });
   if (!response.ok) throw new Error(`ElevenLabs could not create the voice clone (${response.status}).`);
-  const result = await response.json() as { voice_id?: string; requires_verification?: boolean };
+  const result = await parseJsonResponse<{ voice_id?: string; requires_verification?: boolean }>(response, "ElevenLabs voice cloning");
   if (!result.voice_id) throw new Error("ElevenLabs returned an invalid voice-clone response.");
   const rowId = crypto.randomUUID();
   try {
@@ -684,7 +735,7 @@ async function handleTranscribe(request: Request, env: VoiceEnv, user: Authentic
     signal: AbortSignal.timeout(90_000),
   });
   if (!response.ok) throw new Error(`Azure Speech transcription failed (${response.status}).`);
-  const result = await response.json() as { DisplayText?: string; RecognitionStatus?: string };
+  const result = await parseJsonResponse<{ DisplayText?: string; RecognitionStatus?: string }>(response, "Azure Speech transcription");
   console.log(JSON.stringify({ event: "voice_transcription_complete", ownerId: user.id, language, status: result.RecognitionStatus ?? "unknown" }));
   return jsonResponse({ text: result.DisplayText ?? "", language, provider: "azure" });
 }

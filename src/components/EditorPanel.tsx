@@ -1,8 +1,8 @@
-import { AudioLines, Captions, Check, CircleStop, FileAudio, Globe2, Mic2, Play, Sparkles, Trash2, Upload, Volume2, WandSparkles } from "lucide-react";
+import { Captions, Check, CircleStop, FileAudio, Globe2, Mic2, Pause, Play, Sparkles, Trash2, Upload, Volume2, WandSparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatTimecode, sortCaptions } from "../lib/timeline";
 import { getTranslationLanguageCode, LANGUAGES, TRANSLATION_LANGUAGES } from "../lib/languages";
-import type { Caption, CaptionCustomization, CaptionStyle, VideoFilter, VoiceoverTrack } from "../types";
+import type { Caption, CaptionCustomization, CaptionStyle, VideoFilter, VoiceoverSelection, VoiceoverTrack } from "../types";
 import { CaptionCustomizer } from "./CaptionCustomizer";
 import { VoiceoverStudio } from "./VoiceoverStudio";
 
@@ -18,7 +18,14 @@ type Props = {
   captionStyle: CaptionStyle;
   captionCustomization: CaptionCustomization;
   videoFilter: VideoFilter;
-  voiceoverPlaying: boolean;
+  voiceTrackPlaying: boolean;
+  voiceTrackPlaybackEnabled: boolean;
+  voicePreviewPlaying: boolean;
+  canPreviewVoiceover: boolean;
+  playhead: number;
+  onPreviewVoiceover: (audio: Blob | null, start: number) => Promise<void>;
+  onVoicePlaybackHandlerChange: (handler: (() => Promise<void>) | null) => void;
+  onVoiceSelectionChange: (selection: VoiceoverSelection | null) => void;
   voiceoverTrack: VoiceoverTrack | null;
   voiceoverRecording: boolean;
   voiceoverError: string;
@@ -54,7 +61,7 @@ type Props = {
   onCaptionStyleChange: (value: CaptionStyle) => void;
   onCaptionCustomizationChange: (value: CaptionCustomization) => void;
   onVideoFilterChange: (value: VideoFilter) => void;
-  onVoiceover: () => void;
+  onVoiceTrackPlaybackToggle: () => void;
   onVoiceoverRecord: () => void;
   onVoiceoverStop: () => void;
   onVoiceoverUpload: (file: File) => void;
@@ -93,9 +100,9 @@ type CaptionSubtab = "live" | "library";
 export function EditorPanel(props: Props) {
   const {
     captions, sourceLanguage, liveCaptionsEnabled, liveCaptionsSupported, targetLanguage, translationEnabled, translationLoading, translationError,
-    captionStyle, captionCustomization, videoFilter, voiceoverPlaying, onSourceLanguageChange, onTargetLanguageChange,
+    captionStyle, captionCustomization, videoFilter, voiceTrackPlaying, voiceTrackPlaybackEnabled, voicePreviewPlaying, canPreviewVoiceover, playhead, onPreviewVoiceover, onVoicePlaybackHandlerChange, onVoiceSelectionChange, onSourceLanguageChange, onTargetLanguageChange,
     voiceoverTrack, voiceoverRecording, voiceoverError,
-    onTranslationToggle, onCaptionStyleChange, onCaptionCustomizationChange, onVideoFilterChange, onVoiceover, onCaptionChange,
+    onTranslationToggle, onCaptionStyleChange, onCaptionCustomizationChange, onVideoFilterChange, onCaptionChange,
     onCaptionDelete, onCaptionBulkDelete, onAddCaption, onVoiceoverRecord, onVoiceoverStop, onVoiceoverUpload,
     onVoiceoverDelete, onVoiceoverErrorDismiss, originalVolume, selectedCaptionId, activeCaptionId,
     onOriginalVolumeChange, onVideoDisableToggle, onClipAudioMuteToggle, onVoiceoverVolumeChange, onVoiceoverMuteToggle, onExtractAudio,
@@ -103,7 +110,7 @@ export function EditorPanel(props: Props) {
     canCleanAudio, cleaningAudioProgress, isCleaningAudio, cleanAudioError, hasCleanedAudio,
     onCleanAudio, onClearCleanedAudio,
     onLiveCaptionsToggle,
-    voiceGenerationEnabled, voiceSeparationInProgress, projectId, onAiVoiceoverGenerated,
+    voiceGenerationEnabled, voiceSeparationInProgress, projectId, onAiVoiceoverGenerated, onVoiceTrackPlaybackToggle,
   } = props;
   const voiceoverFileRef = useRef<HTMLInputElement>(null);
   const captionListRef = useRef<HTMLDivElement>(null);
@@ -242,6 +249,17 @@ export function EditorPanel(props: Props) {
           <div className="voice-track-card">
             <div className="voice-track-wave" aria-hidden="true"><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /></div>
             <div className="voice-track-copy"><strong>{voiceoverTrack.name}</strong><small>{firstVoiceClip ? `Starts at ${formatTimecode(firstVoiceClip.start, 1)} · ${voiceClipTotal.toFixed(1)} sec · ${voiceoverTrack.clips.length} ${voiceoverTrack.clips.length === 1 ? "clip" : "clips"}` : "No clips on the timeline"}</small></div>
+            <button
+              type="button"
+              className="voice-track-play"
+              onClick={onVoiceTrackPlaybackToggle}
+              disabled={!voiceoverTrack.clips.length || !voiceTrackPlaybackEnabled}
+              aria-pressed={voiceTrackPlaying}
+              aria-label={voiceTrackPlaying ? "Pause voiceover track" : "Play voiceover track"}
+              title={voiceTrackPlaying ? "Pause voiceover track" : "Play voiceover track"}
+            >
+              {voiceTrackPlaying ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
+            </button>
             <button type="button" className="voice-track-delete" onClick={onVoiceoverDelete} aria-label="Delete voiceover track"><Trash2 size={13} /></button>
           </div>
         )}
@@ -423,15 +441,6 @@ export function EditorPanel(props: Props) {
       </div>
 
       <div className="editor-tab-content" id="editor-panel-voice" role="tabpanel" aria-labelledby="editor-tab-voice" tabIndex={0} hidden={activeTab !== "voice"}>
-      <section className="editor-section voice-section">
-        <div className="voice-copy"><span className="section-icon blue"><AudioLines size={15} /></span><div><h3>Voiceover & dub preview</h3><p>Hear source or translated captions.</p></div></div>
-        <button className={`voiceover-button${voiceoverPlaying ? " speaking" : ""}`} type="button" onClick={onVoiceover}>
-          {voiceoverPlaying ? <AudioLines size={14} /> : <Play size={13} fill="currentColor" />}
-          {voiceoverPlaying ? "Speaking…" : "Play voiceover"}
-        </button>
-        <div className="local-voice-note"><Mic2 size={12} /> Device speech is preview-only. Generated audio is attached to the timeline.</div>
-      </section>
-
       <VoiceoverStudio
         captions={captions}
         sourceLanguage={sourceLanguage}
@@ -440,6 +449,12 @@ export function EditorPanel(props: Props) {
         projectId={projectId}
         canGenerate={voiceGenerationEnabled}
         separatingAudio={voiceSeparationInProgress}
+        playhead={playhead}
+        canPreviewVoiceover={canPreviewVoiceover}
+        voicePreviewPlaying={voicePreviewPlaying}
+        onPreviewVoiceover={onPreviewVoiceover}
+        onPlaybackHandlerChange={onVoicePlaybackHandlerChange}
+        onVoiceSelectionChange={onVoiceSelectionChange}
         onGenerated={onAiVoiceoverGenerated}
       />
       </div>
