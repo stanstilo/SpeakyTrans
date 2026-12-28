@@ -6,14 +6,15 @@ The authenticated Cloudflare Worker exposes `POST /api/v1/media/generations`, `G
 
 The fallback order is:
 
-1. Cloudflare Workers AI
-2. Replicate
+1. Cloudflare (Workers AI for images, a partner model for video)
+2. ElevenLabs (music and sound effects)
 3. fal.ai
-4. An optional self-hosted Python inference service
+4. Replicate
+5. An optional self-hosted Python inference service
 
 Only providers configured for the requested task are called. Invalid requests are rejected before contacting a provider. A terminal generation failure advances to the next provider. Transient errors while checking a submitted job are retried by polling instead of immediately submitting duplicate work. Provider request errors are summarized for the editor; provider credentials and raw response bodies are not sent to the browser.
 
-The standalone Worker config includes Cloudflare's `@cf/black-forest-labs/flux-1-schnell` model for text-to-image and scene images. Video, B-roll, music, and sound-effect tasks are mapped to Replicate and fal.ai models (see below) and become available once a provider key is set. Visual enhancement is left to the account owner. This Cloudflare model returns JPEG and does not expose width/height inputs, so its field map omits those controls; other configured providers may honor the chosen aspect ratio.
+The Wrangler configs use Cloudflare's `@cf/black-forest-labs/flux-2-klein-4b` for text-to-image, scene images, and image editing. It honors the chosen aspect ratio and allows roughly 95 images a day within the free Workers AI allowance of 10,000 Neurons (December 2026). `flux-2-klein-9b` follows detailed prompts better but allows only about 7; to use it, change the model IDs in both Wrangler configs. Video and B-roll use a Cloudflare partner model, and music and sound effects use the existing `ELEVENLABS_API_KEY`. fal.ai and Replicate are optional fallbacks for those tasks (see below).
 
 Jobs and inputs are private objects in the existing R2 bucket, owner-scoped by the authenticated Supabase user. Results are limited to 80 MiB and retained for up to 24 hours. The standalone Worker runs an hourly cleanup cron. Configure the Workers AI binding in Wrangler; the Pages config declares the same binding. Workers AI calls during local development use the remote service and may incur charges.
 
@@ -21,14 +22,19 @@ Jobs and inputs are private objects in the existing R2 bucket, owner-scoped by t
 
 The Wrangler configs for the standalone Worker and Pages include these defaults. Keep both files in sync.
 
-| Tasks | Replicate | fal.ai |
-| --- | --- | --- |
-| Text to video, B-roll | `bytedance/seedance-1-pro-fast` | `fal-ai/bytedance/seedance/v1/pro/fast/text-to-video` |
-| Image to video | `bytedance/seedance-1-pro-fast` | `fal-ai/bytedance/seedance/v1/pro/fast/image-to-video` |
-| Music | `stability-ai/stable-audio-2.5` | `fal-ai/stable-audio-25/text-to-audio` |
-| Sound effects | `stability-ai/stable-audio-2.5` | `fal-ai/elevenlabs/sound-effects/v2` |
+| Tasks | Primary | fal.ai fallback | Replicate fallback |
+| --- | --- | --- | --- |
+| Text to image, scene images | Cloudflare `@cf/black-forest-labs/flux-2-klein-4b` | `fal-ai/flux-2/klein/9b` | `black-forest-labs/flux-2-klein-9b` |
+| Image editing | Cloudflare `@cf/black-forest-labs/flux-2-klein-4b` | `fal-ai/flux-2/klein/9b/edit` | `black-forest-labs/flux-2-klein-9b` |
+| Text to video, B-roll | Cloudflare `pruna/p-video` | `fal-ai/bytedance/seedance/v1/pro/fast/text-to-video` | `bytedance/seedance-1-pro-fast` |
+| Image to video | Cloudflare `pruna/p-video` | `fal-ai/bytedance/seedance/v1/pro/fast/image-to-video` | `bytedance/seedance-1-pro-fast` |
+| Music | ElevenLabs `music_v1` | `fal-ai/stable-audio-25/text-to-audio` | `stability-ai/stable-audio-2.5` |
+| Sound effects | ElevenLabs `eleven_text_to_sound_v2` | `fal-ai/elevenlabs/sound-effects/v2` | `stability-ai/stable-audio-2.5` |
 
-Video is requested at 720p to limit cost, and the shortest clip is 2 seconds. When both keys are set, Replicate is tried first and fal.ai is the fallback.
+- **Image editing:** uploading an image under **Text to image**, or choosing **Visual enhancement**, sends a `visual-enhancement` task to FLUX.2 klein. The editor shrinks the image to 1024 px on its longest side and keeps its shape. Cloudflare documents a 512x512 input limit, but larger inputs were accepted when tested and preserved the original better.
+- **Cloudflare video:** partner models (IDs without the `@cf/` prefix) go through the `default` AI Gateway and need prepaid AI Gateway credits in the Cloudflare account. The safety filter is turned on explicitly, because the model's default is off. For cheaper, lower-quality clips, set `"draft":true` in `CLOUDFLARE_AI_MEDIA_FIELDS`.
+- **ElevenLabs:** the API key must be allowed to use music and sound effects. Generations draw on the same credits as AI voices. Music is instrumental and at least 3 seconds long.
+- **Fallback video:** requested at 720p, and at least 2 seconds long.
 
 Set model maps as Worker variables. Each map is JSON with task IDs as keys and provider model identifiers as values:
 
@@ -56,13 +62,14 @@ To use different models, take the identifiers and schemas from the provider acco
 }
 ```
 
-Canonical input names are `prompt`, `width`, `height`, `aspectRatio`, `duration`, and `sourceImage`. A field can also map to an object with an optional `name`, `type: "string"` for models that expect a string, and `scale`, `min`, and `max` for numbers. For example, `{"name":"music_length_ms","scale":1000,"min":3000}` sends seconds as milliseconds. An `extra` object adds constant model parameters, such as `{"extra":{"resolution":"720p"}}`. Cloudflare Workers AI receives image data as base64; Replicate receives a data URL in `image`, or an uploaded file URL for images over 256 KiB; fal.ai receives a data URL in `image_url`. Confirm that the selected model accepts these forms.
+Canonical input names are `prompt`, `width`, `height`, `aspectRatio`, `duration`, and `sourceImage`. A field can also map to an object with an optional `name`, `type: "string"` or `type: "array"` for models that expect a string or a list, and `scale`, `min`, and `max` for numbers. For example, `{"name":"music_length_ms","scale":1000,"min":3000}` sends seconds as milliseconds. A dotted name such as `image_size.width` fills a nested object. An `extra` object adds constant model parameters, such as `{"extra":{"resolution":"720p"}}`. Workers AI (`@cf/`) models receive image data as base64, and Cloudflare partner models receive a data URL in `image`; Replicate receives a data URL in `image`, or an uploaded file URL for images over 256 KiB; fal.ai receives a data URL in `image_url`. Confirm that the selected model accepts these forms.
 
-Set a canonical field to `null` in a field map to omit it from a provider request, as the bundled Flux image model does for dimensions and duration.
+Set a canonical field to `null` in a field map to omit it from a provider request, as the bundled image model does for aspect ratio and duration.
 
 Configure these variables for local development in `cloudflare/.dev.vars`, and as Worker variables for deployment:
 
 - `CLOUDFLARE_AI_MEDIA_MODELS` and optional `CLOUDFLARE_AI_MEDIA_FIELDS`
+- `ELEVENLABS_MEDIA_MODELS` and optional `ELEVENLABS_MEDIA_FIELDS`
 - `REPLICATE_MEDIA_MODELS` and optional `REPLICATE_MEDIA_FIELDS`
 - `FAL_MEDIA_MODELS` and optional `FAL_MEDIA_FIELDS`
 
@@ -95,15 +102,28 @@ The AI Media tab supports text-to-image, text-to-video, image-to-video, music, s
 
 Prompts and selected input images are sent to configured providers when generation starts. Provider usage is billed according to the configured accounts. Set provider-side spend limits and retention policies before enabling generation for users. AI voice generation is separate and continues to use the existing Azure AI Speech/ElevenLabs Voice API.
 
+## Text models
+
+AI Edit and AI Insights try these in order, moving on if one fails or returns an unusable answer:
+
+1. Google Gemini with `GEMINI_TEXT_MODEL` (default `gemini-3.5-flash-lite`), when the `GEMINI_API_KEY` secret is set.
+2. Cloudflare Workers AI with `EDITOR_AGENT_MODEL` (default `@cf/mistralai/mistral-small-3.1-24b-instruct`).
+
+```sh
+npx wrangler pages secret put GEMINI_API_KEY --project-name speakytrans-media
+```
+
+Google's [terms](https://ai.google.dev/gemini-api/terms) restrict the free Gemini tier: it cannot serve users in the European Economic Area, Switzerland, or the United Kingdom; Google may use the content to improve its products, with human review; personal or confidential information must not be submitted; and the app must not be directed at under-18s. Enable billing on the Google project, or leave `GEMINI_API_KEY` unset, where these do not fit.
+
 ## AI edit assistant
 
-The **AI Edit** tab sends the instruction and a limited project summary (duration, playhead, up to 40 captions, and current effects) to the authenticated `POST /api/v1/editor/agent` route. The route uses the Workers AI binding with `EDITOR_AGENT_MODEL` (defaults to `@cf/meta/llama-3.1-8b-instruct`). Configure the Workers AI binding for both the standalone Worker and Pages deployments. The assistant returns a bounded plan; the user reviews and explicitly applies it.
+The **AI Edit** tab sends the instruction and a limited project summary (duration, playhead, up to 40 captions, and current effects) to the authenticated `POST /api/v1/editor/agent` route. The route uses the text models described in **Text models** below. The assistant returns a bounded plan; the user reviews and explicitly applies it.
 
-Plans currently support primary color changes, toggling existing effects, and adding timed titles or captions. Applied titles, captions, effects, and color adjustments remain editable in Studio and can be undone. The agent does not search stock libraries, remove arbitrary objects, or make unrestricted timeline changes. Instructions and the compact project summary are sent to Cloudflare Workers AI; captions may contain user-provided text.
+Plans currently support primary color changes, toggling existing effects, and adding timed titles or captions. Applied titles, captions, effects, and color adjustments remain editable in Studio and can be undone. The agent does not search stock libraries, remove arbitrary objects, or make unrestricted timeline changes. Instructions and the compact project summary are sent to Google Gemini or Cloudflare Workers AI; captions may contain user-provided text.
 
 ## AI transcript insights
 
-The **AI Insights** tab sends the current captions or pasted transcript to the authenticated `POST /api/v1/editor/transcript-analysis` route. The endpoint uses the Workers AI binding and `EDITOR_AGENT_MODEL` (default `@cf/meta/llama-3.1-8b-instruct`) to return key points, learning resources, beginner context, and suggested next steps. Requests are limited to 30,000 transcript characters. Configure the Workers AI binding for both standalone Worker and Pages deployments as described above.
+The **AI Insights** tab sends the current captions or pasted transcript to the authenticated `POST /api/v1/editor/transcript-analysis` route. The endpoint uses the text models described in **Text models** below to return key points, learning resources, beginner context, and suggested next steps. Requests are limited to 30,000 transcript characters.
 
 Transcript text is sent to Cloudflare for analysis. Learning resources use site-scoped Google searches limited to an allowlist of educational websites; they are generated searches, not verified direct URLs. The feature does not fetch or validate linked pages.
 

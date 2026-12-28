@@ -4,7 +4,8 @@ import { requestEditorAgentPlan, type EditorAgentAction, type EditorAgentContext
 
 type Props = {
   context: EditorAgentContext;
-  disabled: boolean;
+  /** Why edits cannot be planned or applied right now; empty when they can. */
+  disabledReason: string;
   onApply: (actions: EditorAgentAction[]) => void;
 };
 
@@ -15,7 +16,8 @@ function describeAction(action: EditorAgentAction) {
   return `Add caption “${action.text}” from ${action.start.toFixed(1)}s to ${action.end.toFixed(1)}s`;
 }
 
-export function EditorAgent({ context, disabled, onApply }: Props) {
+export function EditorAgent({ context, disabledReason, onApply }: Props) {
+  const disabled = disabledReason !== "";
   const [instruction, setInstruction] = useState("");
   const [plan, setPlan] = useState<EditorAgentPlan | null>(null);
   const [error, setError] = useState("");
@@ -49,7 +51,8 @@ export function EditorAgent({ context, disabled, onApply }: Props) {
         className="editor-agent-instruction"
         maxLength={1200}
         value={instruction}
-        disabled={disabled || loading}
+        disabled={loading}
+        aria-describedby={disabled ? "editor-agent-disabled-reason" : undefined}
         placeholder="For example: Warm up the image, add a title at the beginning, and enable a subtle vignette."
         onChange={(event) => setInstruction(event.target.value)}
       />
@@ -57,7 +60,8 @@ export function EditorAgent({ context, disabled, onApply }: Props) {
         {loading ? <LoaderCircle size={13} className="ai-voice-spinner" /> : <Sparkles size={13} />}
         {loading ? "Planning edits…" : "Create edit plan"}
       </button>
-      <p className="editor-agent-privacy">Your instruction and a limited project summary are sent to Cloudflare Workers AI. Review the plan before applying it.</p>
+      {disabled && <p id="editor-agent-disabled-reason" className="ai-media-progress" role="status">{disabledReason}</p>}
+     <p className="editor-agent-privacy">Send for review</p>
       {error && <p className="inline-error" role="alert">{error}</p>}
       {plan && (
         <div className="editor-agent-plan">

@@ -2449,7 +2449,11 @@ function App() {
                 captions: studio.captions.slice(0, 40).map(({ text, start, end }) => ({ text, start, end })),
                 effects: videoEffects,
               }}
-              editorAgentDisabled={!activeMediaUrl || studio.captureState !== "idle" || editedExportProgress !== null}
+              editorAgentDisabledReason={studio.captureState !== "idle"
+                ? "Finish recording to create an edit plan."
+                : editedExportProgress !== null
+                  ? "Wait for the export to finish to create an edit plan."
+                  : !activeMediaUrl ? "Import or record a video to create an edit plan." : ""}
               onApplyEditorAgentActions={applyEditorAgentActions}
               transcriptText={captionsToText(studio.captions)}
               videoTransform={videoTransform}

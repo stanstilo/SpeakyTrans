@@ -12,7 +12,7 @@ export const MEDIA_TASKS = [
 ] as const;
 
 export type MediaTask = (typeof MEDIA_TASKS)[number];
-type MediaProvider = "cloudflare" | "replicate" | "fal" | "python";
+type MediaProvider = "cloudflare" | "elevenlabs" | "replicate" | "fal" | "python";
 type AuthenticatedUser = { id: string; token: string };
 type MediaInput = {
   task: MediaTask;
@@ -26,7 +26,7 @@ type MediaInput = {
 type MediaInputField = "prompt" | "width" | "height" | "aspectRatio" | "duration" | "sourceImage";
 type MediaInputTarget = {
   name?: string;
-  type?: "string";
+  type?: "string" | "array";
   scale?: number;
   min?: number;
   max?: number;
@@ -54,9 +54,12 @@ type MediaJob = {
 
 export type MediaEnv = {
   MEDIA_BUCKET: R2Bucket;
-  AI?: { run: (model: string, input: Record<string, unknown>) => Promise<unknown> };
+  AI?: { run: (model: string, input: Record<string, unknown>, options?: { gateway: { id: string } }) => Promise<unknown> };
   CLOUDFLARE_AI_MEDIA_MODELS?: string;
   CLOUDFLARE_AI_MEDIA_FIELDS?: string;
+  ELEVENLABS_API_KEY?: string;
+  ELEVENLABS_MEDIA_MODELS?: string;
+  ELEVENLABS_MEDIA_FIELDS?: string;
   REPLICATE_API_TOKEN?: string;
   REPLICATE_MEDIA_MODELS?: string;
   REPLICATE_MEDIA_FIELDS?: string;
@@ -83,14 +86,14 @@ function jsonResponse(body: unknown, status = 200) {
 }
 
 function readInputTarget(value: unknown): MediaInputTarget | null | undefined {
-  const validName = (name: unknown): name is string => typeof name === "string" && /^[A-Za-z][A-Za-z0-9_]*$/.test(name);
+  const validName = (name: unknown): name is string => typeof name === "string" && /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)?$/.test(name);
   if (value === null) return null;
   if (validName(value)) return { name: value };
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
   const target: MediaInputTarget = {};
   if (validName(record.name)) target.name = record.name;
-  if (record.type === "string") target.type = "string";
+  if (record.type === "string" || record.type === "array") target.type = record.type;
   for (const key of ["scale", "min", "max"] as const) {
     const number = record[key];
     if (typeof number === "number" && Number.isFinite(number)) target[key] = number;
@@ -252,30 +255,35 @@ function validateInput(body: Record<string, unknown>): MediaInput {
 
 function providerList(input: MediaInput, env: MediaEnv): MediaProvider[] {
   const cloudflare = readModelMap(env.CLOUDFLARE_AI_MEDIA_MODELS);
+  const elevenlabs = readModelMap(env.ELEVENLABS_MEDIA_MODELS);
   const replicate = readModelMap(env.REPLICATE_MEDIA_MODELS);
   const fal = readModelMap(env.FAL_MEDIA_MODELS);
   return [
     ...(env.AI && cloudflare[input.task] ? ["cloudflare" as const] : []),
-    ...(env.REPLICATE_API_TOKEN && replicate[input.task] ? ["replicate" as const] : []),
+    ...(env.ELEVENLABS_API_KEY && elevenlabs[input.task] ? ["elevenlabs" as const] : []),
     ...(env.FAL_KEY && fal[input.task] ? ["fal" as const] : []),
+    ...(env.REPLICATE_API_TOKEN && replicate[input.task] ? ["replicate" as const] : []),
     ...(env.PYTHON_MEDIA_API_URL && env.PYTHON_MEDIA_API_TOKEN ? ["python" as const] : []),
   ];
 }
 
 function getProviderCapabilities(env: MediaEnv) {
   const cloudflare = readModelMap(env.CLOUDFLARE_AI_MEDIA_MODELS);
+  const elevenlabs = readModelMap(env.ELEVENLABS_MEDIA_MODELS);
   const replicate = readModelMap(env.REPLICATE_MEDIA_MODELS);
   const fal = readModelMap(env.FAL_MEDIA_MODELS);
   return [
     { id: "cloudflare", name: "Cloudflare Workers AI", tasks: env.AI ? Object.keys(cloudflare) : [] },
-    { id: "replicate", name: "Replicate", tasks: env.REPLICATE_API_TOKEN ? Object.keys(replicate) : [] },
+    { id: "elevenlabs", name: "ElevenLabs", tasks: env.ELEVENLABS_API_KEY ? Object.keys(elevenlabs) : [] },
     { id: "fal", name: "fal.ai", tasks: env.FAL_KEY ? Object.keys(fal) : [] },
+    { id: "replicate", name: "Replicate", tasks: env.REPLICATE_API_TOKEN ? Object.keys(replicate) : [] },
     { id: "python", name: "Self-hosted Python", tasks: env.PYTHON_MEDIA_API_URL && env.PYTHON_MEDIA_API_TOKEN ? MEDIA_TASKS : [] },
   ];
 }
 
 function modelFor(provider: MediaProvider, task: MediaTask, env: MediaEnv) {
   if (provider === "cloudflare") return readModelMap(env.CLOUDFLARE_AI_MEDIA_MODELS)[task];
+  if (provider === "elevenlabs") return readModelMap(env.ELEVENLABS_MEDIA_MODELS)[task];
   if (provider === "replicate") return readModelMap(env.REPLICATE_MEDIA_MODELS)[task];
   if (provider === "fal") return readModelMap(env.FAL_MEDIA_MODELS)[task];
   return undefined;
@@ -285,6 +293,11 @@ function outputMimeType(task: MediaTask) {
   if (task === "text-to-image" || task === "scene-generation" || task === "visual-enhancement") return "image/png";
   if (task === "music-generation" || task === "sound-effects") return "audio/wav";
   return "video/mp4";
+}
+
+// Cloudflare hosts "@cf/" models itself; other IDs are partner models billed through AI Gateway credits.
+function isWorkersAiModel(provider: MediaProvider, task: MediaTask, env: MediaEnv) {
+  return provider === "cloudflare" && !!modelFor(provider, task, env)?.startsWith("@cf/");
 }
 
 function mediaInput(input: MediaInput, provider: MediaProvider, env: MediaEnv, sourceUrl?: string) {
@@ -304,10 +317,11 @@ function mediaInput(input: MediaInput, provider: MediaProvider, env: MediaEnv, s
     aspectRatio: input.aspectRatio,
     duration: input.duration,
     sourceImage: source
-      ? provider === "cloudflare" ? source.data : sourceUrl ?? `data:${source.mimeType};base64,${source.data}`
+      ? isWorkersAiModel(provider, input.task, env) ? source.data : sourceUrl ?? `data:${source.mimeType};base64,${source.data}`
       : undefined,
   };
   const fieldConfig = provider === "cloudflare" ? env.CLOUDFLARE_AI_MEDIA_FIELDS
+    : provider === "elevenlabs" ? env.ELEVENLABS_MEDIA_FIELDS
     : provider === "replicate" ? env.REPLICATE_MEDIA_FIELDS
       : provider === "fal" ? env.FAL_MEDIA_FIELDS : undefined;
   const mapping = readInputFieldMap(fieldConfig)[input.task];
@@ -319,7 +333,12 @@ function mediaInput(input: MediaInput, provider: MediaProvider, env: MediaEnv, s
     if (typeof value === "number" && target) {
       value = Math.min(target.max ?? Infinity, Math.max(target.min ?? -Infinity, value * (target.scale ?? 1)));
     }
-    values[target?.name ?? defaults[field]] = target?.type === "string" ? String(value) : value;
+    if (target?.type === "string") value = String(value);
+    if (target?.type === "array") value = [value];
+    // A dotted name such as "image_size.width" fills a nested object.
+    const [name, nestedName] = (target?.name ?? defaults[field]).split(".");
+    if (nestedName) values[name] = { ...(values[name] as Record<string, unknown> | undefined), [nestedName]: value };
+    else values[name] = value;
   }
   return values;
 }
@@ -358,6 +377,8 @@ function validOutputUrl(provider: MediaProvider, value: string) {
     const url = new URL(value);
     if (url.protocol !== "https:") return false;
     const host = url.hostname.toLowerCase();
+    // Partner models return presigned URLs on varying storage hosts, reported by the trusted AI binding.
+    if (provider === "cloudflare") return host.includes(".") && !/^[\d.]+$/.test(host) && !url.username && !url.password;
     if (provider === "replicate") return host === "replicate.delivery" || host.endsWith(".replicate.delivery");
     if (provider === "fal") return host === "fal.media" || host.endsWith(".fal.media");
     return false;
@@ -452,6 +473,13 @@ async function storeAsset(
   return { key, mimeType };
 }
 
+function sniffImageMimeType(bytes: Uint8Array) {
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return "image/jpeg";
+  if (bytes[0] === 0x89 && bytes[1] === 0x50) return "image/png";
+  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[8] === 0x57 && bytes[9] === 0x45) return "image/webp";
+  return null;
+}
+
 async function storeInlineAsset(
   env: MediaEnv,
   userId: string,
@@ -470,7 +498,8 @@ async function storeInlineAsset(
   }
   if (output instanceof ArrayBuffer || output instanceof Uint8Array) {
     const bytes = output instanceof Uint8Array ? output : new Uint8Array(output);
-    return await storeAsset(env, userId, id, task, new Response(bytes, { headers: { "content-type": mimeType } }), mimeType);
+    const actualMimeType = (mimeType.startsWith("image/") && sniffImageMimeType(bytes)) || mimeType;
+    return await storeAsset(env, userId, id, task, new Response(bytes, { headers: { "content-type": actualMimeType } }), actualMimeType);
   }
   if (typeof output === "string") {
     const url = pickUrl(output);
@@ -560,6 +589,19 @@ async function readProviderJson(response: Response, provider: string) {
   return body;
 }
 
+// Surface only the machine-readable reason, such as missing_permissions, never the raw provider response.
+async function elevenLabsError(response: Response) {
+  let reason = "";
+  try {
+    const { detail } = await response.json() as { detail?: { status?: unknown; code?: unknown } };
+    const code = detail?.status ?? detail?.code;
+    if (typeof code === "string" && /^[a-z_]+$/i.test(code)) reason = `: ${code}`;
+  } catch {
+    // The status code alone is still useful.
+  }
+  return `ElevenLabs rejected the request (${response.status})${reason}.`;
+}
+
 // Replicate only accepts data URLs for small files, so larger images go through its file API.
 async function replicateSourceUrl(token: string, source: MediaInput["sourceImage"]) {
   if (!source) return undefined;
@@ -584,11 +626,43 @@ function falRequestUrl(model: string, requestId: string) {
   return `https://queue.fal.run/${model.split("/").slice(0, 2).join("/")}/requests/${encodeURIComponent(requestId)}`;
 }
 
+// Turns the Workers AI errors that users can act on into plain wording.
+export function describeAiError(error: unknown, fallback: string) {
+  if (!(error instanceof Error)) return fallback;
+  if (/\b4006\b|daily free allocation/i.test(error.message)) {
+    return "Cloudflare's free daily AI allowance is used up. It resets at 00:00 UTC.";
+  }
+  if (/\b3030\b.*flagged/i.test(error.message)) {
+    return "The content filter blocked this image or prompt. Try a different image or wording; visible brand logos can trigger it.";
+  }
+  return error.message.slice(0, 180);
+}
+
+// FLUX.2 models take multipart form data, with source images as binary parts.
+function workersAiInput(model: string, input: MediaInput, env: MediaEnv): Record<string, unknown> {
+  const values = mediaInput(input, "cloudflare", env);
+  if (!model.startsWith("@cf/black-forest-labs/flux-2-")) return values;
+  const form = new FormData();
+  for (const [name, value] of Object.entries(values)) {
+    if (name.startsWith("input_image_") && input.sourceImage) {
+      form.append(name, new Blob([decodeBase64(input.sourceImage.data)], { type: input.sourceImage.mimeType }), "source");
+    } else {
+      form.append(name, String(value));
+    }
+  }
+  const encoded = new Response(form);
+  return { multipart: { body: encoded.body, contentType: encoded.headers.get("content-type") } };
+}
+
 async function submitProvider(env: MediaEnv, job: MediaJob, input: MediaInput, provider: MediaProvider) {
   const model = modelFor(provider, input.task, env);
   if (provider === "cloudflare") {
     if (!env.AI || !model) throw new Error("Workers AI is not configured for this task.");
-    const result = await env.AI.run(model, mediaInput(input, provider, env));
+    const result = isWorkersAiModel(provider, input.task, env)
+      ? await env.AI.run(model, workersAiInput(model, input, env))
+      : await env.AI.run(model, mediaInput(input, provider, env), { gateway: { id: "default" } });
+    const state = result && typeof result === "object" ? (result as Record<string, unknown>).state : undefined;
+    if (typeof state === "string" && state !== "Completed") throw new Error("The Cloudflare partner model did not complete the generation.");
     const mimeType = model === "@cf/black-forest-labs/flux-1-schnell" ? "image/jpeg" : outputMimeType(job.task);
     const stored = await storeInlineAsset(env, job.ownerId, job.id, job.task, result, mimeType);
     if ("externalUrl" in stored) {
@@ -599,6 +673,25 @@ async function submitProvider(env: MediaEnv, job: MediaJob, input: MediaInput, p
       job.assetKey = stored.key;
       job.mimeType = stored.mimeType;
     }
+    job.status = "completed";
+    return;
+  }
+
+  if (provider === "elevenlabs") {
+    if (!env.ELEVENLABS_API_KEY || !model) throw new Error("ElevenLabs is not configured for this task.");
+    const endpoint = input.task === "music-generation" ? "music" : "sound-generation";
+    const response = await fetch(`https://api.elevenlabs.io/v1/${endpoint}?output_format=mp3_44100_128`, {
+      method: "POST",
+      headers: { "xi-api-key": env.ELEVENLABS_API_KEY, "content-type": "application/json" },
+      body: JSON.stringify({ ...mediaInput(input, provider, env), model_id: model }),
+      signal: AbortSignal.timeout(90_000),
+    });
+    if (!response.ok) throw new Error(await elevenLabsError(response));
+    const asset = await storeAsset(env, job.ownerId, job.id, job.task, new Response(response.body, {
+      headers: { "content-type": "audio/mpeg" },
+    }), "audio/mpeg");
+    job.assetKey = asset.key;
+    job.mimeType = asset.mimeType;
     job.status = "completed";
     return;
   }
@@ -665,7 +758,7 @@ async function startNextProvider(env: MediaEnv, job: MediaJob, input: MediaInput
     } catch (error) {
       job.attempts.push({
         provider,
-        message: error instanceof Error ? error.message.slice(0, 180) : "provider request failed",
+        message: describeAiError(error, "provider request failed"),
       });
     }
   }
@@ -767,7 +860,7 @@ async function pollProvider(env: MediaEnv, job: MediaJob) {
     }
     return { state: "pending" as const };
   }
-  throw new Error("Workers AI returned an unexpected pending job.");
+  throw new Error("The provider returned an unexpected pending job.");
 }
 
 async function completeProviderOutput(env: MediaEnv, job: MediaJob, output: unknown) {
@@ -786,7 +879,7 @@ async function completeProviderOutput(env: MediaEnv, job: MediaJob, output: unkn
 async function getGeneration(env: MediaEnv, user: AuthenticatedUser, id: string) {
   const job = await loadJob(env, user.id, id);
   if (!job) return jsonResponse({ error: "Generation job was not found or has expired." }, 404);
-  if (job.status !== "pending" || job.provider === "cloudflare") return jsonResponse(publicJob(job));
+  if (job.status !== "pending" || job.provider === "cloudflare" || job.provider === "elevenlabs") return jsonResponse(publicJob(job));
   try {
     const result = await pollProvider(env, job);
     if (result.state === "pending") return jsonResponse(publicJob(job), 202);

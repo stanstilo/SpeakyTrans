@@ -70,10 +70,6 @@ npx supabase functions deploy cleanup-expired-shares
 9. Enable the database extensions
 In the Supabase Dashboard, open Database → Extensions and enable pg_cron, pg_net, and Vault.
 
-
-
-  
-
   
 In SQL Editor, run the three vault.create_secret statements shown in the README. Replace:
 
@@ -119,3 +115,9 @@ npx wrangler pages secret put AZURE_SPEECH_REGION --project-name speakytrans-med
 npx wrangler pages secret put AZURE_SPEECH_ENDPOINT --project-name speakytrans-media
 npx wrangler pages secret put ELEVENLABS_API_KEY --project-name speakytrans-media
 npx wrangler pages secret put SUPABASE_SERVICE_ROLE_KEY --project-name speakytrans-media
+npx wrangler pages secret put FAL_KEY --project-name speakytrans-media
+npx wrangler pages secret put REPLICATE_API_TOKEN --project-name speakytrans-media
+npx wrangler pages secret put GEMINI_API_KEY --project-name speakytrans-media
+
+## to check all secrets
+npx wrangler pages secret list --project-name speakytrans-media

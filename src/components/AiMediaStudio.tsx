@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, ImagePlus, LoaderCircle, Sparkles, Upload } from "lucide-react";
+import { Download, ImagePlus, LoaderCircle, Sparkles, Upload, X } from "lucide-react";
 import {
   fetchAiMediaAsset,
   fetchAiMediaProviders,
@@ -15,21 +15,55 @@ type Props = {
 };
 
 const taskOptions: Array<{ id: AiMediaTask; label: string; description: string }> = [
-  { id: "text-to-image", label: "Text to image", description: "Generate an image from a prompt." },
+  { id: "text-to-image", label: "Text to image", description: "Generate an image from a prompt, or upload one to change it with text." },
   { id: "text-to-video", label: "Text to video", description: "Create a short clip from a prompt." },
   { id: "image-to-video", label: "Image to video", description: "Animate a still image into a clip." },
   { id: "music-generation", label: "AI music", description: "Create a short background music bed." },
   { id: "sound-effects", label: "AI sound effect", description: "Generate a sound from a description." },
   { id: "scene-generation", label: "Scene generation", description: "Create a visual scene or setting." },
-  { id: "visual-enhancement", label: "Visual enhancement", description: "Enhance and upscale an image." },
+  { id: "visual-enhancement", label: "Visual enhancement", description: "Polish an image's clarity, detail, and color." },
   { id: "b-roll-generation", label: "AI B-roll", description: "Generate a short B-roll clip." },
 ];
 
 const videoTasks = new Set<AiMediaTask>(["text-to-video", "image-to-video", "b-roll-generation"]);
 const audioTasks = new Set<AiMediaTask>(["music-generation", "sound-effects"]);
 const imageInputTasks = new Set<AiMediaTask>(["image-to-video", "visual-enhancement"]);
+const MAX_EDIT_IMAGE_SIDE = 1024;
 
-async function fileAsBase64(file: File) {
+// Shrinks an image for editing and picks an output size with the same shape, in the
+// multiples of 16 that image models expect.
+async function prepareEditImage(file: File) {
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new Error("This image could not be read. Try another JPEG, PNG, or WebP file.");
+  }
+  try {
+    const scale = Math.min(1, MAX_EDIT_IMAGE_SIDE / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("This browser could not prepare the image.");
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+    if (!blob) throw new Error("This browser could not prepare the image.");
+    const outputScale = MAX_EDIT_IMAGE_SIDE / Math.max(bitmap.width, bitmap.height);
+    const outputSide = (side: number) => Math.min(MAX_EDIT_IMAGE_SIDE, Math.max(256, Math.round(side * outputScale / 16) * 16));
+    return {
+      sourceImage: { mimeType: "image/jpeg", data: await fileAsBase64(blob) },
+      width: outputSide(bitmap.width),
+      height: outputSide(bitmap.height),
+    };
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function fileAsBase64(file: Blob) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = "";
   const chunkSize = 0x8000;
@@ -45,6 +79,7 @@ export function AiMediaStudio({ onAttach }: Props) {
   const [duration, setDuration] = useState(5);
   const [aspectRatio, setAspectRatio] = useState<"16:9" | "9:16" | "1:1">("16:9");
   const [sourceImage, setSourceImage] = useState<File | null>(null);
+  const [sourceImageUrl, setSourceImageUrl] = useState("");
   const [providers, setProviders] = useState<AiMediaProvider[]>([]);
   const [job, setJob] = useState<AiMediaJob | null>(null);
   const [asset, setAsset] = useState<File | null>(null);
@@ -56,7 +91,11 @@ export function AiMediaStudio({ onAttach }: Props) {
   const [pollFailures, setPollFailures] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeTask = taskOptions.find((option) => option.id === task) ?? taskOptions[0];
-  const enabledProviderCount = providers.filter((provider) => provider.tasks.includes(task)).length;
+  const acceptsImage = task === "text-to-image" || imageInputTasks.has(task);
+  // Text to image with an uploaded picture is an image edit, which uses a different model.
+  const requestTask: AiMediaTask = task === "text-to-image" && sourceImage ? "visual-enhancement" : task;
+  const isImageEdit = requestTask === "visual-enhancement";
+  const enabledProviderCount = providers.filter((provider) => provider.tasks.includes(requestTask)).length;
   const needsImage = imageInputTasks.has(task);
   const isVideo = videoTasks.has(task);
   const isAudio = audioTasks.has(task);
@@ -121,6 +160,16 @@ export function AiMediaStudio({ onAttach }: Props) {
     if (assetUrl) URL.revokeObjectURL(assetUrl);
   }, [assetUrl]);
 
+  useEffect(() => {
+    if (!sourceImage) {
+      setSourceImageUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(sourceImage);
+    setSourceImageUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [sourceImage]);
+
   async function generate() {
     setError("");
     setAsset(null);
@@ -129,20 +178,24 @@ export function AiMediaStudio({ onAttach }: Props) {
     setPollFailures(0);
     setBusy(true);
     try {
+      // Images use about one megapixel, the minimum that the image model bills for.
+      const [longSide, shortSide, squareSide] = isVideo ? [1024, 576, 768] : [1344, 752, 1024];
       const ratioDimensions = aspectRatio === "9:16"
-        ? { width: 576, height: 1024 }
+        ? { width: shortSide, height: longSide }
         : aspectRatio === "1:1"
-          ? { width: 768, height: 768 }
-          : { width: 1024, height: 576 };
+          ? { width: squareSide, height: squareSide }
+          : { width: longSide, height: shortSide };
       const input = {
-        task,
+        task: requestTask,
         prompt: prompt.trim() || (task === "visual-enhancement" ? "Enhance image clarity, detail, and natural color." : ""),
         ...ratioDimensions,
         duration,
         aspectRatio,
-        ...(needsImage && sourceImage
-          ? { sourceImage: { mimeType: sourceImage.type, data: await fileAsBase64(sourceImage) } }
-          : {}),
+        ...(sourceImage && isImageEdit
+          ? await prepareEditImage(sourceImage)
+          : sourceImage && needsImage
+            ? { sourceImage: { mimeType: sourceImage.type, data: await fileAsBase64(sourceImage) } }
+            : {}),
       };
       const started = await startAiMediaGeneration(input);
       setJob(started);
@@ -174,8 +227,10 @@ export function AiMediaStudio({ onAttach }: Props) {
       setError("Choose a JPEG, PNG, or WebP image.");
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
-      setError("Input images must be 5 MiB or smaller.");
+    // Images for editing are shrunk before upload, so larger photos are fine there.
+    const maxMebibytes = task === "image-to-video" ? 5 : 25;
+    if (file.size > maxMebibytes * 1024 * 1024) {
+      setError(`Input images must be ${maxMebibytes} MiB or smaller.`);
       return;
     }
     setSourceImage(file);
@@ -192,6 +247,7 @@ export function AiMediaStudio({ onAttach }: Props) {
       <div className="select-wrap">
         <select id="ai-media-task" value={task} disabled={busy || job?.status === "pending"} onChange={(event) => {
           setTask(event.target.value as AiMediaTask);
+          setSourceImage(null);
           setAsset(null);
           setAssetUrl("");
           setJob(null);
@@ -201,7 +257,7 @@ export function AiMediaStudio({ onAttach }: Props) {
         </select>
       </div>
       <p className="ai-media-description">{activeTask.description}</p>
-      {needsImage && (
+      {acceptsImage && (
         <div className="ai-media-source">
           <input
             ref={fileInputRef}
@@ -213,9 +269,17 @@ export function AiMediaStudio({ onAttach }: Props) {
               event.target.value = "";
             }}
           />
-          <button type="button" className="voice-track-button secondary" onClick={() => fileInputRef.current?.click()}>
-            <Upload size={12} /> {sourceImage ? sourceImage.name : "Choose input image"}
-          </button>
+          {sourceImage && sourceImageUrl && <img src={sourceImageUrl} alt="Uploaded input" />}
+          <div className="ai-media-source-actions">
+            <button type="button" className="voice-track-button secondary" disabled={busy || job?.status === "pending"} onClick={() => fileInputRef.current?.click()}>
+              <Upload size={12} /> {sourceImage ? sourceImage.name : needsImage ? "Choose input image" : "Upload an image to edit (optional)"}
+            </button>
+            {sourceImage && (
+              <button type="button" className="voice-track-button secondary" aria-label="Remove uploaded image" title="Remove image" disabled={busy || job?.status === "pending"} onClick={() => setSourceImage(null)}>
+                <X size={12} />
+              </button>
+            )}
+          </div>
         </div>
       )}
       <label className="field-label" htmlFor="ai-media-prompt">Prompt</label>
@@ -225,10 +289,10 @@ export function AiMediaStudio({ onAttach }: Props) {
         onChange={(event) => setPrompt(event.target.value)}
         maxLength={2000}
         rows={4}
-        placeholder={task === "visual-enhancement" ? "Optional: describe the enhancement you want." : "Describe the image, motion, music, or sound you want…"}
+        placeholder={task === "visual-enhancement" ? "Optional: describe the enhancement you want." : isImageEdit ? "Describe the change, for example: make it a snowy evening and keep everything else the same." : "Describe the image, motion, music, or sound you want…"}
       />
       <div className="ai-media-options">
-        {!isAudio && (
+        {!isAudio && !isImageEdit && (
           <label>Aspect ratio
             <select value={aspectRatio} onChange={(event) => setAspectRatio(event.target.value as typeof aspectRatio)}>
               <option value="16:9">Landscape · 16:9</option><option value="9:16">Portrait · 9:16</option><option value="1:1">Square · 1:1</option>
@@ -243,8 +307,8 @@ export function AiMediaStudio({ onAttach }: Props) {
       </div>
       <div className="ai-media-provider-status" aria-live="polite">
         {providers.map((provider) => (
-          <span className={provider.tasks.includes(task) ? "available" : ""} key={provider.id}>
-            {provider.name}{provider.tasks.includes(task) ? " · configured" : ""}
+          <span className={provider.tasks.includes(requestTask) ? "available" : ""} key={provider.id}>
+            {provider.name}{provider.tasks.includes(requestTask) ? " · configured" : ""}
           </span>
         ))}
         {providers.length === 0 && !error && <span>Checking provider configuration…</span>}

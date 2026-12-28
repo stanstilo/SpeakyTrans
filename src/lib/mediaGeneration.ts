@@ -13,7 +13,7 @@ export const AI_MEDIA_TASKS = [
 
 export type AiMediaTask = (typeof AI_MEDIA_TASKS)[number];
 export type AiMediaProvider = {
-  id: "cloudflare" | "replicate" | "fal" | "python";
+  id: "cloudflare" | "elevenlabs" | "replicate" | "fal" | "python";
   name: string;
   tasks: string[];
 };

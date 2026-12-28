@@ -37,7 +37,7 @@ type Props = {
   onColorGradeChange: (value: VideoColorGrade) => void;
   onColorGradeEditStart: () => void;
   editorAgentContext: EditorAgentContext;
-  editorAgentDisabled: boolean;
+  editorAgentDisabledReason: string;
   onApplyEditorAgentActions: (actions: EditorAgentAction[]) => void;
   transcriptText: string;
   videoTransform: VideoTransform;
@@ -168,7 +168,7 @@ export function EditorPanel(props: Props) {
     onAddTextOverlay, onAddImageOverlay, onUpdateOverlay, onDeleteOverlay, onOverlayEditStart, onAttachAiMedia,
     videoTransform, onVideoTransformChange, onTransformEditStart,
     colorGrade, videoRef, onColorGradeChange, onColorGradeEditStart,
-    editorAgentContext, editorAgentDisabled, onApplyEditorAgentActions,
+    editorAgentContext, editorAgentDisabledReason, onApplyEditorAgentActions,
     transcriptText,
   } = props;
   const voiceoverFileRef = useRef<HTMLInputElement>(null);
@@ -932,7 +932,7 @@ export function EditorPanel(props: Props) {
       </div>
 
       <div className="editor-tab-content" id="editor-panel-ai-edit" role="tabpanel" aria-labelledby="editor-tab-ai-edit" tabIndex={0} hidden={activeTab !== "ai-edit"}>
-        <EditorAgent context={editorAgentContext} disabled={editorAgentDisabled} onApply={onApplyEditorAgentActions} />
+        <EditorAgent context={editorAgentContext} disabledReason={editorAgentDisabledReason} onApply={onApplyEditorAgentActions} />
       </div>
 
       <div className="editor-tab-content" id="editor-panel-ai-insights" role="tabpanel" aria-labelledby="editor-tab-ai-insights" tabIndex={0} hidden={activeTab !== "ai-insights"}>
