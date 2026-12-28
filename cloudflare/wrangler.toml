@@ -5,7 +5,22 @@ workers_dev = true
 
 [vars]
 ALLOWED_ORIGINS = "http://localhost:5173,  https://speakytrans-media.speakytrans-sub.workers.dev"
+CLOUDFLARE_AI_MEDIA_MODELS = '{"text-to-image":"@cf/black-forest-labs/flux-1-schnell","scene-generation":"@cf/black-forest-labs/flux-1-schnell"}'
+CLOUDFLARE_AI_MEDIA_FIELDS = '{"text-to-image":{"width":null,"height":null,"aspectRatio":null,"duration":null},"scene-generation":{"width":null,"height":null,"aspectRatio":null,"duration":null}}'
+# Used only once the matching REPLICATE_API_TOKEN or FAL_KEY secret is set.
+REPLICATE_MEDIA_MODELS = '{"text-to-video":"bytedance/seedance-1-pro-fast","image-to-video":"bytedance/seedance-1-pro-fast","b-roll-generation":"bytedance/seedance-1-pro-fast","music-generation":"stability-ai/stable-audio-2.5","sound-effects":"stability-ai/stable-audio-2.5"}'
+REPLICATE_MEDIA_FIELDS = '{"text-to-video":{"width":null,"height":null,"duration":{"min":2},"extra":{"resolution":"720p"}},"image-to-video":{"width":null,"height":null,"duration":{"min":2},"extra":{"resolution":"720p"}},"b-roll-generation":{"width":null,"height":null,"duration":{"min":2},"extra":{"resolution":"720p"}},"music-generation":{"width":null,"height":null,"aspectRatio":null},"sound-effects":{"width":null,"height":null,"aspectRatio":null}}'
+FAL_MEDIA_MODELS = '{"text-to-video":"fal-ai/bytedance/seedance/v1/pro/fast/text-to-video","image-to-video":"fal-ai/bytedance/seedance/v1/pro/fast/image-to-video","b-roll-generation":"fal-ai/bytedance/seedance/v1/pro/fast/text-to-video","music-generation":"fal-ai/stable-audio-25/text-to-audio","sound-effects":"fal-ai/elevenlabs/sound-effects/v2"}'
+FAL_MEDIA_FIELDS = '{"text-to-video":{"width":null,"height":null,"duration":{"type":"string","min":2},"extra":{"resolution":"720p"}},"image-to-video":{"width":null,"height":null,"duration":{"type":"string","min":2},"extra":{"resolution":"720p"}},"b-roll-generation":{"width":null,"height":null,"duration":{"type":"string","min":2},"extra":{"resolution":"720p"}},"music-generation":{"width":null,"height":null,"aspectRatio":null,"duration":"seconds_total"},"sound-effects":{"width":null,"height":null,"aspectRatio":null,"prompt":"text","duration":"duration_seconds"}}'
+EDITOR_AGENT_MODEL = "@cf/meta/llama-3.1-8b-instruct"
 
 [[r2_buckets]]
 binding = "MEDIA_BUCKET"
 bucket_name = "speakytrans-media"
+
+[ai]
+binding = "AI"
+remote = true
+
+[triggers]
+crons = ["0 * * * *"]

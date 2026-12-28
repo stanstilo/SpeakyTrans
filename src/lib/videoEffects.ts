@@ -5,6 +5,7 @@ export const VIDEO_EFFECT_CATEGORIES = [
   "Retro & Stylistic",
   "Blur & Lens",
   "Motion & Camera",
+  "Distortion & Motion",
   "AI & Background",
 ] as const;
 
@@ -39,6 +40,13 @@ export const VIDEO_EFFECTS: {
   { id: "zoom", name: "Zoom", category: "Motion & Camera", description: "Magnify the image slightly." },
   { id: "camera-shake", name: "Handheld Shake", category: "Motion & Camera", description: "Add a subtle moving camera shake." },
   { id: "remove-background", name: "Remove Background", category: "AI & Background", description: "Cut out the foreground with an on-device AI model." },
+  { id: "sharpen", name: "Sharpen", category: "Color & Lighting", description: "Increase edge clarity in the image." },
+  { id: "motion-blur", name: "Motion Blur", category: "Distortion & Motion", description: "Add a short directional blur to moving footage." },
+  { id: "chromatic-aberration", name: "Chromatic Aberration", category: "Distortion & Motion", description: "Separate red and blue channels for a lens-fringe look." },
+  { id: "fisheye", name: "Fisheye", category: "Distortion & Motion", description: "Bend the frame outward for a wide-angle lens look." },
+  { id: "ripple", name: "Ripple", category: "Distortion & Motion", description: "Add animated ripples across the frame." },
+  { id: "wave-distortion", name: "Wave Distortion", category: "Distortion & Motion", description: "Bend the frame with a moving wave." },
+  { id: "stop-motion", name: "Stop Motion", category: "Distortion & Motion", description: "Render the picture at a choppy 8 fps cadence." },
 ];
 
 const effectFilters: Partial<Record<VideoEffectId, string>> = {
@@ -91,6 +99,75 @@ export function getVideoOverlayEffects(effects: VideoEffectId[]): VideoEffectId[
 
 export function hasVideoEffect(effects: VideoEffectId[], effect: VideoEffectId): boolean {
   return effects.includes(effect);
+}
+
+export function hasCanvasVideoEffects(effects: VideoEffectId[]): boolean {
+  return effects.some((effect) => [
+    "sharpen", "motion-blur", "chromatic-aberration", "fisheye", "ripple", "wave-distortion",
+  ].includes(effect));
+}
+
+export function applyVideoPixelEffects(
+  context: CanvasRenderingContext2D,
+  canvas: HTMLCanvasElement,
+  effects: VideoEffectId[],
+  time: number,
+) {
+  if (!hasCanvasVideoEffects(effects)) return;
+  const image = context.getImageData(0, 0, canvas.width, canvas.height);
+  const pixels = image.data;
+  const width = canvas.width;
+  const height = canvas.height;
+  const source = new Uint8ClampedArray(pixels);
+  const sample = (x: number, y: number, channel: number) => {
+    const safeX = Math.max(0, Math.min(width - 1, x));
+    const safeY = Math.max(0, Math.min(height - 1, y));
+    return source[(safeY * width + safeX) * 4 + channel];
+  };
+  const centerX = width / 2;
+  const centerY = height / 2;
+  const radius = Math.max(1, Math.min(centerX, centerY));
+  const fisheye = effects.includes("fisheye");
+  const ripple = effects.includes("ripple");
+  const wave = effects.includes("wave-distortion");
+  const motionBlur = effects.includes("motion-blur");
+  const chromatic = effects.includes("chromatic-aberration");
+  const sharpen = effects.includes("sharpen");
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      let sourceX = x;
+      let sourceY = y;
+      if (fisheye) {
+        const dx = (x - centerX) / centerX;
+        const dy = (y - centerY) / centerY;
+        const radial = dx * dx + dy * dy;
+        const scale = 1 + radial * 0.16;
+        sourceX = Math.round(centerX + dx * scale * centerX);
+        sourceY = Math.round(centerY + dy * scale * centerY);
+      }
+      if (ripple) sourceY += Math.round(Math.sin(sourceX / Math.max(1, width) * Math.PI * 18 + time * 5) * 3);
+      if (wave) sourceX += Math.round(Math.sin(sourceY / Math.max(1, height) * Math.PI * 8 + time * 2) * 5);
+      const distance = Math.hypot(sourceX - centerX, sourceY - centerY) / radius;
+      const edgeMix = Math.min(1, distance * 1.4);
+      const target = (y * width + x) * 4;
+      for (let channel = 0; channel < 3; channel += 1) {
+        let value: number;
+        if (chromatic && channel === 0) value = sample(sourceX + 2 * edgeMix, sourceY, channel);
+        else if (chromatic && channel === 2) value = sample(sourceX - 2 * edgeMix, sourceY, channel);
+        else value = sample(sourceX, sourceY, channel);
+        if (motionBlur) {
+          value = (value + sample(sourceX - 3, sourceY, channel) + sample(sourceX + 3, sourceY, channel)) / 3;
+        }
+        if (sharpen) {
+          const neighbors = sample(sourceX - 1, sourceY, channel) + sample(sourceX + 1, sourceY, channel)
+            + sample(sourceX, sourceY - 1, channel) + sample(sourceX, sourceY + 1, channel);
+          value = value * 1.65 - neighbors * 0.1625;
+        }
+        pixels[target + channel] = Math.max(0, Math.min(255, value));
+      }
+    }
+  }
+  context.putImageData(image, 0, 0);
 }
 
 export function createVideoEffectPatterns(context: CanvasRenderingContext2D) {

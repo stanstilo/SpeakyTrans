@@ -1,7 +1,8 @@
 import { handleVoiceApi } from "./voiceApi";
+import { cleanExpiredMediaAssets, handleMediaApi, type MediaEnv } from "./mediaApi";
+import { handleEditorAgent, handleTranscriptAnalysis } from "./editorAgent";
 
-interface Env {
-  MEDIA_BUCKET: R2Bucket;
+interface Env extends MediaEnv {
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
@@ -15,6 +16,17 @@ interface Env {
   VOICE_SEPARATION_SERVICE_TOKEN?: string;
   VOICE_AZURE_COST_PER_MILLION_CHARS?: string;
   VOICE_ELEVENLABS_COST_PER_MILLION_CHARS?: string;
+  CLOUDFLARE_AI_MEDIA_MODELS?: string;
+  CLOUDFLARE_AI_MEDIA_FIELDS?: string;
+  EDITOR_AGENT_MODEL?: string;
+  REPLICATE_API_TOKEN?: string;
+  REPLICATE_MEDIA_MODELS?: string;
+  REPLICATE_MEDIA_FIELDS?: string;
+  FAL_KEY?: string;
+  FAL_MEDIA_MODELS?: string;
+  FAL_MEDIA_FIELDS?: string;
+  PYTHON_MEDIA_API_URL?: string;
+  PYTHON_MEDIA_API_TOKEN?: string;
 }
 
 type VideoShare = {
@@ -562,6 +574,24 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     return handleVoiceApi(request, env, user);
   }
 
+  if (url.pathname.startsWith("/api/v1/media/")) {
+    const user = await getAuthenticatedUser(request, env);
+    if (!user) return jsonResponse({ error: "A valid Supabase session is required." }, 401);
+    return handleMediaApi(request, env, user);
+  }
+
+  if (url.pathname === "/api/v1/editor/agent") {
+    const user = await getAuthenticatedUser(request, env);
+    if (!user) return jsonResponse({ error: "A valid Supabase session is required." }, 401);
+    return handleEditorAgent(request, env);
+  }
+
+  if (url.pathname === "/api/v1/editor/transcript-analysis") {
+    const user = await getAuthenticatedUser(request, env);
+    if (!user) return jsonResponse({ error: "A valid Supabase session is required." }, 401);
+    return handleTranscriptAnalysis(request, env);
+  }
+
   const shareMatch = /^\/api\/shares\/([0-9a-f-]{36})(?:\/(video\/multipart|video\/part|video\/complete|video\/abort|thumbnail|assets))?$/.exec(url.pathname);
   if (!shareMatch) return jsonResponse({ error: "Not found." }, 404);
 
@@ -606,5 +636,10 @@ export default {
         env,
       );
     }
+  },
+  async scheduled(_controller: ScheduledController, env: Env, context: ExecutionContext) {
+    context.waitUntil(cleanExpiredMediaAssets(env).catch((error: unknown) => {
+      console.error("AI media cleanup failed:", error);
+    }));
   },
 } satisfies ExportedHandler<Env>;

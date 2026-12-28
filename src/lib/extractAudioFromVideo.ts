@@ -146,7 +146,7 @@ export async function extractAudioFromVideo(sourceUrl: string): Promise<Blob> {
     return await extractedAudio;
   } catch (error) {
     if (error instanceof Error && error.name === "NotAllowedError") {
-      throw new Error("The browser blocked video playback. Click Extract video audio and try again.");
+      throw new Error("The browser blocked video playback. Click Extract video audio or Transcribe video and try again.");
     }
     throw error;
   } finally {

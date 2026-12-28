@@ -10,7 +10,7 @@ import {
   clamp, createId, findCaptionAt, formatTimecode, FRAME_STEP, MIN_CAPTION_DURATION, MIN_SEGMENT_DURATION,
   MIN_VOICE_CLIP_DURATION, outputDuration, parseTimecode, pickRulerStep, snapTime, sortCaptions,
 } from "../lib/timeline";
-import type { Caption, VideoSegment, VideoTransition, VideoTransitionId, VoiceoverClip, VoiceoverTrack } from "../types";
+import type { AudioTimelineTrack, Caption, VideoSegment, VideoTransition, VideoTransitionId, VisualOverlay, VoiceoverClip, VoiceoverTrack } from "../types";
 import {
   TRANSITION_DEFAULT_DURATION, TRANSITION_MAX_DURATION, TRANSITION_MIN_DURATION,
   getTransitionDurationForJoin, VIDEO_TRANSITIONS, type VideoTransitionCategory,
@@ -19,7 +19,9 @@ import {
 export type TimelineSelection =
   | { kind: "caption"; id: number }
   | { kind: "video"; id: string }
+  | { kind: "overlay"; id: string }
   | { kind: "voice"; id: string }
+  | { kind: "audio"; id: string; trackId: string }
   | null;
 
 type Props = {
@@ -36,7 +38,9 @@ type Props = {
   hasVideo: boolean;
   segments: VideoSegment[];
   transitions: VideoTransition[];
+  overlays: VisualOverlay[];
   voiceoverTrack: VoiceoverTrack | null;
+  audioTracks: AudioTimelineTrack[];
   selection: TimelineSelection;
   focusCaptionId: number | null;
   shortcutsEnabled: boolean;
@@ -54,11 +58,15 @@ type Props = {
   onSegmentsChange: (segments: VideoSegment[]) => void;
   onTransitionsChange: (transitions: VideoTransition[]) => void;
   onVoiceClipsChange: (clips: VoiceoverClip[]) => void;
+  onAudioClipsChange: (trackId: string, clips: VoiceoverClip[]) => void;
   onVoiceVolumeChange: (volume: number) => void;
   onCaptionChange: (id: number, text: string) => void;
   onCaptionTimingChange: (id: number, start: number, end: number) => void;
   onSplitCaption: (id: number, at: number) => void;
   onDeleteCaption: (id: number) => void;
+  onOverlayTimingChange: (id: string, start: number, end: number) => void;
+  onOverlayDelete: (id: string) => void;
+  onAssetDrop: (files: File[], time: number) => void;
 };
 
 type EdgeMode = "move" | "start" | "end";
@@ -69,6 +77,8 @@ type DragState =
   | { type: "scrub"; pointerId: number }
   | (DragBase & { type: "caption"; id: number; mode: EdgeMode; start: number; end: number })
   | (DragBase & { type: "segment"; id: string; edge: "start" | "end"; start: number; end: number })
+  | (DragBase & { type: "overlay"; id: string; mode: EdgeMode; start: number; end: number })
+  | (DragBase & { type: "audio"; id: string; trackId: string; mode: EdgeMode; clip: VoiceoverClip })
   | (DragBase & { type: "voice"; id: string; mode: EdgeMode; clip: VoiceoverClip });
 
 const SNAP_PIXELS = 8;
@@ -185,10 +195,13 @@ function TimecodeField({ label, value, disabled, onCommit }: TimecodeFieldProps)
 export function CaptionTimeline(props: Props) {
   const {
     videoRef, mediaUrl, captions, interimCaption, currentTime, durationSeconds, isCaptureActive, canPlayback, isPlaying,
-    isCaptureRecording, hasVideo, segments, transitions,
+    isCaptureRecording, hasVideo, segments, transitions, overlays,
     voiceoverTrack, selection, focusCaptionId, shortcutsEnabled, canUndo, canRedo, onUndo, onRedo, onCheckpoint,
+    audioTracks,
     onNotify, onSelectionChange, onAddCaption, onSeek, onTogglePlayback, onSegmentsChange, onTransitionsChange, onVoiceClipsChange,
     onVoiceVolumeChange, onCaptionChange, onCaptionTimingChange, onSplitCaption, onDeleteCaption,
+    onAssetDrop, onOverlayTimingChange, onOverlayDelete,
+    onAudioClipsChange,
   } = props;
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -200,7 +213,7 @@ export function CaptionTimeline(props: Props) {
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showTransitionPicker, setShowTransitionPicker] = useState(false);
-  const [transitionCategory, setTransitionCategory] = useState<VideoTransitionCategory | "All">("All");
+  const [transitionCategory, setTransitionCategory] = useState<VideoTransitionCategory | "All">("Essential");
   const [selectedJoin, setSelectedJoin] = useState<TransitionJoin | null>(null);
   const [videoFrames, setVideoFrames] = useState<VideoFrame[]>([]);
   const liveElapsedRef = useRef(currentTime);
@@ -325,7 +338,11 @@ export function CaptionTimeline(props: Props) {
   const voiceClips = voiceoverTrack?.clips ?? [];
   const maxCaptionEnd = captions.reduce((latest, item) => Math.max(latest, item.end), 0);
   const voiceEnd = voiceClips.reduce((latest, clip) => Math.max(latest, clip.start + clip.duration), 0);
-  const contentEnd = Math.max(durationSeconds, maxCaptionEnd, voiceEnd, currentTime, 5);
+  const additionalAudioEnd = audioTracks.reduce((latest, track) => Math.max(
+    latest, ...track.clips.map((clip) => clip.start + clip.duration), 0,
+  ), 0);
+  const overlayEnd = overlays.reduce((latest, overlay) => Math.max(latest, overlay.end), 0);
+  const contentEnd = Math.max(durationSeconds, maxCaptionEnd, voiceEnd, additionalAudioEnd, overlayEnd, currentTime, 5);
   const timelineDuration = contentEnd + Math.max(1, contentEnd * 0.04);
   const basePixelsPerSecond = Math.max(viewportWidth / timelineDuration, MIN_PIXELS_PER_SECOND);
   const contentWidth = Math.max(viewportWidth, timelineDuration * basePixelsPerSecond * zoom);
@@ -415,6 +432,12 @@ export function CaptionTimeline(props: Props) {
     voiceClips.forEach((item) => {
       if (`voice:${item.id}` !== excludeKey) points.push(item.start, item.start + item.duration);
     });
+    audioTracks.forEach((track) => track.clips.forEach((item) => {
+      if (`audio:${track.id}:${item.id}` !== excludeKey) points.push(item.start, item.start + item.duration);
+    }));
+    overlays.forEach((item) => {
+      if (`overlay:${item.id}` !== excludeKey) points.push(item.start, item.end);
+    });
     return points;
   }
 
@@ -503,6 +526,40 @@ export function CaptionTimeline(props: Props) {
       return;
     }
 
+    if (drag.type === "overlay") {
+      const length = drag.end - drag.start;
+      const start = drag.mode === "move"
+        ? clamp(snapMovingRange(drag.start + delta, length, snap), 0, Math.max(0, durationSeconds - length))
+        : drag.mode === "start"
+          ? clamp(snap(drag.start + delta), 0, drag.end - 0.1)
+          : drag.start;
+      const end = drag.mode === "end"
+        ? clamp(snap(drag.end + delta), drag.start + 0.1, durationSeconds)
+        : drag.mode === "move" ? start + length : drag.end;
+      onOverlayTimingChange(drag.id, start, end);
+      return;
+    }
+
+    if (drag.type === "audio") {
+      const track = audioTracks.find((item) => item.id === drag.trackId);
+      if (!track) return;
+      const clipEnd = drag.clip.start + drag.clip.duration;
+      const sourceDuration = track.sourceDuration;
+      let updated: VoiceoverClip;
+      if (drag.mode === "move") {
+        const start = clamp(snapMovingRange(drag.clip.start + delta, drag.clip.duration, snap), 0, Math.max(0, contentEnd - drag.clip.duration));
+        updated = { ...drag.clip, start };
+      } else if (drag.mode === "start") {
+        const start = clamp(snap(drag.clip.start + delta), Math.max(0, drag.clip.start - drag.clip.offset), clipEnd - MIN_VOICE_CLIP_DURATION);
+        updated = { ...drag.clip, start, offset: drag.clip.offset + start - drag.clip.start, duration: clipEnd - start };
+      } else {
+        const end = clamp(snap(clipEnd + delta), drag.clip.start + MIN_VOICE_CLIP_DURATION, Math.min(contentEnd, drag.clip.start + sourceDuration - drag.clip.offset));
+        updated = { ...drag.clip, duration: end - drag.clip.start };
+      }
+      onAudioClipsChange(track.id, track.clips.map((clip) => clip.id === updated.id ? updated : clip));
+      return;
+    }
+
     const { clip } = drag;
     const clipEnd = clip.start + clip.duration;
     let next: VoiceoverClip;
@@ -538,6 +595,10 @@ export function CaptionTimeline(props: Props) {
   function splitAtPlayhead() {
     if (isCaptureActive) return;
     const time = currentTime;
+    if (selection?.kind === "overlay") {
+      onNotify("Select a video, voiceover, or caption clip to split.");
+      return;
+    }
     if (selection?.kind === "caption") {
       const captionToSplit = captions.find((item) => item.id === selection.id);
       if (captionToSplit && time > captionToSplit.start + 0.05 && time < captionToSplit.end - 0.05) onSplitCaption(captionToSplit.id, time);
@@ -553,6 +614,23 @@ export function CaptionTimeline(props: Props) {
       onCheckpoint();
       const firstDuration = time - clip.start;
       onVoiceClipsChange(voiceClips.flatMap((item) => (item.id === clip.id
+        ? [
+            { ...item, duration: firstDuration },
+            { id: createId(), start: time, offset: item.offset + firstDuration, duration: item.duration - firstDuration },
+          ]
+        : [item])));
+      return;
+    }
+    if (selection?.kind === "audio") {
+      const track = audioTracks.find((item) => item.id === selection.trackId);
+      const clip = track?.clips.find((item) => item.id === selection.id);
+      if (!track || !clip || time <= clip.start + MIN_VOICE_CLIP_DURATION || time >= clip.start + clip.duration - MIN_VOICE_CLIP_DURATION) {
+        onNotify("Move the playhead inside the selected audio clip to split it.");
+        return;
+      }
+      onCheckpoint();
+      const firstDuration = time - clip.start;
+      onAudioClipsChange(track.id, track.clips.flatMap((item) => (item.id === clip.id
         ? [
             { ...item, duration: firstDuration },
             { id: createId(), start: time, offset: item.offset + firstDuration, duration: item.duration - firstDuration },
@@ -592,6 +670,16 @@ export function CaptionTimeline(props: Props) {
       }
       onCheckpoint();
       onSegmentsChange(segments.filter((item) => item.id !== selection.id));
+      onSelectionChange(null);
+    } else if (selection.kind === "overlay") {
+      onOverlayDelete(selection.id);
+      onSelectionChange(null);
+    } else if (selection.kind === "audio") {
+      const track = audioTracks.find((item) => item.id === selection.trackId);
+      if (track) {
+        onCheckpoint();
+        onAudioClipsChange(track.id, track.clips.filter((item) => item.id !== selection.id));
+      }
       onSelectionChange(null);
     } else {
       onCheckpoint();
@@ -633,6 +721,14 @@ export function CaptionTimeline(props: Props) {
     const from = segments.find((item) => item.id === join.fromSegmentId);
     const to = segments.find((item) => item.id === join.toSegmentId);
     if (!from || !to) return;
+    const otherTransitionStyles = new Set(transitions
+      .filter((item) => item.fromSegmentId !== join.fromSegmentId || item.toSegmentId !== join.toSegmentId)
+      .map((item) => item.type)
+      .filter((item) => item !== "hard-cut" && item !== "match-cut"));
+    if (type !== "hard-cut" && type !== "match-cut" && !otherTransitionStyles.has(type) && otherTransitionStyles.size >= 2) {
+      onNotify("Keep transitions restrained by using no more than two styles in one video.");
+      return;
+    }
     const maxDuration = Math.min(TRANSITION_MAX_DURATION, (from.end - from.start) / 2, (to.end - to.start) / 2);
     if (type !== "hard-cut" && type !== "match-cut" && maxDuration < TRANSITION_MIN_DURATION) {
       onNotify("These clips are too short for a transition. Extend them to at least 0.4 seconds each.");
@@ -863,7 +959,9 @@ export function CaptionTimeline(props: Props) {
           <span className="tl-label"><Film size={12} /></span>
           {transitionPairs.length > 0 && <span className="tl-label transition-lane-label">FX</span>}
           <span className="tl-label">CC</span>
+          {overlays.length > 0 && <span className="tl-label overlay-lane-label">IMG</span>}
           {voiceoverTrack && <span className="tl-label voice"><AudioLines size={12} /></span>}
+          {audioTracks.map((track) => <span className={`tl-label audio-${track.kind}-label`} key={track.id}>{track.kind === "music" ? "MUS" : "SFX"}</span>)}
         </div>
         <div className="tl-scroll" ref={scrollRef} title="Scroll over the timeline to zoom; use the slider or +/− controls.">
           <div
@@ -875,6 +973,19 @@ export function CaptionTimeline(props: Props) {
             onPointerUp={handlePointerEnd}
             onPointerCancel={handlePointerEnd}
             onLostPointerCapture={handlePointerEnd}
+            onDragOver={(event) => {
+              if (Array.from(event.dataTransfer.types).includes("Files")) {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "copy";
+              }
+            }}
+            onDrop={(event) => {
+              const files = Array.from(event.dataTransfer.files);
+              if (!files.length) return;
+              event.preventDefault();
+              event.stopPropagation();
+              onAssetDrop(files, timeFromClientX(event.clientX));
+            }}
           >
             <div className="tl-ruler" aria-hidden="true">
               {rulerTicks.map((time) => (
@@ -1030,6 +1141,35 @@ export function CaptionTimeline(props: Props) {
               )}
             </div>
 
+            {overlays.length > 0 && (
+              <div className="tl-lane tl-overlay-lane" role="group" aria-label={`Visual overlays track, ${overlays.length} items`}>
+                {overlays.map((overlay) => (
+                  <button
+                    type="button"
+                    key={overlay.id}
+                    className={`tl-clip overlay-clip${selection?.kind === "overlay" && selection.id === overlay.id ? " selected" : ""}`}
+                    aria-pressed={selection?.kind === "overlay" && selection.id === overlay.id}
+                    style={{ left: percent(overlay.start), width: percent(overlay.end - overlay.start) }}
+                    onPointerDown={(event) => {
+                      if (isCaptureActive || event.button !== 0) return;
+                      onSelectionChange({ kind: "overlay", id: overlay.id });
+                      beginDrag(event, {
+                        type: "overlay", pointerId: event.pointerId, startX: event.clientX, moved: false,
+                        id: overlay.id, mode: edgeFromEvent(event), start: overlay.start, end: overlay.end,
+                        bounds: [0, durationSeconds], snaps: collectSnapPoints(`overlay:${overlay.id}`),
+                      });
+                    }}
+                    aria-label={`${overlay.kind === "image" ? "Image" : "Text"} overlay, ${formatTimecode(overlay.start)} to ${formatTimecode(overlay.end)}. Drag to move or trim.`}
+                    title={`${overlay.name || overlay.text || "Overlay"} · drag to move, drag edges to trim`}
+                  >
+                    <i className="tl-handle left" data-edge="start" aria-hidden="true" />
+                    <strong>{overlay.kind === "image" ? overlay.name || "Image" : overlay.text || "Text overlay"}</strong>
+                    <i className="tl-handle right" data-edge="end" aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+            )}
+
             {voiceoverTrack && (
               <div className="tl-lane tl-voice-lane" role="group" aria-label="Voiceover track">
                 {voiceClips.length === 0 && <div className="tl-empty">All voiceover clips were removed. Undo or record a new take.</div>}
@@ -1060,6 +1200,35 @@ export function CaptionTimeline(props: Props) {
                 ))}
               </div>
             )}
+
+            {audioTracks.map((track) => (
+              <div className={`tl-lane tl-voice-lane tl-${track.kind}-lane`} role="group" aria-label={`${track.kind === "music" ? "Background music" : "Sound effects"} track`} key={track.id}>
+                {track.clips.map((clip) => (
+                  <button
+                    type="button"
+                    key={clip.id}
+                    className={`tl-clip voiceover-clip${selection?.kind === "audio" && selection.trackId === track.id && selection.id === clip.id ? " selected" : ""}`}
+                    aria-pressed={selection?.kind === "audio" && selection.trackId === track.id && selection.id === clip.id}
+                    style={{ left: percent(clip.start), width: percent(clip.duration) }}
+                    onPointerDown={(event) => {
+                      if (isCaptureActive || event.button !== 0) return;
+                      onSelectionChange({ kind: "audio", id: clip.id, trackId: track.id });
+                      beginDrag(event, {
+                        type: "audio", pointerId: event.pointerId, startX: event.clientX, moved: false,
+                        id: clip.id, trackId: track.id, mode: edgeFromEvent(event), clip,
+                        bounds: [0, contentEnd], snaps: collectSnapPoints(`audio:${track.id}:${clip.id}`),
+                      });
+                    }}
+                    aria-label={`${track.kind === "music" ? "Music" : "Sound effect"} clip at ${formatTimecode(clip.start)}, ${clip.duration.toFixed(1)} seconds. Drag to move, drag edges to trim.`}
+                    title={`${track.name} · ${formatTimecode(clip.start)} · drag to move or trim`}
+                  >
+                    <i className="tl-handle left" data-edge="start" aria-hidden="true" />
+                    <strong>{track.name}</strong>
+                    <i className="tl-handle right" data-edge="end" aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+            ))}
 
             <div
               className="playhead"

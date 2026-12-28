@@ -11,3 +11,12 @@ VOICE_SEPARATION_SERVICE_TOKEN=replace-with-a-random-32-byte-secret
 # Optional price estimates in USD per million characters; leave blank until verified against your plan.
 VOICE_AZURE_COST_PER_MILLION_CHARS=
 VOICE_ELEVENLABS_COST_PER_MILLION_CHARS=
+# Configure task-to-model maps in local .dev.vars. Model IDs vary by provider and task.
+CLOUDFLARE_AI_MEDIA_MODELS={"text-to-image":"@cf/black-forest-labs/flux-1-schnell","scene-generation":"@cf/black-forest-labs/flux-1-schnell"}
+CLOUDFLARE_AI_MEDIA_FIELDS={"text-to-image":{"width":null,"height":null,"aspectRatio":null,"duration":null},"scene-generation":{"width":null,"height":null,"aspectRatio":null,"duration":null}}
+EDITOR_AGENT_MODEL=@cf/meta/llama-3.1-8b-instruct
+# Replicate and fal.ai models are set in wrangler.toml; only the keys belong here.
+REPLICATE_API_TOKEN=
+FAL_KEY=
+PYTHON_MEDIA_API_URL=
+PYTHON_MEDIA_API_TOKEN=

@@ -36,11 +36,91 @@ export type CaptionCustomization = {
   revealAnimation: CaptionRevealAnimation;
 };
 export type VideoFilter = "none" | "warm" | "mono" | "cool";
+export type VideoAspectRatio = "auto" | "9:16" | "16:9" | "1:1" | "4:5";
+export type VideoMotionKeyframe = {
+  zoom: number;
+  panX: number;
+  panY: number;
+  rotateX: number;
+  rotateY: number;
+  rotateZ: number;
+};
+export type VideoTransform = {
+  aspectRatio: VideoAspectRatio;
+  speed: number;
+  cropZoom: number;
+  cropX: number;
+  cropY: number;
+  stabilization: boolean;
+  motionStart: VideoMotionKeyframe;
+  motionEnd: VideoMotionKeyframe;
+};
+export type ColorWheelAdjustment = {
+  red: number;
+  green: number;
+  blue: number;
+};
+export type VideoColorGrade = {
+  brightness: number;
+  exposure: number;
+  contrast: number;
+  saturation: number;
+  temperature: number;
+  tint: number;
+  shadows: ColorWheelAdjustment;
+  midtones: ColorWheelAdjustment;
+  highlights: ColorWheelAdjustment;
+  redCurve: number;
+  greenCurve: number;
+  blueCurve: number;
+  hueCurve: number;
+  saturationCurve: number;
+  qualifierEnabled: boolean;
+  qualifierHue: number;
+  qualifierWidth: number;
+  qualifierSaturation: number;
+  lutCube: string;
+  backgroundImage: File | null;
+};
+export const DEFAULT_VIDEO_COLOR_GRADE: VideoColorGrade = {
+  brightness: 100,
+  exposure: 0,
+  contrast: 100,
+  saturation: 100,
+  temperature: 0,
+  tint: 0,
+  shadows: { red: 0, green: 0, blue: 0 },
+  midtones: { red: 0, green: 0, blue: 0 },
+  highlights: { red: 0, green: 0, blue: 0 },
+  redCurve: 0,
+  greenCurve: 0,
+  blueCurve: 0,
+  hueCurve: 0,
+  saturationCurve: 0,
+  qualifierEnabled: false,
+  qualifierHue: 180,
+  qualifierWidth: 60,
+  qualifierSaturation: 0,
+  lutCube: "",
+  backgroundImage: null,
+};
+export const DEFAULT_VIDEO_TRANSFORM: VideoTransform = {
+  aspectRatio: "auto",
+  speed: 1,
+  cropZoom: 1,
+  cropX: 0,
+  cropY: 0,
+  stabilization: false,
+  motionStart: { zoom: 1, panX: 0, panY: 0, rotateX: 0, rotateY: 0, rotateZ: 0 },
+  motionEnd: { zoom: 1, panX: 0, panY: 0, rotateX: 0, rotateY: 0, rotateZ: 0 },
+};
 export type VideoEffectId =
   | "brightness" | "contrast" | "exposure" | "saturation" | "black-white" | "sepia"
   | "vignette" | "glow" | "invert" | "vhs" | "film-grain" | "glitch" | "halftone"
   | "cartoon" | "thermal" | "night-vision" | "crt-scanlines" | "soft-blur"
-  | "mirror" | "flip-vertical" | "zoom" | "camera-shake" | "remove-background";
+  | "mirror" | "flip-vertical" | "zoom" | "camera-shake" | "remove-background"
+  | "sharpen" | "motion-blur" | "chromatic-aberration" | "fisheye"
+  | "ripple" | "wave-distortion" | "stop-motion";
 
 export type RecordedVideo = {
   id: string;
@@ -82,6 +162,27 @@ export type VideoTransition = {
   audioMode?: "j-cut" | "l-cut";
 };
 
+export type VisualTextStyle = "standard" | "title" | "lower-third";
+export type VisualTextAnimation = "none" | "fade" | "slide-up" | "pop" | "typewriter";
+
+export type VisualOverlay = {
+  id: string;
+  kind: "text" | "image";
+  start: number;
+  end: number;
+  text?: string;
+  asset?: Blob;
+  name?: string;
+  color?: string;
+  fontSize?: number;
+  font?: CaptionFont;
+  style?: VisualTextStyle;
+  animation?: VisualTextAnimation;
+  alignment?: "left" | "center" | "right";
+  positionX?: number;
+  positionY?: number;
+};
+
 /** A piece of the voiceover audio placed on the timeline. `offset` is where the clip begins inside the audio file. */
 export type VoiceoverClip = {
   id: string;
@@ -111,16 +212,29 @@ export type VoiceoverSelection = {
 };
 
 export type PersistedVoiceoverTrack = Omit<VoiceoverTrack, "previewUrl">;
+export type AudioTrackKind = "music" | "effects";
+export type PersistedAudioTrack = PersistedVoiceoverTrack & {
+  kind: AudioTrackKind;
+};
+export type AudioTimelineTrack = VoiceoverTrack & {
+  kind: AudioTrackKind;
+};
 
 export type RecordedVideoEdits = {
   captions: Caption[];
   segments: VideoSegment[];
   transitions?: VideoTransition[];
+  overlays?: VisualOverlay[];
   voiceover: PersistedVoiceoverTrack | null;
+  audioTracks?: PersistedAudioTrack[];
+  audioDucking?: boolean;
+  masterVolume?: number;
   cleanedAudioBlob?: Blob | null;
   captionStyle: CaptionStyle;
   captionCustomization?: CaptionCustomization;
   videoFilter: VideoFilter;
+  videoTransform?: VideoTransform;
+  colorGrade?: VideoColorGrade;
   videoEffects?: VideoEffectId[];
   originalVolume: number;
   videoDisabled?: boolean;

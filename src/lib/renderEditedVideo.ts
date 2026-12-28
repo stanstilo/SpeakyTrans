@@ -1,17 +1,19 @@
-import type { Caption, CaptionCustomization, CaptionStyle, VideoEffectId, VideoFilter, VideoSegment, VideoTransition, VoiceoverTrack } from "../types";
-import { outputSize } from "./screenCapture";
+import { DEFAULT_VIDEO_COLOR_GRADE, type AudioTimelineTrack, type Caption, type CaptionCustomization, type CaptionStyle, type VideoColorGrade, type VideoEffectId, type VideoFilter, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverTrack } from "../types";
 import { findCaptionAt, findVoiceClipAt, outputDuration } from "./timeline";
 import { getSupportedRecordingFormats, type VideoFormat } from "./videoFormats";
-import { drawStyledCaption, getCaptionWordTiming } from "./captionText";
+import { drawStyledCaption, getCaptionFont, getCaptionWordTiming } from "./captionText";
 import { createBackgroundMaskCanvas, drawBackgroundRemovedFrame, segmentVideoFrame } from "./backgroundRemoval";
-import { createVideoEffectPatterns, drawVideoEffectOverlays, getCombinedVideoFilter, hasVideoEffect } from "./videoEffects";
+import { applyVideoColorGrade, getColorGradeFilter } from "./colorGrading";
+import { applyVideoPixelEffects, createVideoEffectPatterns, drawVideoEffectOverlays, getCombinedVideoFilter, hasVideoEffect } from "./videoEffects";
 import { drawVideoTransition, getTransitionDurationForJoin } from "./videoTransitions";
+import { getVideoMotionAtTime, getVideoOutputSize, normalizeVideoTransform } from "./videoTransform";
 
 type RenderEditedVideoOptions = {
   sourceUrl: string;
   /** Kept ranges of the source video, in order. Everything outside them is cut. */
   segments: VideoSegment[];
   transitions?: VideoTransition[];
+  overlays?: VisualOverlay[];
   originalVolume: number;
   videoDisabled?: boolean;
   /** Keep the source's own shape (screen recordings) instead of cropping to 9:16. */
@@ -23,7 +25,12 @@ type RenderEditedVideoOptions = {
   captionCustomization: CaptionCustomization;
   videoFilter: VideoFilter;
   videoEffects?: VideoEffectId[];
+  videoTransform?: VideoTransform;
+  colorGrade?: VideoColorGrade;
   voiceover: VoiceoverTrack | null;
+  audioTracks?: AudioTimelineTrack[];
+  audioDucking?: boolean;
+  masterVolume?: number;
   cleanedAudioBlob?: Blob | null;
   format: VideoFormat;
   onProgress: (progress: number) => void;
@@ -164,6 +171,119 @@ function drawCaption(
   context.restore();
 }
 
+type LoadedImageOverlay = { overlay: VisualOverlay; image: HTMLImageElement; url: string };
+
+function drawVisualOverlays(
+  context: CanvasRenderingContext2D,
+  overlays: VisualOverlay[],
+  images: LoadedImageOverlay[],
+  time: number,
+  width: number,
+  height: number,
+  alpha = 1,
+) {
+  if (alpha <= 0) return;
+  for (const overlay of overlays) {
+    if (time < overlay.start || time >= overlay.end) continue;
+    context.save();
+    context.globalAlpha *= alpha;
+    const style = overlay.style ?? "standard";
+    const positionX = overlay.positionX ?? (overlay.kind === "text" ? style === "lower-third" ? 22 : 50 : 50);
+    const positionY = overlay.positionY ?? (overlay.kind === "text" ? style === "lower-third" ? 78 : style === "title" ? 32 : 20 : 50);
+    const centerX = width * positionX / 100;
+    const centerY = height * positionY / 100;
+    if (overlay.kind === "image") {
+      const loaded = images.find((item) => item.overlay.id === overlay.id);
+      if (loaded?.image.naturalWidth && loaded.image.naturalHeight) {
+        const scale = Math.min(width * 0.62 / loaded.image.naturalWidth, height * 0.42 / loaded.image.naturalHeight);
+        const drawWidth = loaded.image.naturalWidth * scale;
+        const drawHeight = loaded.image.naturalHeight * scale;
+        context.drawImage(loaded.image, centerX - drawWidth / 2, centerY - drawHeight / 2, drawWidth, drawHeight);
+      }
+    } else if (overlay.text?.trim()) {
+      const progress = Math.max(0, Math.min(1, (time - overlay.start) / Math.max(0.01, overlay.end - overlay.start)));
+      const animation = overlay.animation ?? "none";
+      if (animation === "fade") context.globalAlpha *= Math.min(1, progress / 0.25);
+      if (animation === "slide-up") context.translate(0, (1 - Math.min(1, progress / 0.3)) * height * 0.035);
+      if (animation === "pop") {
+        const scale = 0.78 + 0.22 * Math.min(1, progress / 0.25);
+        context.translate(centerX, centerY);
+        context.scale(scale, scale);
+        context.translate(-centerX, -centerY);
+      }
+      const fullText = overlay.text.trim();
+      const text = animation === "typewriter"
+        ? Array.from(fullText).slice(0, Math.ceil(Array.from(fullText).length * progress)).join("")
+        : fullText;
+      if (!text) {
+        context.restore();
+        continue;
+      }
+      const font = getCaptionFont(overlay.font ?? "manrope");
+      const fontSize = Math.max(12, Math.min(height * (overlay.fontSize ?? 7) / 100 * (style === "title" ? 1.35 : 1), 120));
+      context.font = `${style === "title" ? 900 : font.weight} ${fontSize}px ${font.family}`;
+      const alignment = overlay.alignment ?? (style === "lower-third" ? "left" : "center");
+      context.textAlign = alignment;
+      context.textBaseline = "middle";
+      const maxWidth = width * 0.84;
+      const words = text.split(/\s+/);
+      const lines: string[] = [];
+      let line = "";
+      for (const word of words) {
+        const next = line ? `${line} ${word}` : word;
+        if (line && context.measureText(next).width > maxWidth) {
+          lines.push(line);
+          line = word;
+        } else line = next;
+      }
+      if (line) lines.push(line);
+      const lineHeight = fontSize * 1.16;
+      const paddingX = fontSize * 0.38;
+      const paddingY = fontSize * 0.24;
+      const textWidth = Math.min(maxWidth, Math.max(...lines.map((item) => context.measureText(item).width)));
+      const boxWidth = textWidth + paddingX * 2;
+      const boxHeight = lines.length * lineHeight + paddingY * 2;
+      let boxLeft = centerX - boxWidth / 2;
+      if (alignment === "left") boxLeft = centerX - paddingX;
+      if (alignment === "right") boxLeft = centerX - boxWidth + paddingX;
+      const boxTop = centerY - boxHeight / 2;
+      if (style === "standard") {
+        context.fillStyle = "rgba(12, 11, 16, .76)";
+        context.fillRect(boxLeft, boxTop, boxWidth, boxHeight);
+      } else if (style === "lower-third") {
+        context.fillStyle = "rgba(12, 11, 16, .82)";
+        context.fillRect(boxLeft, boxTop, Math.max(boxWidth, width * 0.3), boxHeight);
+        context.fillStyle = overlay.color ?? "#ffffff";
+        context.fillRect(boxLeft, boxTop, Math.max(3, fontSize * 0.14), boxHeight);
+      }
+      context.fillStyle = overlay.color ?? "#ffffff";
+      context.shadowColor = "rgba(0,0,0,.7)";
+      context.shadowBlur = fontSize * 0.12;
+      const textX = alignment === "left" ? centerX : alignment === "right" ? centerX : centerX;
+      lines.forEach((item, index) => {
+        context.fillText(item, textX, centerY - (lines.length - 1) * lineHeight / 2 + index * lineHeight, maxWidth);
+      });
+    }
+    context.restore();
+  }
+}
+
+async function loadBackgroundImage(file: File): Promise<{ image: HTMLImageElement; url: string }> {
+  const url = URL.createObjectURL(file);
+  const image = new Image();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error("The background-replacement image could not be opened."));
+      image.src = url;
+    });
+    return { image, url };
+  } catch (error) {
+    URL.revokeObjectURL(url);
+    throw error;
+  }
+}
+
 export async function renderEditedVideo(options: RenderEditedVideoOptions): Promise<Blob> {
   const { sourceUrl, captions, translationEnabled, targetLanguage, captionStyle, captionCustomization, videoFilter, voiceover, format, onProgress } = options;
   const formats = getSupportedRecordingFormats();
@@ -188,7 +308,11 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   const transitions = options.transitions ?? [];
   const joinDurations = segments.slice(0, -1).map((segment, index) =>
     getTransitionDurationForJoin(transitions, segment, segments[index + 1]));
-  const totalDuration = Math.max(0.05, outputDuration(segments) - joinDurations.reduce((total, item) => total + item, 0));
+  const videoTransform = normalizeVideoTransform(options.videoTransform);
+  const colorGrade = { ...DEFAULT_VIDEO_COLOR_GRADE, ...options.colorGrade };
+  let loadedBackground: { image: HTMLImageElement; url: string } | null = null;
+  const speed = Math.max(0.25, Math.min(2, videoTransform.speed));
+  const totalDuration = Math.max(0.05, (outputDuration(segments) - joinDurations.reduce((total, item) => total + item, 0)) / speed);
 
   const incomingVideo = document.createElement("video");
   incomingVideo.crossOrigin = "anonymous";
@@ -196,6 +320,8 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   incomingVideo.playsInline = true;
   incomingVideo.src = sourceUrl;
   await waitForVideoMetadata(incomingVideo);
+  video.playbackRate = speed;
+  incomingVideo.playbackRate = speed;
 
   const outgoingTailVideo = document.createElement("video");
   outgoingTailVideo.crossOrigin = "anonymous";
@@ -203,16 +329,32 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   outgoingTailVideo.playsInline = true;
   outgoingTailVideo.src = sourceUrl;
   await waitForVideoMetadata(outgoingTailVideo);
+  outgoingTailVideo.playbackRate = speed;
 
   const canvas = document.createElement("canvas");
   const keepSourceShape = Boolean(options.keepSourceShape);
-  const size = outputSize(video.videoWidth, video.videoHeight, keepSourceShape);
+  const size = getVideoOutputSize(videoTransform?.aspectRatio ?? "auto", video.videoWidth, video.videoHeight, keepSourceShape);
   canvas.width = size.width;
   canvas.height = size.height;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("This browser could not create the video rendering canvas.");
+  const incomingFrame = document.createElement("canvas");
+  incomingFrame.width = canvas.width;
+  incomingFrame.height = canvas.height;
+  const outgoingFrame = document.createElement("canvas");
+  outgoingFrame.width = canvas.width;
+  outgoingFrame.height = canvas.height;
+  const stabilizationStates = new WeakMap<HTMLVideoElement | HTMLCanvasElement, {
+    thumbnail: HTMLCanvasElement;
+    previous: Uint8ClampedArray | null;
+    motionX: number;
+    motionY: number;
+    smoothX: number;
+    smoothY: number;
+    lastTime: number;
+  }>();
   const videoEffects = options.videoEffects ?? [];
-  const backgroundRemovalEnabled = hasVideoEffect(videoEffects, "remove-background");
+  const backgroundRemovalEnabled = hasVideoEffect(videoEffects, "remove-background") || Boolean(colorGrade.backgroundImage);
   const effectPatterns = videoEffects.includes("film-grain") || videoEffects.includes("halftone")
     ? createVideoEffectPatterns(context)
     : { grain: null, halftone: null };
@@ -224,21 +366,154 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   }
   const audioContext = new AudioContextConstructor();
   const audioDestination = audioContext.createMediaStreamDestination();
+  const masterGain = audioContext.createGain();
+  masterGain.gain.value = Math.max(0, Math.min(1, options.masterVolume ?? 1));
+  const masterCompressor = audioContext.createDynamicsCompressor();
+  masterCompressor.threshold.value = -3;
+  masterCompressor.knee.value = 8;
+  masterCompressor.ratio.value = 3;
+  masterCompressor.attack.value = 0.003;
+  masterCompressor.release.value = 0.25;
+  masterGain.connect(masterCompressor).connect(audioDestination);
   const sourceAudio = audioContext.createMediaElementSource(video);
   const sourceGain = audioContext.createGain();
   sourceGain.gain.value = options.cleanedAudioBlob ? 0 : Math.max(0, Math.min(1, options.originalVolume));
-  sourceAudio.connect(sourceGain).connect(audioDestination);
+  sourceAudio.connect(sourceGain).connect(masterGain);
   const incomingAudio = audioContext.createMediaElementSource(incomingVideo);
   const incomingGain = audioContext.createGain();
   incomingGain.gain.value = 0;
-  incomingAudio.connect(incomingGain).connect(audioDestination);
+  incomingAudio.connect(incomingGain).connect(masterGain);
   incomingVideo.muted = false;
   const outgoingTailAudio = audioContext.createMediaElementSource(outgoingTailVideo);
   const outgoingTailGain = audioContext.createGain();
   outgoingTailGain.gain.value = 0;
-  outgoingTailAudio.connect(outgoingTailGain).connect(audioDestination);
+  outgoingTailAudio.connect(outgoingTailGain).connect(masterGain);
   outgoingTailVideo.muted = false;
   const originalSourceVolume = sourceGain.gain.value;
+  const drawTransformedSource = (
+    source: HTMLVideoElement | HTMLCanvasElement,
+    sourceTime: number,
+    target: HTMLCanvasElement,
+    offsetX = 0,
+    offsetY = 0,
+  ) => {
+    const targetContext = target.getContext("2d");
+    if (!targetContext) throw new Error("This browser could not create a video transform canvas.");
+    targetContext.clearRect(0, 0, target.width, target.height);
+    if (loadedBackground && backgroundRemovalEnabled && source instanceof HTMLCanvasElement) {
+      const cover = Math.max(target.width / loadedBackground.image.naturalWidth, target.height / loadedBackground.image.naturalHeight);
+      const backgroundWidth = loadedBackground.image.naturalWidth * cover;
+      const backgroundHeight = loadedBackground.image.naturalHeight * cover;
+      const backgroundFilter = getCombinedVideoFilter(videoFilter, videoEffects);
+      targetContext.filter = [
+        backgroundFilter === "none" ? "" : backgroundFilter,
+        getColorGradeFilter(colorGrade),
+      ].filter(Boolean).join(" ") || "none";
+      targetContext.drawImage(loadedBackground.image, (target.width - backgroundWidth) / 2, (target.height - backgroundHeight) / 2, backgroundWidth, backgroundHeight);
+      targetContext.filter = "none";
+    }
+    const sourceWidth = source instanceof HTMLVideoElement ? source.videoWidth : source.width;
+    const sourceHeight = source instanceof HTMLVideoElement ? source.videoHeight : source.height;
+    if (!sourceWidth || !sourceHeight) return target;
+    const scale = source instanceof HTMLCanvasElement
+      ? 1
+      : keepSourceShape
+        ? Math.min(target.width / sourceWidth, target.height / sourceHeight)
+        : Math.max(target.width / sourceWidth, target.height / sourceHeight);
+    const motion = getVideoMotionAtTime(videoTransform, sourceTime, duration);
+    const zoom = videoTransform.cropZoom * motion.zoom
+      * (videoTransform.stabilization ? 1.08 : 1)
+      * (hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1);
+    const drawWidth = sourceWidth * scale * zoom;
+    const drawHeight = sourceHeight * scale * zoom;
+    let stabilizeX = 0;
+    let stabilizeY = 0;
+    if (videoTransform.stabilization) {
+      let state = stabilizationStates.get(source);
+      if (!state) {
+        const thumbnail = document.createElement("canvas");
+        thumbnail.width = 48;
+        thumbnail.height = 48;
+        state = { thumbnail, previous: null, motionX: 0, motionY: 0, smoothX: 0, smoothY: 0, lastTime: -1 };
+        stabilizationStates.set(source, state);
+      }
+      const sample = state.thumbnail.getContext("2d", { willReadFrequently: true });
+      if (sample) {
+        sample.drawImage(source, 0, 0, state.thumbnail.width, state.thumbnail.height);
+        const pixels = sample.getImageData(0, 0, state.thumbnail.width, state.thumbnail.height).data;
+        const reset = state.lastTime < 0 || sourceTime < state.lastTime || sourceTime - state.lastTime > 0.35;
+        if (state.previous && !reset) {
+          let bestX = 0;
+          let bestY = 0;
+          let bestError = Number.POSITIVE_INFINITY;
+          for (let shiftY = -3; shiftY <= 3; shiftY += 1) {
+            for (let shiftX = -3; shiftX <= 3; shiftX += 1) {
+              let error = 0;
+              let samples = 0;
+              for (let y = 5; y < 43; y += 3) {
+                const previousY = y + shiftY;
+                if (previousY < 2 || previousY >= 46) continue;
+                for (let x = 5; x < 43; x += 3) {
+                  const previousX = x + shiftX;
+                  if (previousX < 2 || previousX >= 46) continue;
+                  const currentIndex = (y * 48 + x) * 4;
+                  const previousIndex = (previousY * 48 + previousX) * 4;
+                  const currentLuma = pixels[currentIndex] * 0.299 + pixels[currentIndex + 1] * 0.587 + pixels[currentIndex + 2] * 0.114;
+                  const previousLuma = state.previous[previousIndex] * 0.299 + state.previous[previousIndex + 1] * 0.587 + state.previous[previousIndex + 2] * 0.114;
+                  error += Math.abs(currentLuma - previousLuma);
+                  samples += 1;
+                }
+              }
+              const averageError = samples ? error / samples : Number.POSITIVE_INFINITY;
+              if (averageError < bestError) {
+                bestError = averageError;
+                bestX = shiftX;
+                bestY = shiftY;
+              }
+            }
+          }
+          state.motionX += bestX * target.width / 48;
+          state.motionY += bestY * target.height / 48;
+          state.smoothX += (state.motionX - state.smoothX) * 0.08;
+          state.smoothY += (state.motionY - state.smoothY) * 0.08;
+          stabilizeX = Math.max(-target.width * 0.06, Math.min(target.width * 0.06, state.smoothX - state.motionX));
+          stabilizeY = Math.max(-target.height * 0.06, Math.min(target.height * 0.06, state.smoothY - state.motionY));
+        } else if (reset) {
+          state.motionX = 0;
+          state.motionY = 0;
+          state.smoothX = 0;
+          state.smoothY = 0;
+        }
+        state.previous = new Uint8ClampedArray(pixels);
+        state.lastTime = sourceTime;
+      }
+    }
+    const panX = (videoTransform.cropX * -0.12 + motion.panX / 100) * target.width + offsetX + stabilizeX;
+    const panY = (videoTransform.cropY * -0.12 + motion.panY / 100) * target.height + offsetY + stabilizeY;
+    const radiansX = motion.rotateX * Math.PI / 180;
+    const radiansY = motion.rotateY * Math.PI / 180;
+    targetContext.save();
+    targetContext.translate(target.width / 2 + panX, target.height / 2 + panY);
+    targetContext.rotate(motion.rotateZ * Math.PI / 180);
+    targetContext.transform(
+      Math.cos(radiansY) * (hasVideoEffect(videoEffects, "mirror") ? -1 : 1),
+      Math.sin(radiansX) * 0.25,
+      -Math.sin(radiansY) * 0.25,
+      Math.cos(radiansX) * (hasVideoEffect(videoEffects, "flip-vertical") ? -1 : 1),
+      0,
+      0,
+    );
+    const effectFilter = source instanceof HTMLVideoElement ? getCombinedVideoFilter(videoFilter, videoEffects) : "";
+    targetContext.filter = [
+      effectFilter === "none" ? "" : effectFilter,
+      getColorGradeFilter(colorGrade),
+    ].filter(Boolean).join(" ") || "none";
+    targetContext.drawImage(source, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
+    targetContext.restore();
+    applyVideoColorGrade(targetContext, target, colorGrade);
+    applyVideoPixelEffects(targetContext, target, videoEffects, sourceTime);
+    return target;
+  };
 
   let cleanedAudio: HTMLAudioElement | null = null;
   let cleanedAudioGain: GainNode | null = null;
@@ -247,10 +522,16 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   let cleanedTailAudio: HTMLAudioElement | null = null;
   let cleanedTailGain: GainNode | null = null;
   let cleanedAudioUrl: string | null = null;
+  const additionalAudio: { track: AudioTimelineTrack; element: HTMLAudioElement; gain: GainNode }[] = [];
   const cleanupAudioSetup = async () => {
     video.pause();
     incomingVideo.pause();
     outgoingTailVideo.pause();
+    additionalAudio.forEach(({ element }) => {
+      element.pause();
+      element.removeAttribute("src");
+      element.load();
+    });
     video.removeAttribute("src");
     video.load();
     incomingVideo.removeAttribute("src");
@@ -277,26 +558,29 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     cleanedAudio.preload = "auto";
     try {
       await waitForAudioMetadata(cleanedAudio, "cleaned");
+      cleanedAudio.playbackRate = speed;
       const cleanedAudioSource = audioContext.createMediaElementSource(cleanedAudio);
       cleanedAudioGain = audioContext.createGain();
       cleanedAudioGain.gain.value = 0;
-      cleanedAudioSource.connect(cleanedAudioGain).connect(audioDestination);
+      cleanedAudioSource.connect(cleanedAudioGain).connect(masterGain);
       cleanedIncomingAudio = document.createElement("audio");
       cleanedIncomingAudio.src = cleanedAudioUrl;
       cleanedIncomingAudio.preload = "auto";
       await waitForAudioMetadata(cleanedIncomingAudio, "cleaned transition");
+      cleanedIncomingAudio.playbackRate = speed;
       const incomingSource = audioContext.createMediaElementSource(cleanedIncomingAudio);
       cleanedIncomingGain = audioContext.createGain();
       cleanedIncomingGain.gain.value = 0;
-      incomingSource.connect(cleanedIncomingGain).connect(audioDestination);
+      incomingSource.connect(cleanedIncomingGain).connect(masterGain);
       cleanedTailAudio = document.createElement("audio");
       cleanedTailAudio.src = cleanedAudioUrl;
       cleanedTailAudio.preload = "auto";
       await waitForAudioMetadata(cleanedTailAudio, "cleaned transition tail");
+      cleanedTailAudio.playbackRate = speed;
       const tailSource = audioContext.createMediaElementSource(cleanedTailAudio);
       cleanedTailGain = audioContext.createGain();
       cleanedTailGain.gain.value = 0;
-      tailSource.connect(cleanedTailGain).connect(audioDestination);
+      tailSource.connect(cleanedTailGain).connect(masterGain);
     } catch (error) {
       await cleanupAudioSetup();
       throw error;
@@ -312,10 +596,11 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     voiceAudio.preload = "auto";
     try {
       await waitForAudioMetadata(voiceAudio);
+      voiceAudio.playbackRate = speed;
       const voiceSource = audioContext.createMediaElementSource(voiceAudio);
       voiceGain = audioContext.createGain();
       voiceGain.gain.value = 0;
-      voiceSource.connect(voiceGain).connect(audioDestination);
+      voiceSource.connect(voiceGain).connect(masterGain);
     } catch (error) {
       voiceAudio.pause();
       voiceAudio.removeAttribute("src");
@@ -323,6 +608,49 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       await cleanupAudioSetup();
       throw error;
     }
+  }
+
+  try {
+    for (const track of options.audioTracks ?? []) {
+      if (!track.clips.length) continue;
+      const element = document.createElement("audio");
+      element.src = track.previewUrl;
+      element.preload = "auto";
+      element.playbackRate = speed;
+      await waitForAudioMetadata(element, track.kind === "music" ? "background music" : "sound effects");
+      const source = audioContext.createMediaElementSource(element);
+      const gain = audioContext.createGain();
+      gain.gain.value = track.muted ? 0 : track.volume;
+      source.connect(gain).connect(masterGain);
+      additionalAudio.push({ track, element, gain });
+    }
+  } catch (error) {
+    await cleanupAudioSetup();
+    throw error;
+  }
+
+  const overlayImages: LoadedImageOverlay[] = [];
+  try {
+    for (const overlay of options.overlays ?? []) {
+      if (overlay.kind !== "image" || !overlay.asset) continue;
+      const url = URL.createObjectURL(overlay.asset);
+      const image = new Image();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          image.onload = () => resolve();
+          image.onerror = () => reject(new Error(`Could not load overlay image "${overlay.name ?? "image"}".`));
+          image.src = url;
+        });
+      } catch (error) {
+        URL.revokeObjectURL(url);
+        throw error;
+      }
+      overlayImages.push({ overlay, image, url });
+    }
+  } catch (error) {
+    overlayImages.forEach((item) => URL.revokeObjectURL(item.url));
+    await cleanupAudioSetup();
+    throw error;
   }
 
   audioDestination.stream.getAudioTracks().forEach((track) => outputStream.addTrack(track));
@@ -361,9 +689,6 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       height: canvas.height,
       contain: keepSourceShape,
       filter: getCombinedVideoFilter(videoFilter, videoEffects),
-      zoom: hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1,
-      flipX: hasVideoEffect(videoEffects, "mirror"),
-      flipY: hasVideoEffect(videoEffects, "flip-vertical"),
       offsetX,
       offsetY,
     });
@@ -379,6 +704,11 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     cleanedIncomingAudio?.pause();
     cleanedTailAudio?.pause();
     voiceAudio?.pause();
+    additionalAudio.forEach(({ element }) => {
+      element.pause();
+      element.removeAttribute("src");
+      element.load();
+    });
     outputStream.getTracks().forEach((track) => track.stop());
     void audioContext.close();
     video.removeAttribute("src");
@@ -394,60 +724,60 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     cleanedTailAudio?.removeAttribute("src");
     cleanedTailAudio?.load();
     if (cleanedAudioUrl) URL.revokeObjectURL(cleanedAudioUrl);
+    if (loadedBackground) URL.revokeObjectURL(loadedBackground.url);
+    overlayImages.forEach((item) => URL.revokeObjectURL(item.url));
   };
 
+  if (colorGrade.backgroundImage) {
+    try {
+      loadedBackground = await loadBackgroundImage(colorGrade.backgroundImage);
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+  }
+
+  let lastStopMotionTime = -1;
   const drawFrame = (videoTime: number, transition?: { type: VideoTransition["type"]; progress: number }) => {
+    if (hasVideoEffect(videoEffects, "stop-motion") && videoTime >= lastStopMotionTime
+      && videoTime - lastStopMotionTime < 0.125) return;
+    lastStopMotionTime = videoTime;
     context.fillStyle = "#19191c";
     context.fillRect(0, 0, canvas.width, canvas.height);
     if (!options.videoDisabled && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
       if (transition) {
         context.save();
-        if (backgroundRemovalEnabled) {
-          const shakeX = hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
-          const shakeY = hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
-          drawVideoTransition(
-            context,
-            getForegroundCanvas(video, videoTime, shakeX, shakeY),
-            getForegroundCanvas(incomingVideo, incomingVideo.currentTime),
-            transition.type,
-            transition.progress,
-            canvas.width,
-            canvas.height,
-          );
-        } else {
-          context.filter = getCombinedVideoFilter(videoFilter, videoEffects);
-          drawVideoTransition(context, video, incomingVideo, transition.type, transition.progress, canvas.width, canvas.height);
-        }
+        const shakeX = backgroundRemovalEnabled && hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
+        const shakeY = backgroundRemovalEnabled && hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
+        const outgoingSource = backgroundRemovalEnabled ? getForegroundCanvas(video, videoTime, shakeX, shakeY) : video;
+        const incomingSource = backgroundRemovalEnabled ? getForegroundCanvas(incomingVideo, incomingVideo.currentTime) : incomingVideo;
+        drawVideoTransition(
+          context,
+          drawTransformedSource(outgoingSource, videoTime, outgoingFrame),
+          drawTransformedSource(incomingSource, incomingVideo.currentTime, incomingFrame),
+          transition.type,
+          transition.progress,
+          canvas.width,
+          canvas.height,
+        );
         context.restore();
       } else {
-        const scale = keepSourceShape
-          ? Math.min(canvas.width / video.videoWidth, canvas.height / video.videoHeight)
-          : Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
-        const drawnWidth = video.videoWidth * scale;
-        const drawnHeight = video.videoHeight * scale;
-        const zoom = hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1;
         const shakeX = hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
         const shakeY = hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
-        if (backgroundRemovalEnabled) {
-          context.drawImage(getForegroundCanvas(video, videoTime, shakeX, shakeY), 0, 0, canvas.width, canvas.height);
-        } else {
-          context.save();
-          context.translate(canvas.width / 2 + shakeX, canvas.height / 2 + shakeY);
-          context.scale(
-            zoom * (hasVideoEffect(videoEffects, "mirror") ? -1 : 1),
-            zoom * (hasVideoEffect(videoEffects, "flip-vertical") ? -1 : 1),
-          );
-          context.filter = getCombinedVideoFilter(videoFilter, videoEffects);
-          context.drawImage(video, -drawnWidth / 2, -drawnHeight / 2, drawnWidth, drawnHeight);
-          context.restore();
-        }
+        const source = backgroundRemovalEnabled
+          ? getForegroundCanvas(video, videoTime, shakeX, shakeY)
+          : video;
+        context.drawImage(drawTransformedSource(source, videoTime, outgoingFrame), 0, 0, canvas.width, canvas.height);
       }
       drawVideoEffectOverlays(context, videoEffects, canvas.width, canvas.height, videoTime, effectPatterns);
     }
     if (transition) {
+      drawVisualOverlays(context, options.overlays ?? [], overlayImages, videoTime, canvas.width, canvas.height, 1 - transition.progress);
+      drawVisualOverlays(context, options.overlays ?? [], overlayImages, incomingVideo.currentTime, canvas.width, canvas.height, transition.progress);
       drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, 1 - transition.progress);
       drawCaption(context, captions, incomingVideo.currentTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, transition.progress);
     } else {
+      drawVisualOverlays(context, options.overlays ?? [], overlayImages, videoTime, canvas.width, canvas.height);
       drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height);
     }
   };
@@ -465,6 +795,30 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     if (Math.abs(voiceAudio.currentTime - desired) > 0.2) voiceAudio.currentTime = desired;
     voiceGain.gain.value = voiceover.muted ? 0 : voiceover.volume;
     if (playing && voiceAudio.paused) void voiceAudio.play().catch(() => undefined);
+  };
+
+  const syncAdditionalAudio = (videoTime: number, playing: boolean) => {
+    const dialogueActive = Boolean(
+      (voiceover?.clips ?? []).some((clip) => videoTime >= clip.start && videoTime < clip.start + clip.duration)
+      || findCaptionAt(captions, videoTime),
+    );
+    additionalAudio.forEach(({ track, element, gain }) => {
+      const clip = findVoiceClipAt(track.clips, videoTime);
+      if (!clip) {
+        gain.gain.setTargetAtTime(0, audioContext.currentTime, 0.025);
+        if (!element.paused) element.pause();
+        return;
+      }
+      const desired = clip.offset + (videoTime - clip.start);
+      if (Math.abs(element.currentTime - desired) > 0.2) element.currentTime = desired;
+      const duck = options.audioDucking && track.kind === "music" && dialogueActive ? 0.25 : 1;
+      gain.gain.setTargetAtTime(track.muted ? 0 : track.volume * duck, audioContext.currentTime, 0.035);
+      if (playing && element.paused) {
+        void element.play().catch((error: unknown) => {
+          playbackError = error instanceof Error ? error : new Error(`Could not play ${track.kind === "music" ? "background music" : "sound effects"} during export.`);
+        });
+      } else if (!playing && !element.paused) element.pause();
+    });
   };
 
   let playbackError: Error | null = null;
@@ -575,6 +929,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         if (cleanedTailAudio && !cleanedTailAudio.paused) cleanedTailAudio.pause();
       }
       syncVoice(videoTime, true);
+      syncAdditionalAudio(videoTime, true);
       syncCleanedAudio(videoTime, true, cleanedAudioMix);
       if (segmentationError) {
         reject(segmentationError);

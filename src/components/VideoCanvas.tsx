@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Aperture, Captions, Check, Maximize2, Mic2, Pause, Play, Shrink, Sparkles, Upload, WandSparkles, X } from "lucide-react";
-import type { CaptionCustomization, CaptionStyle, VideoEffectId, VideoFilter, VideoSegment, VideoTransition } from "../types";
+import type { CaptionCustomization, CaptionStyle, VideoColorGrade, VideoEffectId, VideoFilter, VideoSegment, VideoTransform, VideoTransition, VisualOverlay } from "../types";
 import type { TemplatePreset } from "../lib/templates";
 import type { CameraBubblePosition, CameraCorner, RecordingSource } from "../lib/screenCapture";
 import {
@@ -12,8 +12,10 @@ import {
 } from "../lib/captionText";
 import { createBackgroundMaskCanvas, drawBackgroundRemovedFrame, segmentVideoFrame } from "../lib/backgroundRemoval";
 import { resolveMediaDuration } from "../lib/renderEditedVideo";
-import { getCombinedVideoFilter, getVideoEffectTransform, getVideoOverlayEffects, hasVideoEffect, VIDEO_EFFECTS, VIDEO_EFFECT_CATEGORIES, type VideoEffectCategory } from "../lib/videoEffects";
+import { applyVideoPixelEffects, getCombinedVideoFilter, getVideoEffectTransform, getVideoOverlayEffects, hasCanvasVideoEffects, hasVideoEffect, VIDEO_EFFECTS, VIDEO_EFFECT_CATEGORIES, type VideoEffectCategory } from "../lib/videoEffects";
 import { drawVideoTransition, findActiveTransition, getTransitionDurationForJoin } from "../lib/videoTransitions";
+import { getVideoAspectRatio, getVideoMotionAtTime } from "../lib/videoTransform";
+import { applyVideoColorGrade, getColorGradeFilter, hasAdvancedColorGrade } from "../lib/colorGrading";
 
 /** Seconds to hold words back during playback. Raise it if captions are still early. */
 const CAPTION_SYNC_DELAY = 0;
@@ -30,6 +32,11 @@ type CaptionResizeSession = {
   initial: CaptionBounds;
 };
 
+function getPreviewVideoFilter(videoFilter: VideoFilter, effects: VideoEffectId[], colorGrade: VideoColorGrade) {
+  const base = getCombinedVideoFilter(videoFilter, effects);
+  return [base === "none" ? "" : base, getColorGradeFilter(colorGrade)].filter(Boolean).join(" ") || "none";
+}
+
 type Props = {
   videoRef: React.RefObject<HTMLVideoElement>;
   mediaUrl: string;
@@ -45,9 +52,16 @@ type Props = {
   captionCustomization: CaptionCustomization;
   captionId: number | null;
   videoFilter: VideoFilter;
+  colorGrade: VideoColorGrade;
   videoEffects: VideoEffectId[];
+  videoTransform: VideoTransform;
   segments: VideoSegment[];
   transitions: VideoTransition[];
+  overlays: VisualOverlay[];
+  overlayAssetUrls: Record<string, string>;
+  selectedOverlayId: string | null;
+  onOverlayPositionChange: (id: string, positionX: number, positionY: number) => void;
+  onOverlayEditStart: () => void;
   effectsUnavailableReason: string | null;
   volume: number;
   videoDisabled: boolean;
@@ -87,9 +101,16 @@ export function VideoCanvas({
   captionCustomization,
   captionId,
   videoFilter,
+  colorGrade,
   videoEffects,
+  videoTransform,
   segments,
   transitions,
+  overlays,
+  overlayAssetUrls,
+  selectedOverlayId,
+  onOverlayPositionChange,
+  onOverlayEditStart,
   effectsUnavailableReason,
   volume,
   videoDisabled,
@@ -115,6 +136,7 @@ export function VideoCanvas({
 }: Props) {
   const [playing, setPlaying] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [replacementBackground, setReplacementBackground] = useState<HTMLImageElement | null>(null);
   const [effectsGalleryOpen, setEffectsGalleryOpen] = useState(false);
   const [backgroundRemovalLoading, setBackgroundRemovalLoading] = useState(false);
   const [effectCategory, setEffectCategory] = useState<VideoEffectCategory | "All">("All");
@@ -122,6 +144,7 @@ export function VideoCanvas({
   const [captionBounds, setCaptionBounds] = useState<CaptionBounds | null>(null);
   const [captionZoom, setCaptionZoom] = useState(1);
   const [frameSize, setFrameSize] = useState({ width: 0, height: 0 });
+  const overlayDragRef = useRef<{ id: string; pointerId: number } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const transitionCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -160,10 +183,36 @@ export function VideoCanvas({
   } | null>(null);
   const resolvingDuration = useRef(false);
   const removeBackground = hasVideoEffect(videoEffects, "remove-background");
+  const advancedColorGrade = hasAdvancedColorGrade(colorGrade);
+  const replaceBackground = Boolean(colorGrade.backgroundImage && replacementBackground);
+  const processedCanvasActive = removeBackground || replaceBackground || advancedColorGrade || hasCanvasVideoEffects(videoEffects)
+    || hasVideoEffect(videoEffects, "stop-motion");
+  const motion = getVideoMotionAtTime(videoTransform, currentTime, videoRef.current?.duration ?? 0);
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.volume = Math.min(1, Math.max(0, volume));
   }, [videoRef, volume, mediaUrl]);
+
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.playbackRate = videoTransform.speed;
+  }, [mediaUrl, videoRef, videoTransform.speed]);
+
+  useEffect(() => {
+    const file = colorGrade.backgroundImage;
+    if (!file) {
+      setReplacementBackground(null);
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => setReplacementBackground(image);
+    image.onerror = () => onError("The background-replacement image could not be opened.");
+    image.src = url;
+    return () => {
+      URL.revokeObjectURL(url);
+      setReplacementBackground(null);
+    };
+  }, [colorGrade.backgroundImage, onError]);
 
   useEffect(() => {
     const updateFullscreen = () => setIsFullscreen(document.fullscreenElement === frameRef.current);
@@ -458,7 +507,7 @@ export function VideoCanvas({
   useEffect(() => {
     const video = videoRef.current;
     const canvas = backgroundRemovalCanvasRef.current;
-    if (!removeBackground || !mediaUrl || isCapturing || videoDisabled || !video || !canvas) {
+    if (!processedCanvasActive || !mediaUrl || isCapturing || videoDisabled || !video || !canvas) {
       setBackgroundRemovalLoading(false);
       return;
     }
@@ -473,22 +522,38 @@ export function VideoCanvas({
     let pending = false;
     let failed = false;
     let lastRequestedTime = -1;
+    let lastStopMotionTime = -1;
     let maskCanvas: HTMLCanvasElement | null = null;
     const renderFrame = () => {
       if (!active) return;
+      if (hasVideoEffect(videoEffects, "stop-motion") && video.currentTime >= lastStopMotionTime
+        && video.currentTime - lastStopMotionTime < 0.125) {
+        if (playing) frameId = requestAnimationFrame(renderFrame);
+        return;
+      }
+      lastStopMotionTime = video.currentTime;
       const width = Math.max(1, Math.round(frameSize.width));
       const height = Math.max(1, Math.round(frameSize.height));
       drawBackgroundRemovedFrame(canvas, video, maskCanvas, {
         width,
         height,
         contain: orientation === "landscape",
-        filter: getCombinedVideoFilter(videoFilter, videoEffects),
-        zoom: hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1,
-        flipX: hasVideoEffect(videoEffects, "mirror"),
-        flipY: hasVideoEffect(videoEffects, "flip-vertical"),
+        filter: getPreviewVideoFilter(videoFilter, videoEffects, colorGrade),
+        background: replacementBackground,
       });
+      if (!failed) {
+        try {
+          applyVideoColorGrade(context, canvas, colorGrade);
+          applyVideoPixelEffects(context, canvas, videoEffects, video.currentTime);
+        } catch (error) {
+          failed = true;
+          onError(error instanceof Error
+            ? `Could not render the color grade and video effects in preview: ${error.message}`
+            : "Could not render the color grade and video effects in preview.");
+        }
+      }
 
-      if (!failed && !pending && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+      if ((removeBackground || replaceBackground) && !failed && !pending && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
         && Math.abs(video.currentTime - lastRequestedTime) >= 0.12) {
         pending = true;
         lastRequestedTime = video.currentTime;
@@ -503,8 +568,8 @@ export function VideoCanvas({
           failed = true;
           setBackgroundRemovalLoading(false);
           onError(error instanceof Error
-            ? `Could not remove the video background: ${error.message}`
-            : "Could not remove the video background.");
+            ? `Could not segment the foreground for background replacement: ${error.message}`
+            : "Could not segment the foreground for background replacement.");
         }).finally(() => {
           pending = false;
         });
@@ -525,8 +590,8 @@ export function VideoCanvas({
       setBackgroundRemovalLoading(false);
     };
   }, [
-    frameSize, isCapturing, mediaUrl, onError, orientation, playing, removeBackground,
-    videoDisabled, videoEffects, videoFilter, videoRef,
+    frameSize, isCapturing, mediaUrl, onError, orientation, playing, processedCanvasActive, removeBackground,
+    replaceBackground, replacementBackground, videoDisabled, videoEffects, videoFilter, colorGrade, videoRef,
   ]);
 
   useEffect(() => {
@@ -652,9 +717,17 @@ export function VideoCanvas({
             canvas.width = width;
             canvas.height = height;
           }
-          context.filter = getCombinedVideoFilter(videoFilter, videoEffects);
+          context.filter = getPreviewVideoFilter(videoFilter, videoEffects, colorGrade);
           drawVideoTransition(context, mainVideo, incomingVideo, active.transition.type, active.progress, width, height);
           context.filter = "none";
+          try {
+            applyVideoColorGrade(context, canvas, colorGrade);
+            applyVideoPixelEffects(context, canvas, videoEffects, mainVideo.currentTime);
+          } catch (error) {
+            onError(error instanceof Error
+              ? `Could not render the color grade and video effects in preview: ${error.message}`
+              : "Could not render the color grade and video effects in preview.");
+          }
           canvas.style.opacity = "1";
         } else canvas.style.opacity = "0";
       } else if (audioTail) {
@@ -749,7 +822,7 @@ export function VideoCanvas({
       }
       canvas.style.opacity = "0";
     };
-  }, [mediaUrl, playing, segments, transitions, isCapturing, videoDisabled, videoEffects, videoFilter, audioMuted, cleanedAudioUrl, volume, onError, videoRef, frameSize]);
+  }, [mediaUrl, playing, segments, transitions, isCapturing, videoDisabled, videoEffects, videoFilter, colorGrade, audioMuted, cleanedAudioUrl, volume, onError, videoRef, frameSize]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -976,6 +1049,29 @@ export function VideoCanvas({
     }
   }, [captionCustomization, captionEnd, captionStart, hasCaptionTiming, isFullscreen, isLiveCapture, captionStyle, captionBounds, captionZoom, orientation, previewText, showCaptionOverlay, visibleWordIndex]);
 
+  function startOverlayDrag(event: React.PointerEvent<HTMLDivElement>, id: string) {
+    if (selectedOverlayId !== id || !frameRef.current) return;
+    event.preventDefault();
+    event.stopPropagation();
+    overlayDragRef.current = { id, pointerId: event.pointerId };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    onOverlayEditStart();
+  }
+
+  function moveOverlayDrag(event: React.PointerEvent<HTMLDivElement>) {
+    const drag = overlayDragRef.current;
+    const frame = frameRef.current;
+    if (!drag || drag.pointerId !== event.pointerId || !frame) return;
+    const bounds = frame.getBoundingClientRect();
+    const positionX = Math.max(0, Math.min(100, ((event.clientX - bounds.left) / bounds.width) * 100));
+    const positionY = Math.max(0, Math.min(100, ((event.clientY - bounds.top) / bounds.height) * 100));
+    onOverlayPositionChange(drag.id, positionX, positionY);
+  }
+
+  function stopOverlayDrag(event: React.PointerEvent<HTMLDivElement>) {
+    if (overlayDragRef.current?.pointerId === event.pointerId) overlayDragRef.current = null;
+  }
+
   function handleTimeUpdate(video: HTMLVideoElement) {
     if (!resolvingDuration.current) onTimeChange(video.currentTime);
   }
@@ -1081,15 +1177,18 @@ export function VideoCanvas({
 
       <div className="preview-stage">
         <div className="stage-glow" aria-hidden="true" />
-        <div ref={frameRef} className={`video-frame ${filterClass}`} data-style={captionStyle} data-template={template?.id} data-orientation={orientation}>
+        <div ref={frameRef} className={`video-frame ${filterClass}`} data-style={captionStyle} data-template={template?.id} data-orientation={orientation} data-aspect={getVideoAspectRatio(videoTransform.aspectRatio, orientation)}>
           <div className={`video-effects-motion${playing && hasVideoEffect(videoEffects, "camera-shake") ? " camera-shake-active" : ""}`}>
             <video
               ref={videoRef}
               className={`preview-video${mediaUrl || isCapturing ? " visible" : ""}${videoDisabled ? " disabled" : ""}`}
               style={{
-                filter: getCombinedVideoFilter(videoFilter, videoEffects),
-                transform: getVideoEffectTransform(videoEffects) || undefined,
-                visibility: removeBackground && mediaUrl && !isCapturing && !videoDisabled ? "hidden" : undefined,
+                filter: getPreviewVideoFilter(videoFilter, videoEffects, colorGrade),
+                transform: [
+                  `perspective(900px) translate(${motion.panX - videoTransform.cropX * 12}%, ${motion.panY - videoTransform.cropY * 12}%) rotateX(${motion.rotateX}deg) rotateY(${motion.rotateY}deg) rotateZ(${motion.rotateZ}deg) scale(${videoTransform.cropZoom * motion.zoom * (videoTransform.stabilization ? 1.08 : 1)})`,
+                  getVideoEffectTransform(videoEffects),
+                ].filter(Boolean).join(" "),
+                visibility: processedCanvasActive && mediaUrl && !isCapturing && !videoDisabled ? "hidden" : undefined,
               }}
               playsInline
               muted={!mediaUrl || isCapturing || audioMuted || Boolean(cleanedAudioUrl)}
@@ -1142,7 +1241,13 @@ export function VideoCanvas({
             />
             <canvas
               ref={backgroundRemovalCanvasRef}
-              className={`background-removal-preview${removeBackground && mediaUrl && !isCapturing && !videoDisabled ? " active" : ""}`}
+              className={`background-removal-preview${processedCanvasActive && mediaUrl && !isCapturing && !videoDisabled ? " active" : ""}`}
+              style={{
+                transform: [
+                  `perspective(900px) translate(${motion.panX - videoTransform.cropX * 12}%, ${motion.panY - videoTransform.cropY * 12}%) rotateX(${motion.rotateX}deg) rotateY(${motion.rotateY}deg) rotateZ(${motion.rotateZ}deg) scale(${videoTransform.cropZoom * motion.zoom * (videoTransform.stabilization ? 1.08 : 1)})`,
+                  getVideoEffectTransform(videoEffects),
+                ].filter(Boolean).join(" "),
+              }}
               aria-hidden="true"
             />
           </div>
@@ -1204,6 +1309,63 @@ export function VideoCanvas({
               <div className="art-table"><span /><i /></div>
             </div>
           )}
+          {overlays.filter((overlay) => currentTime >= overlay.start && currentTime < overlay.end).map((overlay) => {
+            const selected = selectedOverlayId === overlay.id;
+            const style = overlay.style ?? "standard";
+            const animation = overlay.animation ?? "none";
+            const positionX = overlay.positionX ?? (style === "lower-third" ? 22 : 50);
+            const positionY = overlay.positionY ?? (style === "lower-third" ? 78 : style === "title" ? 32 : 20);
+            const interactionProps = {
+              onPointerDown: (event: React.PointerEvent<HTMLDivElement>) => startOverlayDrag(event, overlay.id),
+              onPointerMove: moveOverlayDrag,
+              onPointerUp: stopOverlayDrag,
+              onPointerCancel: stopOverlayDrag,
+              onLostPointerCapture: stopOverlayDrag,
+            };
+            const placementStyle = {
+              left: `${positionX}%`,
+              top: `${positionY}%`,
+              transform: "translate(-50%, -50%)",
+            };
+            if (overlay.kind === "image" && overlayAssetUrls[overlay.id]) {
+              return (
+                <div
+                  key={overlay.id}
+                  className={`visual-overlay-target visual-overlay-image-wrapper${selected ? " selected" : ""}`}
+                  style={placementStyle}
+                  {...interactionProps}
+                >
+                  <img className="visual-overlay-image" src={overlayAssetUrls[overlay.id]} alt={overlay.name || "Visual emphasis"} />
+                </div>
+              );
+            }
+            if (overlay.kind !== "text" || !overlay.text) return null;
+            const progress = Math.max(0, Math.min(1, (currentTime - overlay.start) / Math.max(0.01, overlay.end - overlay.start)));
+            const text = animation === "typewriter"
+              ? Array.from(overlay.text).slice(0, Math.ceil(Array.from(overlay.text).length * progress)).join("")
+              : overlay.text;
+            const font = getCaptionFont(overlay.font ?? "manrope");
+            const animationProgress = Math.min(1, progress / 0.3);
+            const animationOffset = animation === "slide-up" ? (1 - animationProgress) * frameSize.height * 0.035 : 0;
+            const animationScale = animation === "pop" ? 0.78 + 0.22 * Math.min(1, progress / 0.25) : 1;
+            return (
+              <div
+                key={overlay.id}
+                className={`visual-overlay-target visual-overlay-text visual-overlay-${style}${selected ? " selected" : ""}`}
+                style={{
+                  ...placementStyle,
+                  transform: `translate(-50%, calc(-50% + ${animationOffset}px)) scale(${animationScale})`,
+                  opacity: animation === "fade" ? Math.min(1, progress / 0.25) : 1,
+                  color: overlay.color ?? "#ffffff",
+                  fontFamily: font.family,
+                  fontSize: `${Math.min(frameSize.height * (overlay.fontSize ?? 7) / 100 * (style === "title" ? 1.35 : 1), 88)}px`,
+                  fontWeight: style === "title" ? 900 : font.weight,
+                  textAlign: overlay.alignment ?? (style === "lower-third" ? "left" : "center"),
+                }}
+                {...interactionProps}
+              >{text}</div>
+            );
+          })}
           {isRecording && <span className="camera-indicator"><span /> Recording</span>}
           {!isCapturing && !mediaUrl && <span className="sample-label"><Aperture size={12} /> Sample preview</span>}
           {showCaptionOverlay && previewText && (
@@ -1288,9 +1450,10 @@ export function VideoCanvas({
       </div>
 
       <div className="preview-footer">
-        <div className="preview-footer-left">{orientation === "landscape"
-          ? <><span className="resolution-badge">16:9</span><span>Screen · original shape</span></>
-          : <><span className="resolution-badge">9:16</span><span>Vertical · 720 × 1280</span></>}</div>
+        <div className="preview-footer-left">
+          <span className="resolution-badge">{getVideoAspectRatio(videoTransform.aspectRatio, orientation)}</span>
+          <span>{videoTransform.speed === 1 ? "Preview" : `${videoTransform.speed}× playback`}</span>
+        </div>
         <span className="preview-footer-right">{isRecording ? "Captions appear as you speak" : template ? `Ready to record · ${template.name}` : "Ready to create"}</span>
       </div>
     </section>
