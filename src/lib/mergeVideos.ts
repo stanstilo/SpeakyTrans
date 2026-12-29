@@ -1,5 +1,5 @@
 import { getSupportedRecordingFormats } from "./videoFormats";
-import { resolveMediaDuration } from "./renderEditedVideo";
+import { resolveMediaDuration } from "./mediaDuration";
 
 export async function mergeVideos(files: File[]): Promise<Blob> {
   if (files.length < 2) throw new Error("Choose at least two video clips to merge.");

@@ -1,13 +1,15 @@
+import { resolveMediaDuration } from "./mediaDuration";
+import { byStart, clipSpeed, fitToFile, fromSourceTime, layoutDuration, sourceStart, toSourceTime } from "./clipLayout";
 import { DEFAULT_VIDEO_COLOR_GRADE, type AudioTimelineTrack, type Caption, type CaptionCustomization, type CaptionStyle, type VideoColorGrade, type VideoEffectId, type VideoFilter, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverTrack } from "../types";
 import { findCaptionAt, findVoiceClipAt, outputDuration } from "./timeline";
 import { getSupportedRecordingFormats, type VideoFormat } from "./videoFormats";
-import { drawStyledCaption, getCaptionFont, getCaptionWordTiming } from "./captionText";
+import { drawStyledCaption, drawStyledCaptionStack, getCaptionFont, getCaptionWordTiming } from "./captionText";
 import { drawForegroundFrame, ForegroundTracker } from "./backgroundRemoval";
 import { applyVideoColorGrade, getColorGradeFilter, hasAdvancedColorGrade } from "./colorGrading";
 import { applyVideoPixelEffects, createVideoEffectPatterns, drawVideoEffectOverlays, getCombinedVideoFilter, hasCanvasVideoEffects, hasVideoEffect } from "./videoEffects";
 import { drawScene } from "./cinematicLooks";
 import { loadFonts } from "./fonts";
-import { getSceneOptions } from "./visualOverlays";
+import { getMediaBox, getOverlaySourceTime, getSceneOptions, syncOverlayVideo } from "./visualOverlays";
 import { drawVideoTransition, getTransitionDurationForJoin } from "./videoTransitions";
 import { getVideoMotionAtTime, getVideoOutputSize, normalizeVideoTransform } from "./videoTransform";
 
@@ -23,6 +25,8 @@ type RenderEditedVideoOptions = {
   keepSourceShape?: boolean;
   captions: Caption[];
   translationEnabled: boolean;
+  /** With translation on, burns in the spoken text above the translation. */
+  bilingualCaptions?: boolean;
   targetLanguage: string;
   captionStyle: CaptionStyle;
   captionCustomization: CaptionCustomization;
@@ -56,41 +60,6 @@ function waitForVideoMetadata(video: HTMLVideoElement): Promise<void> {
     };
     video.addEventListener("loadedmetadata", onLoaded, { once: true });
     video.addEventListener("error", onError, { once: true });
-  });
-}
-
-/** MediaRecorder WebM files often report an Infinity duration until the browser scans to the end. */
-export async function resolveMediaDuration(media: HTMLMediaElement): Promise<number> {
-  if (Number.isFinite(media.duration) && media.duration > 0) return media.duration;
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timeout);
-      media.removeEventListener("durationchange", onChange);
-      media.removeEventListener("timeupdate", onChange);
-      media.removeEventListener("seeked", onChange);
-      let duration = Number.isFinite(media.duration) ? media.duration : 0;
-      // Fallbacks for files that never report a duration: the seekable range, or where the seek landed.
-      if (duration <= 0 && media.seekable.length > 0) {
-        const end = media.seekable.end(media.seekable.length - 1);
-        if (Number.isFinite(end) && end > 0 && end < 1e6) duration = end;
-      }
-      if (duration <= 0 && Number.isFinite(media.currentTime) && media.currentTime > 0 && media.currentTime < 1e6) {
-        duration = media.currentTime;
-      }
-      media.currentTime = 0;
-      resolve(duration);
-    };
-    const onChange = (event?: Event) => {
-      if ((Number.isFinite(media.duration) && media.duration > 0) || event?.type === "seeked") finish();
-    };
-    const timeout = window.setTimeout(finish, 8000);
-    media.addEventListener("durationchange", onChange);
-    media.addEventListener("timeupdate", onChange);
-    media.addEventListener("seeked", onChange);
-    media.currentTime = 1e7;
   });
 }
 
@@ -137,6 +106,7 @@ function drawCaption(
   captions: Caption[],
   time: number,
   translationEnabled: boolean,
+  bilingualCaptions: boolean,
   targetLanguage: string,
   style: CaptionStyle,
   customization: CaptionCustomization,
@@ -147,43 +117,52 @@ function drawCaption(
   if (alpha <= 0) return;
   const active = findCaptionAt(captions, time);
   if (!active) return;
-  const text = (translationEnabled
-    ? active.translationLanguage === targetLanguage ? active.translation : ""
-    : active.text)?.trim();
-  if (!text) return;
+  const translation = active.translationLanguage === targetLanguage ? active.translation?.trim() ?? "" : "";
+  const spoken = active.text.trim();
+  const texts = (translationEnabled
+    ? bilingualCaptions ? [spoken, translation] : [translation]
+    : [spoken]).filter(Boolean);
+  if (!texts.length) return;
   context.save();
   context.globalAlpha *= alpha;
   const landscape = width > height;
   const fontSize = Math.round(Math.min(width, height) * 0.044 * customization.fontSize / 100);
-  const timing = getCaptionWordTiming(text, time, active.start, active.end);
-  drawStyledCaption(
-    context,
-    text,
-    width / 2,
-    height * (landscape ? 0.85 : 0.78),
-    width * (landscape ? 0.7 : 0.82),
-    fontSize,
-    customization,
-    {
-      captionId: active.id,
-      activeWordIndex: timing.index,
-      activeWordProgress: timing.progress,
-      captionStyle: style,
-    },
-  );
+  const x = width / 2;
+  const y = height * (landscape ? 0.85 : 0.78);
+  const maxWidth = width * (landscape ? 0.7 : 0.82);
+  const blocks = texts.map((text) => {
+    const timing = getCaptionWordTiming(text, time, active.start, active.end);
+    return {
+      text,
+      options: {
+        captionId: active.id,
+        activeWordIndex: timing.index,
+        activeWordProgress: timing.progress,
+        captionStyle: style,
+      },
+    };
+  });
+  if (blocks.length === 1) drawStyledCaption(context, blocks[0].text, x, y, maxWidth, fontSize, customization, blocks[0].options);
+  else drawStyledCaptionStack(context, blocks, x, y, maxWidth, fontSize, customization);
   context.restore();
 }
 
 type LoadedImageOverlay = { overlay: VisualOverlay; image: HTMLImageElement; url: string };
+/** `frame` keeps the last picture, so nothing flickers while the video jumps. */
+type LoadedVideoOverlay = { overlay: VisualOverlay; element: HTMLVideoElement; gain: GainNode; frame: HTMLCanvasElement; url: string };
 
 function drawVisualOverlays(
   context: CanvasRenderingContext2D,
   overlays: VisualOverlay[],
   images: LoadedImageOverlay[],
+  videos: LoadedVideoOverlay[],
   time: number,
   width: number,
   height: number,
   alpha = 1,
+  /** During a transition, the time in the next clip. Videos showing in both clips are then left to the second pass. */
+  nextTime?: number,
+  previousTime?: number,
 ) {
   if (alpha <= 0) return;
   const scene = overlays.filter((item) => item.kind === "scene" && time >= item.start && time < item.end).pop();
@@ -216,10 +195,29 @@ function drawVisualOverlays(
     if (overlay.kind === "image") {
       const loaded = images.find((item) => item.overlay.id === overlay.id);
       if (loaded?.image.naturalWidth && loaded.image.naturalHeight) {
-        const scale = Math.min(width * 0.62 / loaded.image.naturalWidth, height * 0.42 / loaded.image.naturalHeight);
-        const drawWidth = loaded.image.naturalWidth * scale;
-        const drawHeight = loaded.image.naturalHeight * scale;
-        context.drawImage(loaded.image, centerX - drawWidth / 2, centerY - drawHeight / 2, drawWidth, drawHeight);
+        const box = getMediaBox(overlay, loaded.image.naturalWidth / loaded.image.naturalHeight, width, height);
+        context.drawImage(loaded.image, centerX - box.width / 2, centerY - box.height / 2, box.width, box.height);
+      }
+    } else if (overlay.kind === "video") {
+      const loaded = videos.find((item) => item.overlay.id === overlay.id);
+      const isShownAt = (moment?: number) => moment !== undefined && moment >= overlay.start && moment < overlay.end;
+      if (loaded?.element.videoWidth && !isShownAt(nextTime)) {
+        const { element, frame } = loaded;
+        const box = getMediaBox(overlay, element.videoWidth / element.videoHeight, width, height);
+        if (element.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !element.seeking) {
+          const frameWidth = Math.max(1, Math.round(box.width));
+          const frameHeight = Math.max(1, Math.round(box.height));
+          if (frame.width !== frameWidth) frame.width = frameWidth;
+          if (frame.height !== frameHeight) frame.height = frameHeight;
+          frame.getContext("2d")?.drawImage(element, 0, 0, frameWidth, frameHeight);
+        }
+        if (isShownAt(previousTime)) context.globalAlpha /= alpha;
+        if (box.radius) {
+          context.beginPath();
+          context.roundRect(centerX - box.width / 2, centerY - box.height / 2, box.width, box.height, box.radius);
+          context.clip();
+        }
+        context.drawImage(frame, centerX - box.width / 2, centerY - box.height / 2, box.width, box.height);
       }
     } else if (overlay.text?.trim()) {
       const progress = Math.max(0, Math.min(1, (time - overlay.start) / Math.max(0.01, overlay.end - overlay.start)));
@@ -306,7 +304,7 @@ async function loadBackgroundImage(file: File): Promise<{ image: HTMLImageElemen
 }
 
 export async function renderEditedVideo(options: RenderEditedVideoOptions): Promise<Blob> {
-  const { sourceUrl, captions, translationEnabled, targetLanguage, captionStyle, captionCustomization, videoFilter, voiceover, format, onProgress } = options;
+  const { sourceUrl, captions, translationEnabled, bilingualCaptions = false, targetLanguage, captionStyle, captionCustomization, videoFilter, voiceover, format, onProgress } = options;
   const formats = getSupportedRecordingFormats();
   const recordingFormat = formats.find((item) => item.id === format);
   if (!recordingFormat) throw new Error(`This browser cannot export ${format.toUpperCase()} video.`);
@@ -321,10 +319,8 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
 
   const duration = await resolveMediaDuration(video);
   if (!Number.isFinite(duration) || duration <= 0) throw new Error("This video has no playable duration.");
-  const segments = options.segments
-    .map((segment) => ({ ...segment, start: Math.max(0, segment.start), end: Math.min(duration, segment.end) }))
-    .filter((segment) => segment.end - segment.start >= 0.05)
-    .sort((first, second) => first.start - second.start);
+  const segments = byStart(fitToFile(options.segments, duration));
+  const timelineDuration = layoutDuration(segments, duration);
   if (segments.length === 0) throw new Error("Keep at least one part of the video before exporting.");
   const transitions = options.transitions ?? [];
   const joinDurations = segments.slice(0, -1).map((segment, index) =>
@@ -447,7 +443,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       : keepSourceShape
         ? Math.min(target.width / sourceWidth, target.height / sourceHeight)
         : Math.max(target.width / sourceWidth, target.height / sourceHeight);
-    const motion = getVideoMotionAtTime(videoTransform, sourceTime, duration);
+    const motion = getVideoMotionAtTime(videoTransform, sourceTime, timelineDuration);
     const zoom = videoTransform.cropZoom * motion.zoom * shakeZoom
       * (videoTransform.stabilization ? 1.08 : 1)
       * (hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1);
@@ -657,6 +653,51 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     throw error;
   }
 
+  // Overlay videos follow the finished picture, so their sound skips the delay that cutouts need.
+  const overlayVideoGain = audioContext.createGain();
+  overlayVideoGain.gain.value = masterGain.gain.value;
+  overlayVideoGain.connect(audioDestination);
+  const overlayVideos: LoadedVideoOverlay[] = [];
+  const releaseOverlayVideos = () => overlayVideos.splice(0).forEach(({ element, url }) => {
+    element.pause();
+    element.removeAttribute("src");
+    element.load();
+    URL.revokeObjectURL(url);
+  });
+  try {
+    for (const overlay of options.overlays ?? []) {
+      if (overlay.kind !== "video" || !overlay.asset) continue;
+      const element = document.createElement("video");
+      const url = URL.createObjectURL(overlay.asset);
+      const gain = audioContext.createGain();
+      overlayVideos.push({ overlay, element, gain, url, frame: document.createElement("canvas") });
+      element.playsInline = true;
+      element.preload = "auto";
+      await new Promise<void>((resolve, reject) => {
+        element.onloadeddata = () => resolve();
+        element.onerror = () => reject(new Error(`Could not load overlay video "${overlay.name ?? "video"}".`));
+        element.src = url;
+      });
+      await waitForSeek(element, getOverlaySourceTime(overlay, overlay.start));
+      gain.gain.value = overlay.muted ? 0 : Math.max(0, Math.min(1, overlay.volume ?? 1));
+      audioContext.createMediaElementSource(element).connect(gain).connect(overlayVideoGain);
+    }
+  } catch (error) {
+    releaseOverlayVideos();
+    await cleanupAudioSetup();
+    throw error;
+  }
+  let overlayVideosPlaying = false;
+  /** Lines the overlay videos up before a clip starts recording. */
+  const prepareOverlayVideos = async (time: number) => {
+    overlayVideosPlaying = false;
+    for (const { overlay, element } of overlayVideos) {
+      element.pause();
+      const wanted = getOverlaySourceTime(overlay, time < overlay.end ? time : overlay.start);
+      if (Math.abs(element.currentTime - wanted) > 0.005 || element.seeking) await waitForSeek(element, wanted);
+    }
+  };
+
   await loadFonts([
     ...(options.overlays ?? []).filter((item) => item.text?.trim())
       .map((item) => ({ font: item.font ?? (item.kind === "scene" ? "impact" as const : "manrope" as const), text: item.text })),
@@ -683,6 +724,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     }
   } catch (error) {
     overlayImages.forEach((item) => URL.revokeObjectURL(item.url));
+    releaseOverlayVideos();
     await cleanupAudioSetup();
     throw error;
   }
@@ -756,6 +798,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     if (cleanedAudioUrl) URL.revokeObjectURL(cleanedAudioUrl);
     if (loadedBackground) URL.revokeObjectURL(loadedBackground.url);
     overlayImages.forEach((item) => URL.revokeObjectURL(item.url));
+    releaseOverlayVideos();
   };
 
   if (colorGrade.backgroundImage) {
@@ -771,8 +814,14 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   const drawFrame = (
     videoTime: number,
     transition?: { type: VideoTransition["type"]; progress: number },
-    incomingTime = incomingVideo.currentTime,
+    /** The timeline time in the next clip during a transition. */
+    nextTime = incomingVideo.currentTime,
   ) => {
+    overlayVideos.forEach(({ overlay, element }) => {
+      // An overlay that only starts with the next clip follows that clip's time.
+      const useNext = transition && !(videoTime >= overlay.start && videoTime < overlay.end);
+      syncOverlayVideo(element, overlay, useNext ? nextTime : videoTime, overlayVideosPlaying, speed);
+    });
     if (hasVideoEffect(videoEffects, "stop-motion") && videoTime >= lastStopMotionTime
       && videoTime - lastStopMotionTime < 0.125) return;
     lastStopMotionTime = videoTime;
@@ -788,7 +837,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         drawVideoTransition(
           context,
           drawTransformedSource(outgoingSource, videoTime, outgoingFrame, shakeX, shakeY),
-          drawTransformedSource(incomingSource, incomingTime, incomingFrame, shakeX, shakeY),
+          drawTransformedSource(incomingSource, nextTime, incomingFrame, shakeX, shakeY),
           transition.type,
           transition.progress,
           canvas.width,
@@ -806,13 +855,13 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       drawVideoEffectOverlays(context, videoEffects, canvas.width, canvas.height, videoTime, effectPatterns);
     }
     if (transition) {
-      drawVisualOverlays(context, options.overlays ?? [], overlayImages, videoTime, canvas.width, canvas.height, 1 - transition.progress);
-      drawVisualOverlays(context, options.overlays ?? [], overlayImages, incomingTime, canvas.width, canvas.height, transition.progress);
-      drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, 1 - transition.progress);
-      drawCaption(context, captions, incomingTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, transition.progress);
+      drawVisualOverlays(context, options.overlays ?? [], overlayImages, overlayVideos, videoTime, canvas.width, canvas.height, 1 - transition.progress, nextTime);
+      drawVisualOverlays(context, options.overlays ?? [], overlayImages, overlayVideos, nextTime, canvas.width, canvas.height, transition.progress, undefined, videoTime);
+      drawCaption(context, captions, videoTime, translationEnabled, bilingualCaptions, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, 1 - transition.progress);
+      drawCaption(context, captions, nextTime, translationEnabled, bilingualCaptions, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, transition.progress);
     } else {
-      drawVisualOverlays(context, options.overlays ?? [], overlayImages, videoTime, canvas.width, canvas.height);
-      drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height);
+      drawVisualOverlays(context, options.overlays ?? [], overlayImages, overlayVideos, videoTime, canvas.width, canvas.height);
+      drawCaption(context, captions, videoTime, translationEnabled, bilingualCaptions, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height);
     }
   };
 
@@ -874,26 +923,30 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
 
   const playSegment = (
     segment: VideoSegment,
-    sourceStart: number,
+    firstTime: number,
     completedBefore: number,
     nextSegment?: VideoSegment,
     transition?: VideoTransition,
     transitionDuration = 0,
-    audioTail?: { from: number; duration: number; at: number },
+    audioTail?: { from: number; duration: number; at: number; speed: number },
     startRecording?: () => void,
   ) => new Promise<void>((resolve, reject) => {
     let incomingStarted = false;
     let playbackStartedAt = 0;
     const timeline: Array<{ at: number; draw: () => void }> = [];
+    /** The timeline time in the next clip; its file time can differ once clips were moved. */
+    const getNextTime = () => (nextSegment
+      ? fromSourceTime(nextSegment, incomingVideo.currentTime)
+      : incomingVideo.currentTime);
     /** Draws now, or once the cutouts for this moment are due. */
     const show = (videoTime: number, shown?: { type: VideoTransition["type"]; progress: number }) => {
       if (!pictureDelay) {
-        drawFrame(videoTime, shown);
+        drawFrame(videoTime, shown, getNextTime());
         return;
       }
       if (shown) getForegroundTracker(incomingVideo).present(pictureDelay);
-      const incomingTime = incomingVideo.currentTime;
-      timeline.push({ at: performance.now(), draw: () => drawFrame(videoTime, shown, incomingTime) });
+      const nextTime = getNextTime();
+      timeline.push({ at: performance.now(), draw: () => drawFrame(videoTime, shown, nextTime) });
       drawDue();
     };
     const drawDue = () => {
@@ -922,7 +975,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         resolve();
         return;
       }
-      const videoTime = video.currentTime;
+      const videoTime = fromSourceTime(segment, video.currentTime);
       const inTransition = Boolean(nextSegment && transition && transitionDuration > 0
         && videoTime >= segment.end - transitionDuration);
       const progress = inTransition
@@ -932,12 +985,12 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       if (inTransition && nextSegment && transition) {
         if (!incomingStarted) {
           incomingStarted = true;
-          incomingVideo.currentTime = nextSegment.start;
+          incomingVideo.currentTime = sourceStart(nextSegment);
           void incomingVideo.play().catch((error: unknown) => {
             playbackError = error instanceof Error ? error : new Error("Could not play the incoming transition clip.");
           });
         }
-        const desiredIncomingTime = nextSegment.start + progress * transitionDuration;
+        const desiredIncomingTime = toSourceTime(nextSegment, nextSegment.start + progress * transitionDuration);
         if (Math.abs(incomingVideo.currentTime - desiredIncomingTime) > 0.15) incomingVideo.currentTime = desiredIncomingTime;
         const incomingMix = transition.audioMode === "l-cut" ? 0 : progress;
         const outgoingMix = transition.audioMode === "l-cut" ? 1 : 1 - progress;
@@ -947,7 +1000,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         } else {
           cleanedAudioMix = transition.audioMode === "l-cut" ? 1 : 1 - progress;
           if (cleanedIncomingAudio && cleanedIncomingGain) {
-            const desiredCleanTime = nextSegment.start + progress * transitionDuration;
+            const desiredCleanTime = toSourceTime(nextSegment, nextSegment.start + progress * transitionDuration);
             if (Math.abs(cleanedIncomingAudio.currentTime - desiredCleanTime) > 0.15) cleanedIncomingAudio.currentTime = desiredCleanTime;
             cleanedIncomingGain.gain.value = options.originalVolume * incomingMix;
             if (transition.audioMode !== "l-cut" && cleanedIncomingAudio.paused) {
@@ -971,7 +1024,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       }
       if (audioTail && videoTime >= audioTail.at && videoTime < audioTail.at + audioTail.duration) {
         const tailProgress = Math.max(0, Math.min(1, (videoTime - audioTail.at) / audioTail.duration));
-        const desiredTailTime = audioTail.from + (videoTime - audioTail.at);
+        const desiredTailTime = audioTail.from + (videoTime - audioTail.at) * audioTail.speed;
         if (options.cleanedAudioBlob) cleanedAudioMix = tailProgress;
         else sourceGain.gain.value = originalSourceVolume * tailProgress;
         if (options.cleanedAudioBlob && cleanedTailAudio && cleanedTailGain) {
@@ -999,7 +1052,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       }
       syncVoice(videoTime, true);
       syncAdditionalAudio(videoTime, true);
-      syncCleanedAudio(videoTime, true, cleanedAudioMix);
+      syncCleanedAudio(video.currentTime, true, cleanedAudioMix);
       if (segmentationError) {
         reject(segmentationError);
         return;
@@ -1008,7 +1061,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         reject(playbackError);
         return;
       }
-      const done = Math.max(0, Math.min(segment.end, videoTime) - sourceStart);
+      const done = Math.max(0, Math.min(segment.end, videoTime) - firstTime);
       onProgress(Math.min(99, Math.max(0, ((completedBefore + done) / totalDuration) * 100)));
       if (videoTime >= segment.end - 0.01 || video.ended) {
         video.pause();
@@ -1032,6 +1085,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       animationId = requestAnimationFrame(tick);
     };
     video.play().then(() => {
+      overlayVideosPlaying = true;
       playbackStartedAt = performance.now();
       animationId = requestAnimationFrame(tick);
     }, (error: unknown) => reject(error instanceof Error ? error : new Error("Could not play this video for rendering.")));
@@ -1059,10 +1113,10 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       try {
         await audioContext.resume();
         let completed = 0;
-        let pendingAudioTail: { from: number; duration: number; at: number } | undefined;
+        let pendingAudioTail: { from: number; duration: number; at: number; speed: number } | undefined;
         for (const [index, segment] of segments.entries()) {
           const previousOverlap = index > 0 ? joinDurations[index - 1] : 0;
-          const sourceStart = Math.min(segment.end, segment.start + previousOverlap);
+          const firstTime = Math.min(segment.end, segment.start + previousOverlap);
           const nextSegment = segments[index + 1];
           const transition = nextSegment
             ? transitions.find((item) => item.fromSegmentId === segment.id && item.toSegmentId === nextSegment.id)
@@ -1072,8 +1126,14 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
             : 0;
           const audioTail = pendingAudioTail;
           pendingAudioTail = undefined;
-          await waitForSeek(video, sourceStart);
-          if (nextSegment && transitionDuration > 0) await waitForSeek(incomingVideo, nextSegment.start);
+          const setRate = (rate: number, ...elements: Array<HTMLMediaElement | null>) => elements.forEach((element) => {
+            if (element) element.playbackRate = speed * rate;
+          });
+          setRate(clipSpeed(segment), video, cleanedAudio);
+          if (nextSegment) setRate(clipSpeed(nextSegment), incomingVideo, cleanedIncomingAudio);
+          if (audioTail) setRate(audioTail.speed, outgoingTailVideo, cleanedTailAudio);
+          await waitForSeek(video, toSourceTime(segment, firstTime));
+          if (nextSegment && transitionDuration > 0) await waitForSeek(incomingVideo, sourceStart(nextSegment));
           if (backgroundRemovalEnabled) {
             // The recorder is idle here, so each segment can start on a cutout of its own first frame.
             const tracker = getForegroundTracker(video);
@@ -1092,9 +1152,10 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
             }
             if (nextSegment && transitionDuration > 0) await getForegroundTracker(incomingVideo).capture();
           }
-          drawFrame(sourceStart);
-          syncVoice(sourceStart, false);
-          syncCleanedAudio(sourceStart, false);
+          await prepareOverlayVideos(firstTime);
+          drawFrame(firstTime);
+          syncVoice(firstTime, false);
+          syncCleanedAudio(toSourceTime(segment, firstTime), false);
           // Record only while a kept segment plays; pausing across cuts joins the segments seamlessly.
           const startRecording = () => {
             if (index === 0) recorder.start(250);
@@ -1102,15 +1163,18 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
           };
           if (!pictureDelay) startRecording();
           await playSegment(
-            segment, sourceStart, completed, nextSegment, transition, transitionDuration, audioTail,
+            segment, firstTime, completed, nextSegment, transition, transitionDuration, audioTail,
             pictureDelay ? startRecording : undefined,
           );
           if (cancelled) return;
+          overlayVideosPlaying = false;
+          overlayVideos.forEach(({ element }) => element.pause());
           if (recorder.state === "recording" && index < segments.length - 1) recorder.pause();
-          completed += segment.end - sourceStart;
+          completed += segment.end - firstTime;
           if (transition?.audioMode === "l-cut" && nextSegment && transitionDuration > 0) {
             pendingAudioTail = {
-              from: segment.end,
+              from: toSourceTime(segment, segment.end),
+              speed: clipSpeed(segment),
               duration: transitionDuration,
               at: nextSegment.start + transitionDuration,
             };

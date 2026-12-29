@@ -1,5 +1,5 @@
 import {
-  ArrowLeftToLine, ArrowRightToLine, AudioLines, ChevronLeft, ChevronRight, Film, Keyboard,
+  ArrowLeft, ArrowLeftToLine, ArrowRight, ArrowRightToLine, Gauge, AudioLines, ChevronLeft, ChevronRight, Film, Keyboard,
   Magnet, Minus, Pause, Play, Plus, Redo2, Scissors, SkipBack, Trash2, Undo2, X,
 } from "lucide-react";
 import {
@@ -10,6 +10,7 @@ import {
   clamp, createId, findCaptionAt, formatTimecode, FRAME_STEP, MIN_CAPTION_DURATION, MIN_SEGMENT_DURATION,
   MIN_VOICE_CLIP_DURATION, outputDuration, parseTimecode, pickRulerStep, snapTime, sortCaptions,
 } from "../lib/timeline";
+import { clipBounds, clipSpeed, closeGaps, setClipSpeed, isArranged, moveClip, sourceStart, toSourceTime, trimClip } from "../lib/clipLayout";
 import type { AudioTimelineTrack, Caption, VideoSegment, VideoTransition, VideoTransitionId, VisualOverlay, VoiceoverClip, VoiceoverTrack } from "../types";
 import {
   TRANSITION_DEFAULT_DURATION, TRANSITION_MAX_DURATION, TRANSITION_MIN_DURATION,
@@ -70,6 +71,11 @@ type Props = {
   onOverlayTimingChange: (id: string, start: number, end: number) => void;
   onOverlayDelete: (id: string) => void;
   onAssetDrop: (files: File[], time: number) => void;
+  /** Length of the video file itself, which can be longer than the timeline. */
+  fileDurationSeconds: number;
+  onClipLayoutChange: (segments: VideoSegment[]) => void;
+  onAddVideoClips: (files: File[], time: number) => void;
+  addingClip: boolean;
 };
 
 type EdgeMode = "move" | "start" | "end";
@@ -80,12 +86,14 @@ type DragState =
   | { type: "scrub"; pointerId: number }
   | (DragBase & { type: "caption"; id: number; mode: EdgeMode; start: number; end: number })
   | (DragBase & { type: "segment"; id: string; edge: "start" | "end"; start: number; end: number })
+  | (DragBase & { type: "segment-move"; id: string; start: number; end: number; clickTime: number; startScroll: number })
   | (DragBase & { type: "overlay"; id: string; mode: EdgeMode; start: number; end: number })
   | (DragBase & { type: "audio"; id: string; trackId: string; mode: EdgeMode; clip: VoiceoverClip })
   | (DragBase & { type: "voice"; id: string; mode: EdgeMode; clip: VoiceoverClip });
 
 const SNAP_PIXELS = 8;
 const DRAG_THRESHOLD_PIXELS = 3;
+const EDGE_SCROLL_PIXELS = 48;
 const MIN_PIXELS_PER_SECOND = 48;
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 24;
@@ -206,7 +214,7 @@ export function CaptionTimeline(props: Props) {
     audioTracks,
     onNotify, onSelectionChange, onAddCaption, onSeek, onTogglePlayback, onSegmentsChange, onTransitionsChange, onVoiceClipsChange,
     onVoiceVolumeChange, onCaptionChange, onCaptionTimingChange, onSplitCaption, onDeleteCaption, onDeleteAllCaptions,
-    onAssetDrop, onOverlayTimingChange, onOverlayDelete,
+    onAssetDrop, fileDurationSeconds, onClipLayoutChange, onAddVideoClips, addingClip, onOverlayTimingChange, onOverlayDelete,
     onAudioClipsChange,
   } = props;
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -220,6 +228,14 @@ export function CaptionTimeline(props: Props) {
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showTransitionPicker, setShowTransitionPicker] = useState(false);
   const [transitionCategory, setTransitionCategory] = useState<VideoTransitionCategory | "All">("Cinematic");
+  /** While a video clip is dragged: where it is under the pointer, and the layout it would drop into. */
+  const [clipMove, setClipMove] = useState<{ id: string; start: number; layout: VideoSegment[] } | null>(null);
+  const dragPointer = useRef({ x: 0, snapping: true });
+  const edgeScrollFrame = useRef(0);
+  const [showAddClip, setShowAddClip] = useState(false);
+  const addClipInputRef = useRef<HTMLInputElement>(null);
+  const addClipTimeRef = useRef(0);
+  const heldContentEnd = useRef(0);
   const [selectedJoin, setSelectedJoin] = useState<TransitionJoin | null>(null);
   const [videoFrames, setVideoFrames] = useState<VideoFrame[]>([]);
   const liveElapsedRef = useRef(currentTime);
@@ -348,7 +364,10 @@ export function CaptionTimeline(props: Props) {
     latest, ...track.clips.map((clip) => clip.start + clip.duration), 0,
   ), 0);
   const overlayEnd = overlays.reduce((latest, overlay) => Math.max(latest, overlay.end), 0);
-  const contentEnd = Math.max(durationSeconds, maxCaptionEnd, voiceEnd, additionalAudioEnd, overlayEnd, currentTime, 5);
+  const naturalEnd = Math.max(durationSeconds, maxCaptionEnd, voiceEnd, additionalAudioEnd, overlayEnd, currentTime, 5);
+  // Keep the scale steady under the pointer while a video clip is dragged or trimmed.
+  const contentEnd = dragRef.current?.type.startsWith("segment") ? Math.max(naturalEnd, heldContentEnd.current) : naturalEnd;
+  heldContentEnd.current = contentEnd;
   const timelineDuration = contentEnd + Math.max(1, contentEnd * 0.04);
   const basePixelsPerSecond = Math.max(viewportWidth / timelineDuration, MIN_PIXELS_PER_SECOND);
   const contentWidth = Math.max(viewportWidth, timelineDuration * basePixelsPerSecond * zoom);
@@ -380,7 +399,8 @@ export function CaptionTimeline(props: Props) {
     total + getTransitionDurationForJoin(transitions, pair.from, pair.to), 0);
   const keptDuration = hasVideo ? Math.max(0, outputDuration(segments) - transitionOverlap) : 0;
   const hasCuts = hasVideo && Math.abs(keptDuration - durationSeconds) > 0.05;
-  const cutRanges = hasVideo ? (() => {
+  const arranged = isArranged(segments);
+  const cutRanges = hasVideo && !clipMove ? (() => {
     const ranges: { start: number; end: number }[] = [];
     let cursor = 0;
     segments.forEach((segment) => {
@@ -456,8 +476,7 @@ export function CaptionTimeline(props: Props) {
   }
 
   function segmentBounds(item: VideoSegment): [number, number] {
-    const index = segments.findIndex((segment) => segment.id === item.id);
-    return [segments[index - 1]?.end ?? 0, segments[index + 1]?.start ?? durationSeconds];
+    return clipBounds(segments, item.id, fileDurationSeconds);
   }
 
   function voiceBounds(item: VoiceoverClip): [number, number] {
@@ -489,6 +508,49 @@ export function CaptionTimeline(props: Props) {
     onSeek(timeFromClientX(event.clientX));
   }
 
+  /** Places the dragged video clip under the pointer, including any scrolling since the drag began. */
+  function dragClipToPointer() {
+    const drag = dragRef.current;
+    if (drag?.type !== "segment-move") return;
+    const scrolled = (scrollRef.current?.scrollLeft ?? 0) - drag.startScroll;
+    const wanted = drag.start + (dragPointer.current.x - drag.startX + scrolled) / pixelsPerSecond;
+    const threshold = SNAP_PIXELS / pixelsPerSecond;
+    const start = clamp(snapMovingRange(wanted, drag.end - drag.start, (value) => (
+      dragPointer.current.snapping ? snapTime(value, drag.snaps, threshold) : value
+    )), 0, contentEnd);
+    setClipMove({ id: drag.id, start, layout: moveClip(segments, drag.id, start) });
+  }
+
+  /** Scrolls the timeline while a video clip is held near its left or right side. */
+  function scrollAtEdges() {
+    edgeScrollFrame.current = 0;
+    const element = scrollRef.current;
+    if (!element || dragRef.current?.type !== "segment-move") return;
+    const bounds = element.getBoundingClientRect();
+    const { x } = dragPointer.current;
+    const speed = x > bounds.right - EDGE_SCROLL_PIXELS ? Math.min(1, (x - bounds.right + EDGE_SCROLL_PIXELS) / EDGE_SCROLL_PIXELS)
+      : x < bounds.left + EDGE_SCROLL_PIXELS ? -Math.min(1, (bounds.left + EDGE_SCROLL_PIXELS - x) / EDGE_SCROLL_PIXELS) : 0;
+    const before = element.scrollLeft;
+    if (speed) element.scrollLeft += speed * 14;
+    if (element.scrollLeft !== before) dragClipToPointer();
+    edgeScrollFrame.current = requestAnimationFrame(scrollAtEdges);
+  }
+
+  /** Moves a clip one second, or swaps it with the clip it touches on that side. */
+  function nudgeClip(item: VideoSegment, direction: -1 | 1) {
+    const index = segments.findIndex((segment) => segment.id === item.id);
+    const neighbour = segments[index + direction];
+    const length = item.end - item.start;
+    let start = Math.max(0, item.start + direction);
+    if (neighbour && direction < 0) start = item.start - neighbour.end < 0.01 ? neighbour.start : Math.max(start, neighbour.end);
+    if (neighbour && direction > 0) start = neighbour.start - item.end < 0.01 ? neighbour.end - length : Math.min(start, neighbour.start - length);
+    const layout = moveClip(segments, item.id, start);
+    const placed = layout.find((segment) => segment.id === item.id);
+    if (!placed || placed.start === item.start) return;
+    onClipLayoutChange(layout);
+    onSeek(placed.start);
+  }
+
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
@@ -500,7 +562,8 @@ export function CaptionTimeline(props: Props) {
     if (!drag.moved) {
       if (Math.abs(deltaPixels) < DRAG_THRESHOLD_PIXELS) return;
       drag.moved = true;
-      onCheckpoint();
+      // Moving a video clip is applied, and saved for undo, when it is dropped.
+      if (drag.type !== "segment-move") onCheckpoint();
     }
     const delta = deltaPixels / pixelsPerSecond;
     const threshold = snapEnabled && !event.altKey ? SNAP_PIXELS / pixelsPerSecond : 0;
@@ -520,10 +583,17 @@ export function CaptionTimeline(props: Props) {
       return;
     }
 
+    if (drag.type === "segment-move") {
+      dragPointer.current = { x: event.clientX, snapping: threshold > 0 };
+      dragClipToPointer();
+      if (!edgeScrollFrame.current) edgeScrollFrame.current = requestAnimationFrame(scrollAtEdges);
+      return;
+    }
+
     if (drag.type === "segment") {
       const updated = segments.map((segment) => {
         if (segment.id !== drag.id) return segment;
-        if (drag.edge === "start") return { ...segment, start: clamp(snap(drag.start + delta), low, drag.end - MIN_SEGMENT_DURATION) };
+        if (drag.edge === "start") return trimClip(segment, "start", clamp(snap(drag.start + delta), low, drag.end - MIN_SEGMENT_DURATION));
         return { ...segment, end: clamp(snap(drag.end + delta), drag.start + MIN_SEGMENT_DURATION, high) };
       });
       onSegmentsChange(updated);
@@ -591,6 +661,20 @@ export function CaptionTimeline(props: Props) {
     dragRef.current = null;
     const target = event.target as HTMLElement;
     if (target.hasPointerCapture?.(event.pointerId)) target.releasePointerCapture(event.pointerId);
+    if (drag.type === "segment-move") {
+      setClipMove(null);
+      if (event.type !== "pointerup") return;
+      if (!drag.moved) {
+        onSeek(clamp(drag.clickTime, drag.start, drag.end));
+      } else if (clipMove) {
+        const placed = clipMove.layout.find((item) => item.id === drag.id);
+        if (clipMove.layout.some((item) => segments.find((other) => other.id === item.id)?.start !== item.start)) {
+          onClipLayoutChange(clipMove.layout);
+          if (placed) onSeek(placed.start);
+        }
+      }
+      return;
+    }
     if (drag.type === "caption" && !drag.moved && event.type === "pointerup") {
       // A plain click on a caption previews it, unless the playhead is already inside it.
       const item = captions.find((caption) => caption.id === drag.id);
@@ -651,7 +735,7 @@ export function CaptionTimeline(props: Props) {
       onCheckpoint();
       const secondId = createId();
       onSegmentsChange(segments.flatMap((item) => (item.id === segment.id
-        ? [{ ...item, end: time }, { id: secondId, start: time, end: item.end }]
+        ? [{ ...item, end: time }, { ...trimClip(item, "start", time), id: secondId }]
         : [item])));
       onSelectionChange({ kind: "video", id: secondId });
       return;
@@ -757,7 +841,7 @@ export function CaptionTimeline(props: Props) {
     const [low, high] = segmentBounds(item);
     onCheckpoint();
     onSegmentsChange(segments.map((segment) => (segment.id !== item.id ? segment : edge === "start"
-      ? { ...segment, start: clamp(value, low, segment.end - MIN_SEGMENT_DURATION) }
+      ? trimClip(segment, "start", clamp(value, low, segment.end - MIN_SEGMENT_DURATION))
       : { ...segment, end: clamp(value, segment.start + MIN_SEGMENT_DURATION, high) })));
   }
 
@@ -868,6 +952,10 @@ export function CaptionTimeline(props: Props) {
       onTogglePlayback();
     } else if (!modifier && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault();
+      if (event.altKey && selectedSegment && !isCaptureActive) {
+        nudgeClip(selectedSegment, event.key === "ArrowLeft" ? -1 : 1);
+        return;
+      }
       const step = (event.shiftKey ? 1 : FRAME_STEP) * (event.key === "ArrowLeft" ? -1 : 1);
       onSeek(clamp(currentTime + step, 0, timelineDuration));
     } else if (!modifier && event.key === "Home") {
@@ -945,6 +1033,25 @@ export function CaptionTimeline(props: Props) {
           <span className="tl-zoom-readout" aria-hidden="true">{Math.round(pixelsPerSecond)} px/s</span>
           <button className="tl-tool" type="button" onClick={() => changeZoom(zoom * 1.5)} disabled={zoom >= MAX_ZOOM} aria-label="Zoom in" title="Zoom in (+, or scroll up over the timeline)"><Plus size={12} /></button>
           <button className="tl-tool" type="button" onClick={() => setShowShortcuts((value) => !value)} aria-pressed={showShortcuts} aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><Keyboard size={13} /></button>
+          <span className="tl-add-clip">
+            <button className="timeline-tool add-clip" onClick={() => setShowAddClip((value) => !value)} type="button" disabled={!hasVideo || isCaptureActive || addingClip} aria-expanded={showAddClip} title="Add another video to this project"><Film size={13} /><span>{addingClip ? "Adding…" : "Add clip"}</span></button>
+            {showAddClip && (
+              <span className="tl-add-clip-menu" role="group" aria-label="Where to add the clip" onKeyDown={(event) => { if (event.key === "Escape") setShowAddClip(false); }}>
+                {([["At the start", 0], ["At the playhead", currentTime], ["At the end", Number.MAX_SAFE_INTEGER]] as const).map(([label, time]) => (
+                  <button type="button" key={label} onClick={() => {
+                    addClipTimeRef.current = time;
+                    setShowAddClip(false);
+                    addClipInputRef.current?.click();
+                  }}>{label}</button>
+                ))}
+              </span>
+            )}
+            <input ref={addClipInputRef} className="visually-hidden" type="file" accept="video/*" multiple aria-label="Choose video clips to add" tabIndex={-1} onChange={(event) => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = "";
+              if (files.length) onAddVideoClips(files, addClipTimeRef.current);
+            }} />
+          </span>
           <button className="timeline-tool add-clip" onClick={onAddCaption} type="button" title="Add a caption at the playhead"><Plus size={14} /><span>Add caption</span></button>
           <button className={`timeline-tool transition-tool${showTransitionPicker ? " active" : ""}`} type="button" onClick={() => setShowTransitionPicker((value) => !value)} disabled={!hasVideo || transitionPairs.length === 0 || isCaptureActive} aria-expanded={showTransitionPicker} aria-label="Open transitions picker" title="Choose and drag a transition onto a cut"><Film size={13} /><span>Transitions</span></button>
         </div>
@@ -992,6 +1099,7 @@ export function CaptionTimeline(props: Props) {
           <span><kbd>Ctrl+Shift+Z</kbd> Redo</span>
           <span><kbd>←</kbd>/<kbd>→</kbd> Frame step (Shift = 1s)</span>
           <span><kbd>+</kbd>/<kbd>-</kbd> or wheel over timeline: Zoom</span>
+          <span><kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> Move video clip</span>
           <span><kbd>Alt</kbd> while dragging: no snap</span>
         </div>
       )}
@@ -1059,27 +1167,31 @@ export function CaptionTimeline(props: Props) {
               ) : hasVideo ? (
                 <>
                   {cutRanges.map((range) => (
-                    <div key={`cut-${range.start}`} className="tl-cut" style={{ left: percent(range.start), width: percent(range.end - range.start) }} title={`Cut ${formatTimecode(range.start)}–${formatTimecode(range.end)}`}>
-                      {(range.end - range.start) * pixelsPerSecond > 34 && <span>Cut</span>}
+                    <div key={`cut-${range.start}`} className="tl-cut" style={{ left: percent(range.start), width: percent(range.end - range.start) }} title={`${arranged ? "Empty space" : "Cut"} ${formatTimecode(range.start)}–${formatTimecode(range.end)} · skipped when playing and exporting`}>
+                      {(range.end - range.start) * pixelsPerSecond > 34 && <span>{arranged ? "Empty" : "Cut"}</span>}
                     </div>
                   ))}
-                  {segments.map((segment, index) => (
+                  {segments.map((segment, index) => {
+                    const moving = clipMove?.id === segment.id;
+                    const shownStart = moving ? clipMove.start : clipMove?.layout.find((item) => item.id === segment.id)?.start ?? segment.start;
+                    return (
                     <button
                       type="button"
                       key={segment.id}
-                      className="tl-clip tl-video-clip"
+                      className={`tl-clip tl-video-clip${moving ? " moving" : clipMove ? " making-room" : ""}`}
                       aria-pressed={selection?.kind === "video" && selection.id === segment.id}
-                      style={{ left: percent(segment.start), width: percent(segment.end - segment.start) }}
+                      style={{ left: percent(shownStart), width: percent(segment.end - segment.start) }}
                       onPointerDown={(event) => {
                         if (isCaptureActive || event.button !== 0) return;
                         onSelectionChange({ kind: "video", id: segment.id });
                         const edge = edgeFromEvent(event);
                         if (edge === "move") {
-                          // Clicking a video clip body selects it and moves the playhead there.
-                          event.stopPropagation();
-                          dragRef.current = { type: "scrub", pointerId: event.pointerId };
-                          contentRef.current?.setPointerCapture(event.pointerId);
-                          onSeek(clamp(timeFromClientX(event.clientX), segment.start, segment.end));
+                          // Clicking the body moves the playhead there; dragging it moves the clip.
+                          beginDrag(event, {
+                            type: "segment-move", pointerId: event.pointerId, startX: event.clientX, moved: false,
+                            id: segment.id, start: segment.start, end: segment.end, clickTime: timeFromClientX(event.clientX), startScroll: scrollRef.current?.scrollLeft ?? 0,
+                            bounds: [0, Number.POSITIVE_INFINITY], snaps: collectSnapPoints(`video:${segment.id}`),
+                          });
                           return;
                         }
                         beginDrag(event, {
@@ -1088,16 +1200,17 @@ export function CaptionTimeline(props: Props) {
                           bounds: segmentBounds(segment), snaps: collectSnapPoints(`video:${segment.id}`),
                         });
                       }}
-                      aria-label={`Video clip ${index + 1}, ${formatTimecode(segment.start)} to ${formatTimecode(segment.end)}. Drag the edges to trim.`}
-                      title={`Clip ${index + 1} · ${formatTimecode(segment.start)}–${formatTimecode(segment.end)} · drag edges to trim`}
+                      aria-label={`Video clip ${index + 1}, ${formatTimecode(segment.start)} to ${formatTimecode(segment.end)}. Drag to move, or drag the edges to trim.`}
+                      title={`Clip ${index + 1} · ${formatTimecode(segment.start)}–${formatTimecode(segment.end)} · drag to move, drag edges to trim`}
                     >
                       <i className="tl-handle left" data-edge="start" aria-hidden="true" />
-                      {renderFilmstrip(segment.start, segment.end)}
+                      {renderFilmstrip(sourceStart(segment), toSourceTime(segment, segment.end))}
                       <strong>Clip {index + 1}</strong>
-                      <small>{(segment.end - segment.start).toFixed(1)}s</small>
+                      <small>{(segment.end - segment.start).toFixed(1)}s{clipSpeed(segment) !== 1 && <b className="tl-speed-badge">{clipSpeed(segment)}×</b>}</small>
                       <i className="tl-handle right" data-edge="end" aria-hidden="true" />
                     </button>
-                  ))}
+                    );
+                  })}
                 </>
               ) : <div className="tl-empty">Import or record a video to trim and cut it.</div>}
             </div>
@@ -1207,11 +1320,11 @@ export function CaptionTimeline(props: Props) {
                         bounds: [0, durationSeconds], snaps: collectSnapPoints(`overlay:${overlay.id}`),
                       });
                     }}
-                    aria-label={`${overlay.kind === "image" ? "Image" : overlay.kind === "scene" ? "Scene" : "Text"} overlay, ${formatTimecode(overlay.start)} to ${formatTimecode(overlay.end)}. Drag to move or trim.`}
+                    aria-label={`${overlay.kind === "image" ? "Image" : overlay.kind === "video" ? "Video" : overlay.kind === "scene" ? "Scene" : "Text"} overlay, ${formatTimecode(overlay.start)} to ${formatTimecode(overlay.end)}. Drag to move or trim.`}
                     title={`${overlay.name || overlay.text || "Overlay"} · click to edit, drag to move, drag edges to trim, Delete to remove`}
                   >
                     <i className="tl-handle left" data-edge="start" aria-hidden="true" />
-                    <strong>{overlay.kind === "scene" ? `${SCENES.find((item) => item.id === overlay.scene)?.name ?? "Scene"}${overlay.text ? ` · ${overlay.text}` : ""}` : overlay.kind === "image" ? overlay.name || "Image" : overlay.text || "Text overlay"}</strong>
+                    <strong>{overlay.kind === "scene" ? `${SCENES.find((item) => item.id === overlay.scene)?.name ?? "Scene"}${overlay.text ? ` · ${overlay.text}` : ""}` : overlay.kind === "image" || overlay.kind === "video" ? overlay.name || (overlay.kind === "video" ? "Video" : "Image") : overlay.text || "Text overlay"}</strong>
                     <i className="tl-handle right" data-edge="end" aria-hidden="true" />
                   </button>
                 ))}
@@ -1391,10 +1504,28 @@ export function CaptionTimeline(props: Props) {
             <TimecodeField label="In" value={selectedSegment.start} onCommit={(value) => commitSegmentEdge(selectedSegment, "start", value)} />
             <TimecodeField label="Out" value={selectedSegment.end} onCommit={(value) => commitSegmentEdge(selectedSegment, "end", value)} />
           </div>
+          <div className="clip-speed" role="group" aria-label="Clip speed">
+            <span><Gauge size={13} /> Clip speed</span>
+            {[0.25, 0.5, 0.75, 1, 1.5, 2].map((speed) => (
+              <button
+                type="button"
+                key={speed}
+                aria-pressed={clipSpeed(selectedSegment) === speed}
+                title={speed < 1 ? "Slow motion" : speed === 1 ? "Normal speed" : "Fast motion"}
+                onClick={() => {
+                  if (clipSpeed(selectedSegment) !== speed) onClipLayoutChange(setClipSpeed(segments, selectedSegment.id, speed));
+                }}
+              >{speed === 1 ? "Normal" : `${speed}×`}</button>
+            ))}
+            <small>{clipSpeed(selectedSegment) < 1 ? "Slow motion" : clipSpeed(selectedSegment) > 1 ? "Fast motion" : "Pick a number below 1 for slow motion"}</small>
+          </div>
           <div className="timeline-quick-actions">
+            <button type="button" className="clip-move" onClick={() => nudgeClip(selectedSegment, -1)} disabled={selectedSegment.start <= 0} title={selectedSegment.start <= 0 ? "This clip is already at the start" : "Move this clip left (Alt+←)"}><ArrowLeft size={12} /> Move left</button>
+            <button type="button" className="clip-move" onClick={() => nudgeClip(selectedSegment, 1)} title="Move this clip right (Alt+→)">Move right <ArrowRight size={12} /></button>
             <button type="button" onClick={() => commitSegmentEdge(selectedSegment, "start", currentTime)} disabled={currentTime >= selectedSegment.end - MIN_SEGMENT_DURATION}><ArrowLeftToLine size={12} /> Trim start to playhead</button>
             <button type="button" onClick={() => commitSegmentEdge(selectedSegment, "end", currentTime)} disabled={currentTime <= selectedSegment.start + MIN_SEGMENT_DURATION}><ArrowRightToLine size={12} /> Trim end to playhead</button>
-            {hasCuts && (
+            {arranged && cutRanges.length > 0 && <button type="button" onClick={() => onClipLayoutChange(closeGaps(segments))}>Remove empty spaces</button>}
+            {hasCuts && !arranged && (
               <button type="button" onClick={() => {
                 onCheckpoint();
                 onSegmentsChange([{ id: createId(), start: 0, end: durationSeconds }]);
@@ -1402,7 +1533,7 @@ export function CaptionTimeline(props: Props) {
               }}>Reset all cuts</button>
             )}
           </div>
-          <p className="timeline-editor-hint">Split with <kbd>S</kbd>, then delete the parts you don’t want. Cut parts are skipped in preview and export.</p>
+          <p className="timeline-editor-hint">Drag a clip to move it, or past another clip to swap them. Split with <kbd>S</kbd> to delete a part, or to slow down just that moment. Gaps are skipped in preview and export.</p>
         </div>
       )}
 

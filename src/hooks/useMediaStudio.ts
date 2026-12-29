@@ -14,6 +14,7 @@ import {
   cleanTranscript,
   createDefaultCaptionCustomization,
   drawStyledCaption,
+  drawStyledCaptionStack,
   getCaptionWordTiming,
 } from "../lib/captionText";
 import { preloadTranscriber, transcribeRecording } from "../lib/transcribe";
@@ -229,7 +230,7 @@ export function useMediaStudio() {
 
   const captionsRef = useRef(captions);
   const interimCaptionRef = useRef(interimCaption);
-  const captionTranslationOverlayRef = useRef({ enabled: false, text: "" });
+  const captionTranslationOverlayRef = useRef({ enabled: false, text: "", bilingual: false });
   const captionStyleRef = useRef(captionStyle);
   const captionCustomizationRef = useRef(captionCustomization);
   const videoFilterRef = useRef(videoFilter);
@@ -549,29 +550,37 @@ export function useMediaStudio() {
       const activeCaption = findCaptionAt(captionsRef.current, currentTime);
       const currentCaption = interimCaptionRef.current ?? activeCaption;
       const translationOverlay = captionTranslationOverlayRef.current;
-      const text = translationOverlay.enabled
-        ? translationOverlay.text
-        : currentCaption?.text ?? "";
-      if (!text.trim()) return;
-      const words = text.trim().split(/\s+/).filter(Boolean);
+      const spoken = currentCaption?.text ?? "";
+      const texts = (translationOverlay.enabled
+        ? translationOverlay.bilingual ? [spoken, translationOverlay.text] : [translationOverlay.text]
+        : [spoken]).filter((text) => text.trim());
+      if (!texts.length) return;
       const shortSide = Math.min(width, height);
-      const style = captionStyleRef.current;
-      const timing = currentCaption && (currentCaption.text === text || translationOverlay.enabled)
-        ? getCaptionWordTiming(text, currentTime, currentCaption.start, currentCaption.end)
-        : { index: words.length - 1, progress: 1 };
-      const firstVisibleWord = Math.max(
-        0,
-        Math.min(words.length - MAX_VISIBLE_CAPTION_WORDS, timing.index - MAX_VISIBLE_CAPTION_WORDS + 1),
-      );
-      const visibleWords = words.slice(firstVisibleWord, firstVisibleWord + MAX_VISIBLE_CAPTION_WORDS);
       const customization = captionCustomizationRef.current;
       const fontSize = Math.max(20, Math.round(shortSide * 0.044 * customization.fontSize / 100));
-      drawStyledCaption(context, visibleWords.join(" "), width / 2, height * (landscape ? 0.78 : 0.72), width * 0.82, fontSize, customization, {
-        captionId: currentCaption?.id,
-        activeWordIndex: timing.index - firstVisibleWord,
-        activeWordProgress: timing.progress,
-        captionStyle: style,
+      const blocks = texts.map((text) => {
+        const words = text.trim().split(/\s+/).filter(Boolean);
+        const timing = currentCaption
+          ? getCaptionWordTiming(text, currentTime, currentCaption.start, currentCaption.end)
+          : { index: words.length - 1, progress: 1 };
+        const firstVisibleWord = Math.max(
+          0,
+          Math.min(words.length - MAX_VISIBLE_CAPTION_WORDS, timing.index - MAX_VISIBLE_CAPTION_WORDS + 1),
+        );
+        return {
+          text: words.slice(firstVisibleWord, firstVisibleWord + MAX_VISIBLE_CAPTION_WORDS).join(" "),
+          options: {
+            captionId: currentCaption?.id,
+            activeWordIndex: timing.index - firstVisibleWord,
+            activeWordProgress: timing.progress,
+            captionStyle: captionStyleRef.current,
+          },
+        };
       });
+      const x = width / 2;
+      const y = height * (landscape ? 0.78 : 0.72);
+      if (blocks.length === 1) drawStyledCaption(context, blocks[0].text, x, y, width * 0.82, fontSize, customization, blocks[0].options);
+      else drawStyledCaptionStack(context, blocks, x, y, width * 0.82, fontSize, customization);
     };
 
     return { canvas, renderFrame };
@@ -1038,6 +1047,24 @@ export function useMediaStudio() {
     }
   }, []);
 
+  /** Swaps the video being edited, for example after joining clips. The originally recorded file is kept. */
+  const replaceRecordingSource = useCallback(async (recordingId: string, sourceBlob: Blob, sourcePreviewUrl: string, durationSeconds: number) => {
+    const current = recordingsRef.current.find((recording) => recording.id === recordingId);
+    if (!current) return;
+    const previousUrl = current.sourcePreviewUrl;
+    const updated = { ...current, sourceBlob, sourcePreviewUrl, durationSeconds };
+    recordingsRef.current = recordingsRef.current.map((recording) => (recording.id === recordingId ? updated : recording));
+    setRecordings(recordingsRef.current);
+    if (previousUrl) window.setTimeout(() => URL.revokeObjectURL(previousUrl), 1000);
+    try {
+      await saveRecording(updated);
+    } catch (error) {
+      const message = `Could not save the added clip: ${describeStorageError(error)}`;
+      setRecordingsSaveError(message);
+      setMediaError(message);
+    }
+  }, []);
+
   const updateCaptionTranslation = useCallback((id: number, translation: string, language: string) => {
     setCaptions((current) => current.map((item) => (
       item.id === id ? { ...item, translation, translationLanguage: language } : item
@@ -1048,8 +1075,8 @@ export function useMediaStudio() {
     setCaptions((current) => current.map(({ translation: _translation, translationLanguage: _language, ...item }) => item));
   }, []);
 
-  const setCaptionTranslationOverlay = useCallback((enabled: boolean, text: string) => {
-    captionTranslationOverlayRef.current = { enabled, text };
+  const setCaptionTranslationOverlay = useCallback((enabled: boolean, text: string, bilingual = false) => {
+    captionTranslationOverlayRef.current = { enabled, text, bilingual };
   }, []);
 
   const removeCaption = useCallback((id: number) => {
@@ -1142,6 +1169,7 @@ export function useMediaStudio() {
     recordingsLoadError,
     recordingsSaveError,
     persistRecordingEdits,
+    replaceRecordingSource,
     loadPersistedRecordings,
     recordingFormat,
     liveCaptionsEnabled,

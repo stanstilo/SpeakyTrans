@@ -162,6 +162,8 @@ type DrawStyledCaptionOptions = {
   activeWordIndex: number;
   activeWordProgress: number;
   captionStyle: CaptionStyle;
+  /** Returns the box dimensions without drawing anything. */
+  measureOnly?: boolean;
 };
 
 /** Draws a timed, word-styled caption and returns its rendered box dimensions. */
@@ -212,6 +214,10 @@ export function drawStyledCaption(
   const paddingY = fontSize * 0.2;
   const boxWidth = Math.min(maxWidth, Math.max(...lines.map((line) => line.width)) + paddingX * 2);
   const boxHeight = lines.length * lineHeight + paddingY * 2;
+  if (options.measureOnly) {
+    context.restore();
+    return { width: boxWidth, height: boxHeight };
+  }
   const boxX = x - boxWidth / 2;
   const boxY = y - boxHeight / 2;
   if (customization.backgroundMode === "custom"
@@ -302,6 +308,29 @@ export function drawStyledCaption(
   });
   context.restore();
   return { width: boxWidth, height: boxHeight };
+}
+
+/** Draws caption blocks stacked top to bottom, centred on `y` but kept inside the canvas. */
+export function drawStyledCaptionStack(
+  context: CanvasRenderingContext2D,
+  blocks: { text: string; options: DrawStyledCaptionOptions }[],
+  x: number,
+  y: number,
+  maxWidth: number,
+  fontSize: number,
+  customization: CaptionCustomization,
+) {
+  const gap = fontSize * 0.2;
+  const heights = blocks.map(({ text, options }) => (
+    drawStyledCaption(context, text, x, y, maxWidth, fontSize, customization, { ...options, measureOnly: true }).height
+  ));
+  const total = heights.reduce((sum, height) => sum + height, 0) + gap * Math.max(0, blocks.length - 1);
+  const margin = fontSize * 0.4;
+  let top = Math.max(margin, Math.min(context.canvas.height - margin - total, y - total / 2));
+  blocks.forEach(({ text, options }, index) => {
+    drawStyledCaption(context, text, x, top + heights[index] / 2, maxWidth, fontSize, customization, options);
+    top += heights[index] + gap;
+  });
 }
 
 /** Light "clean transcription": drops English hesitation sounds only. */

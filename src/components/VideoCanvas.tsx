@@ -1,20 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Aperture, Captions, Check, Maximize2, Mic2, Pause, Play, Shrink, Sparkles, Upload, WandSparkles, X } from "lucide-react";
+import { clipSpeed, getTimelineTime, layoutDuration, toSourceTime } from "../lib/clipLayout";
 import type { CaptionCustomization, CaptionStyle, VideoColorGrade, VideoEffectId, VideoFilter, VideoSegment, VideoTransform, VideoTransition, VisualOverlay } from "../types";
 import type { TemplatePreset } from "../lib/templates";
 import type { CameraBubblePosition, CameraCorner, RecordingSource } from "../lib/screenCapture";
 import {
-  getCaptionAccentIndexes,
   getCaptionBackgroundColor,
   getCaptionFont,
   getCaptionWordTiming,
-  isCaptionWordEmphasized,
 } from "../lib/captionText";
+import { CaptionLine } from "./CaptionLine";
 import { SceneLayer } from "./SceneLayer";
-import { OVERLAY_FONT_SIZE_MAX, OVERLAY_FONT_SIZE_MIN, OVERLAY_FONT_SIZE_STEP } from "../lib/visualOverlays";
+import { getCoverMediaSize, OVERLAY_FONT_SIZE_MAX, OVERLAY_FONT_SIZE_MIN, OVERLAY_FONT_SIZE_STEP, OVERLAY_MEDIA_SIZE_MIN, OVERLAY_MEDIA_SIZE_STEP } from "../lib/visualOverlays";
+import { MediaOverlay } from "./MediaOverlay";
 import { setAudioDelay } from "../lib/audioDelay";
 import { drawForegroundFrame, ForegroundTracker, getPlaybackDelay, settlePlaybackDelay } from "../lib/backgroundRemoval";
-import { resolveMediaDuration } from "../lib/renderEditedVideo";
+import { resolveMediaDuration } from "../lib/mediaDuration";
 import { applyVideoPixelEffects, getCombinedVideoFilter, getVideoEffectTransform, getVideoOverlayEffects, hasCanvasVideoEffects, hasVideoEffect, VIDEO_EFFECTS, VIDEO_EFFECT_CATEGORIES, type VideoEffectCategory } from "../lib/videoEffects";
 import { drawVideoTransition, findActiveTransition, getTransitionDurationForJoin } from "../lib/videoTransitions";
 import { getVideoAspectRatio, getVideoMotionAtTime } from "../lib/videoTransform";
@@ -58,6 +59,8 @@ type Props = {
   mediaUrl: string;
   cleanedAudioUrl: string;
   caption: string;
+  /** Second line under `caption` when both languages are shown; null when only one is. */
+  translatedCaption: string | null;
   captionStart: number | null;
   captionEnd: number | null;
   currentTime: number;
@@ -81,7 +84,9 @@ type Props = {
   onOverlaySelect: (id: string) => void;
   onOverlayEdit: (id: string) => void;
   onOverlayDelete: (id: string) => void;
-  onOverlayFontSizeChange: (id: string, fontSize: number) => void;
+  onOverlayUpdate: (id: string, update: Partial<VisualOverlay>) => void;
+  /** Sound level of picture-in-picture videos. */
+  overlayVolume: number;
   effectsUnavailableReason: string | null;
   volume: number;
   videoDisabled: boolean;
@@ -124,6 +129,7 @@ export function VideoCanvas({
   mediaUrl,
   cleanedAudioUrl,
   caption,
+  translatedCaption,
   captionStart,
   captionEnd,
   currentTime,
@@ -147,7 +153,8 @@ export function VideoCanvas({
   onOverlaySelect,
   onOverlayEdit,
   onOverlayDelete,
-  onOverlayFontSizeChange,
+  onOverlayUpdate,
+  overlayVolume,
   effectsUnavailableReason,
   volume,
   videoDisabled,
@@ -205,8 +212,6 @@ export function VideoCanvas({
   } | null>(null);
   const effectsTriggerRef = useRef<HTMLButtonElement>(null);
   const effectsPopoverRef = useRef<HTMLDivElement>(null);
-  const captionViewportRef = useRef<HTMLDivElement>(null);
-  const captionWordRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const captionPositionUpdater = useRef<(time: number) => void>(() => {});
   const activeWordIndexRef = useRef(0);
   const cleanedAudioRef = useRef<HTMLAudioElement>(null);
@@ -234,15 +239,11 @@ export function VideoCanvas({
   const canvasMode = readsPixels ? "cpu" : "gpu";
   const processedCanvasActive = usesCutout || readsPixels
     || hasVideoEffect(videoEffects, "stop-motion");
-  const motion = getVideoMotionAtTime(videoTransform, currentTime, videoRef.current?.duration ?? 0);
+  const motion = getVideoMotionAtTime(videoTransform, currentTime, layoutDuration(segments, videoRef.current?.duration ?? 0));
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.volume = Math.min(1, Math.max(0, volume));
   }, [videoRef, volume, mediaUrl]);
-
-  useEffect(() => {
-    if (videoRef.current) videoRef.current.playbackRate = videoTransform.speed;
-  }, [mediaUrl, videoRef, videoTransform.speed]);
 
   useEffect(() => {
     const file = colorGrade.backgroundImage;
@@ -793,8 +794,12 @@ export function VideoCanvas({
     let cleanTailPlayRejected = false;
     const previewVolume = audioMuted || cleanedAudioUrl ? 0 : volume;
     const cleanedPreviewVolume = audioMuted ? 0 : volume;
+    const matchRate = (segment: VideoSegment, ...elements: Array<HTMLMediaElement | null>) => elements.forEach((element) => {
+      const rate = videoTransform.speed * clipSpeed(segment);
+      if (element && Math.abs(element.playbackRate - rate) > 1e-3) element.playbackRate = rate;
+    });
     const paint = () => {
-      const active = findActiveTransition(segments, transitions, mainVideo.currentTime);
+      const active = findActiveTransition(segments, transitions, getTimelineTime(mainVideo));
       const ordered = [...segments].sort((first, second) => first.start - second.start);
       const audioTail = ordered.slice(0, -1).map((from, index) => {
         const to = ordered[index + 1];
@@ -802,7 +807,7 @@ export function VideoCanvas({
         if (transition?.type !== "j-l-cut" || transition.audioMode !== "l-cut") return null;
         const duration = getTransitionDurationForJoin(transitions, from, to);
         const start = to.start + duration;
-        const progress = (mainVideo.currentTime - start) / duration;
+        const progress = (getTimelineTime(mainVideo) - start) / duration;
         return duration > 0 && progress >= 0 && progress < 1 ? { from, to, duration, progress } : null;
       }).find(Boolean);
       const transitionVisible = active && frame.clientWidth > 0 && frame.clientHeight > 0
@@ -810,7 +815,8 @@ export function VideoCanvas({
         : null;
       if (active && frame.clientWidth > 0 && frame.clientHeight > 0) {
         const duration = getTransitionDurationForJoin(transitions, active.from, active.to);
-        const incomingTime = duration > 0 ? active.to.start + active.progress * duration : active.to.start;
+        const incomingTime = toSourceTime(active.to, active.to.start + active.progress * duration);
+        matchRate(active.to, incomingVideo, cleanedIncomingAudio);
         if (incomingVideo.readyState >= HTMLMediaElement.HAVE_METADATA
           && Math.abs(incomingVideo.currentTime - incomingTime) > (playing ? 0.18 : 0.015)) {
           incomingVideo.currentTime = incomingTime;
@@ -827,7 +833,7 @@ export function VideoCanvas({
         incomingVideo.muted = previewVolume === 0;
         incomingVideo.volume = Math.max(0, Math.min(1, previewVolume * incomingMix));
         if (cleanedIncomingAudio && cleanedAudioUrl && cleanedIncomingAudio.readyState >= HTMLMediaElement.HAVE_METADATA) {
-          const desiredCleanTime = active.to.start + active.progress * getTransitionDurationForJoin(transitions, active.from, active.to);
+          const desiredCleanTime = incomingTime;
           if (Math.abs(cleanedIncomingAudio.currentTime - desiredCleanTime) > (playing ? 0.18 : 0.015)) cleanedIncomingAudio.currentTime = desiredCleanTime;
           cleanedIncomingAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * incomingMix));
           if (playing && incomingMix > 0 && cleanedIncomingAudio.paused && !cleanIncomingPlayPending && !cleanIncomingPlayRejected) {
@@ -860,6 +866,7 @@ export function VideoCanvas({
         }
       } else if (audioTail) {
         const tailProgress = audioTail.progress;
+        matchRate(audioTail.from, tailVideo, cleanedTailAudio);
         mainVideo.volume = Math.max(0, Math.min(1, previewVolume * tailProgress));
         cleanedAudioMixRef.current = tailProgress;
         if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * tailProgress));
@@ -871,7 +878,7 @@ export function VideoCanvas({
           if (!cleanedIncomingAudio.paused) cleanedIncomingAudio.pause();
         }
         if (cleanedTailAudio && cleanedAudioUrl && cleanedTailAudio.readyState >= HTMLMediaElement.HAVE_METADATA) {
-          const tailTime = audioTail.from.end + tailProgress * audioTail.duration;
+          const tailTime = toSourceTime(audioTail.from, audioTail.from.end + tailProgress * audioTail.duration);
           if (Math.abs(cleanedTailAudio.currentTime - tailTime) > (playing ? 0.18 : 0.015)) cleanedTailAudio.currentTime = tailTime;
           cleanedTailAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * (1 - tailProgress)));
           if (playing && cleanedTailAudio.paused && !cleanTailPlayPending && !cleanTailPlayRejected) {
@@ -885,7 +892,7 @@ export function VideoCanvas({
             });
           }
         }
-        const tailTime = audioTail.from.end + tailProgress * audioTail.duration;
+        const tailTime = toSourceTime(audioTail.from, audioTail.from.end + tailProgress * audioTail.duration);
         if (tailVideo.readyState >= HTMLMediaElement.HAVE_METADATA
           && Math.abs(tailVideo.currentTime - tailTime) > (playing ? 0.18 : 0.015)) tailVideo.currentTime = tailTime;
         tailVideo.muted = previewVolume === 0;
@@ -976,7 +983,7 @@ export function VideoCanvas({
       }
       canvas.style.opacity = "0";
     };
-  }, [mediaUrl, playing, segments, transitions, isCapturing, videoDisabled, videoEffects, videoFilter, colorGrade, audioMuted, cleanedAudioUrl, volume, onError, videoRef, frameSize, orientation, readsPixels, usesCutout, replacementBackground]);
+  }, [mediaUrl, playing, segments, transitions, isCapturing, videoDisabled, videoEffects, videoFilter, colorGrade, audioMuted, cleanedAudioUrl, volume, onError, videoRef, frameSize, orientation, readsPixels, usesCutout, replacementBackground, videoTransform.speed]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1066,7 +1073,9 @@ export function VideoCanvas({
     }
   }
 
-  const activeText = caption || (translationEnabled && translationPending ? "Translating…" : "");
+  const bilingual = translatedCaption !== null;
+  const translatedText = bilingual ? translatedCaption || (caption && translationPending ? "Translating…" : "") : "";
+  const activeText = caption || (!bilingual && translationEnabled && translationPending ? "Translating…" : "");
   const previewText = activeText || (!translationEnabled && !mediaUrl && !isCapturing
     ? template?.caption.join(" ") ?? "Your next story, beautifully understood."
     : "");
@@ -1126,18 +1135,18 @@ export function VideoCanvas({
     width: cameraBubbleDiameter,
   };
   const [activeWordIndex, setActiveWordIndex] = useState(0);
+  const [translatedWordIndex, setTranslatedWordIndex] = useState(0);
+  const translatedWords = translatedText.trim().split(/\s+/).filter(Boolean);
   const captionWords = previewText.trim().split(/\s+/).filter(Boolean);
   const isLiveCapture = isRecording || isCapturing;
   const visibleWordIndex = isLiveCapture ? captionWords.length - 1 : activeWordIndex;
-  const accentWordIndexes = getCaptionAccentIndexes(
-    captionWords.length,
-    captionCustomization.accentPlacement,
-    captionCustomization.accentWordCount,
-    captionId === null ? [] : captionCustomization.manualWordSelections[captionId] ?? [],
-  );
-  const hasCaptionTiming = !isCapturing && !translationPending && captionStart !== null && captionEnd !== null && captionEnd > captionStart;
+  const hasCaptionTiming = !isCapturing && (bilingual || !translationPending) && captionStart !== null && captionEnd !== null && captionEnd > captionStart;
+  const hasTranslatedTiming = hasCaptionTiming && !translationPending;
   function updateActiveWord(time: number) {
     if (!showCaptionOverlay || !previewText || captionWords.length === 0) return;
+    setTranslatedWordIndex(hasTranslatedTiming && captionStart !== null && captionEnd !== null
+      ? getCaptionWordTiming(translatedText, time - CAPTION_SYNC_DELAY, captionStart, captionEnd).index
+      : translatedWords.length - 1);
     if (!hasCaptionTiming || captionStart === null || captionEnd === null) {
       const lastIndex = captionWords.length - 1;
       if (activeWordIndexRef.current !== lastIndex) {
@@ -1156,9 +1165,9 @@ export function VideoCanvas({
 
   useLayoutEffect(() => {
     if (playing) return;
-    const time = videoRef.current?.currentTime;
+    const time = videoRef.current ? getTimelineTime(videoRef.current) : undefined;
     updateActiveWord(time !== undefined && Number.isFinite(time) ? time : currentTime);
-  }, [captionEnd, captionStart, captionCustomization.fontSize, currentTime, hasCaptionTiming, isFullscreen, orientation, playing, previewText, showCaptionOverlay]);
+  }, [captionEnd, captionStart, captionCustomization.fontSize, currentTime, hasCaptionTiming, hasTranslatedTiming, isFullscreen, orientation, playing, previewText, showCaptionOverlay, translatedText]);
 
   captionPositionUpdater.current = updateActiveWord;
 
@@ -1168,40 +1177,24 @@ export function VideoCanvas({
     let frameId = 0;
     const updateFrame = () => {
       if (video.paused || video.ended) return;
-      captionPositionUpdater.current(video.currentTime - (usesCutout ? getPlaybackDelay() : 0));
+      captionPositionUpdater.current(getTimelineTime(video) - (usesCutout ? getPlaybackDelay() : 0));
       frameId = requestAnimationFrame(updateFrame);
     };
     frameId = requestAnimationFrame(updateFrame);
     return () => {
       cancelAnimationFrame(frameId);
-      if (video.paused || video.ended) captionPositionUpdater.current(video.currentTime);
+      if (video.paused || video.ended) captionPositionUpdater.current(getTimelineTime(video));
     };
   }, [captionEnd, captionStart, hasCaptionTiming, mediaUrl, playing, previewText, usesCutout, videoRef]);
 
-  useLayoutEffect(() => {
-    const viewport = captionViewportRef.current;
-    if (!viewport) return;
-    const activeWordEl = captionWordRefs.current[visibleWordIndex];
-
-    if ((!hasCaptionTiming && !isLiveCapture) || !activeWordEl) {
-      viewport.scrollLeft = 0;
-      return;
-    }
-
-    const wordLeft = activeWordEl.offsetLeft;
-    const wordRight = wordLeft + activeWordEl.offsetWidth;
-
-    if (isLiveCapture) {
-      // Newest word sits at the right edge, so preceding words stay readable.
-      viewport.scrollLeft = Math.max(0, wordRight - viewport.clientWidth + 16);
-      return;
-    }
-
-    // Timed playback keeps the paging behaviour.
-    if (wordLeft < viewport.scrollLeft + 12 || wordRight > viewport.scrollLeft + viewport.clientWidth - 16) {
-      viewport.scrollLeft = Math.max(0, wordLeft - 12);
-    }
-  }, [captionCustomization, captionEnd, captionStart, hasCaptionTiming, isFullscreen, isLiveCapture, captionStyle, captionBounds, captionZoom, orientation, previewText, showCaptionOverlay, visibleWordIndex]);
+  const captionLineProps = {
+    captionId,
+    customization: captionCustomization,
+    fontSize: normalCaptionFontSize,
+    live: isLiveCapture,
+    viewportStyle: captionViewportStyle,
+    layoutKey: [isFullscreen, orientation, captionBounds?.width, captionBounds?.height].join("|"),
+  };
 
   function startOverlayDrag(event: React.PointerEvent<HTMLDivElement>, id: string) {
     if (event.button !== 0 || isCapturing || !frameRef.current) return;
@@ -1228,16 +1221,20 @@ export function VideoCanvas({
     onOverlayPositionChange(drag.id, positionX, positionY);
   }
 
-  function renderOverlayToolbar(overlay: VisualOverlay, positionY: number) {
+  function renderOverlayToolbar(overlay: VisualOverlay, positionY: number, media?: { size: number; aspect: number }) {
     if (selectedOverlayId !== overlay.id || isCapturing) return null;
     const size = overlay.fontSize ?? 7;
     // Keep the whole toolbar inside the frame when the overlay is near a side.
     const center = frameSize.width * (overlay.positionX ?? (overlay.style === "lower-third" ? 22 : 50)) / 100;
-    const halfWidth = Math.min(frameSize.width / 2, overlay.kind === "text" ? 104 : 38);
+    const halfWidth = Math.min(frameSize.width / 2, overlay.kind === "text" ? 104 : overlay.kind === "video" ? 142 : 112);
     const shift = Math.max(halfWidth, Math.min(frameSize.width - halfWidth, center)) - center;
     const resize = (change: number) => {
       onOverlayEditStart();
-      onOverlayFontSizeChange(overlay.id, Math.min(OVERLAY_FONT_SIZE_MAX, Math.max(OVERLAY_FONT_SIZE_MIN, size + change)));
+      onOverlayUpdate(overlay.id, { fontSize: Math.min(OVERLAY_FONT_SIZE_MAX, Math.max(OVERLAY_FONT_SIZE_MIN, size + change)) });
+    };
+    const update = (change: Partial<VisualOverlay>) => {
+      onOverlayEditStart();
+      onOverlayUpdate(overlay.id, change);
     };
     return (
       <div
@@ -1254,6 +1251,13 @@ export function VideoCanvas({
           <span>{size}%</span>
           <button type="button" onClick={() => resize(OVERLAY_FONT_SIZE_STEP)} disabled={size >= OVERLAY_FONT_SIZE_MAX} aria-label="Larger text">A+</button>
         </>}
+        {media && <>
+          <button type="button" onClick={() => update({ size: Math.max(OVERLAY_MEDIA_SIZE_MIN, media.size - OVERLAY_MEDIA_SIZE_STEP) })} disabled={media.size <= OVERLAY_MEDIA_SIZE_MIN} aria-label="Smaller" title="Smaller">−</button>
+          <span>{Math.round(media.size)}%</span>
+          <button type="button" onClick={() => update({ size: Math.min(100, media.size + OVERLAY_MEDIA_SIZE_STEP) })} disabled={media.size >= 100} aria-label="Larger" title="Larger">+</button>
+          <button type="button" onClick={() => update({ size: getCoverMediaSize(media.aspect, frameSize.width / Math.max(1, frameSize.height)), positionX: 50, positionY: 50 })} title="Cover the whole picture">Fill</button>
+        </>}
+        {overlay.kind === "video" && <button type="button" aria-pressed={Boolean(overlay.muted)} onClick={() => update({ muted: !overlay.muted })}>{overlay.muted ? "Unmute" : "Mute"}</button>}
         <button type="button" className="danger" onClick={() => onOverlayDelete(overlay.id)}>Delete</button>
       </div>
     );
@@ -1264,7 +1268,7 @@ export function VideoCanvas({
   }
 
   function handleTimeUpdate(video: HTMLVideoElement) {
-    if (!resolvingDuration.current) onTimeChange(video.currentTime);
+    if (!resolvingDuration.current) onTimeChange(getTimelineTime(video));
   }
 
   return (
@@ -1398,7 +1402,7 @@ export function VideoCanvas({
               }}
               onLoadedMetadata={(event) => {
                 const video = event.currentTarget;
-                onTimeChange(video.currentTime);
+                onTimeChange(getTimelineTime(video));
                 if (Number.isFinite(video.duration)) onDurationChange(video.duration);
                 else if (mediaUrl && !isCapturing) {
                   // Browser-recorded WebM has no duration until scanned; resolve it so trim/cut/export work.
@@ -1520,12 +1524,12 @@ export function VideoCanvas({
               <div className="art-table"><span /><i /></div>
             </div>
           )}
-          {overlays.filter((overlay) => currentTime >= overlay.start && currentTime < overlay.end).map((overlay) => {
+          {overlays.filter((overlay) => (overlay.kind === "video" ? !isCapturing && Boolean(mediaUrl) : currentTime >= overlay.start && currentTime < overlay.end)).map((overlay) => {
             const selected = selectedOverlayId === overlay.id;
             const style = overlay.style ?? "standard";
             const animation = overlay.animation ?? "none";
             const positionX = overlay.positionX ?? (style === "lower-third" ? 22 : 50);
-            const positionY = overlay.positionY ?? (style === "lower-third" ? 78 : style === "title" ? 32 : 20);
+            const positionY = overlay.positionY ?? (overlay.kind !== "text" ? 50 : style === "lower-third" ? 78 : style === "title" ? 32 : 20);
             const interactionProps = {
               onPointerDown: (event: React.PointerEvent<HTMLDivElement>) => startOverlayDrag(event, overlay.id),
               onPointerMove: moveOverlayDrag,
@@ -1538,17 +1542,28 @@ export function VideoCanvas({
               top: `${positionY}%`,
               transform: "translate(-50%, -50%)",
             };
-            if (overlay.kind === "image" && overlayAssetUrls[overlay.id]) {
+            if ((overlay.kind === "image" || overlay.kind === "video") && overlayAssetUrls[overlay.id]) {
               return (
-                <div
+                <MediaOverlay
                   key={overlay.id}
-                  className={`visual-overlay-target visual-overlay-image-wrapper${selected ? " selected" : ""}`}
-                  style={placementStyle}
-                  {...interactionProps}
-                >
-                  {renderOverlayToolbar(overlay, positionY)}
-                  <img className="visual-overlay-image" src={overlayAssetUrls[overlay.id]} alt={overlay.name || "Visual emphasis"} />
-                </div>
+                  overlay={overlay}
+                  url={overlayAssetUrls[overlay.id]}
+                  frameWidth={frameSize.width}
+                  frameHeight={frameSize.height}
+                  positionX={positionX}
+                  positionY={positionY}
+                  selected={selected && !isCapturing}
+                  mainVideoRef={videoRef}
+                  currentTime={currentTime}
+                  playing={playing}
+                  speed={videoTransform.speed}
+                  volume={overlay.muted ? 0 : (overlay.volume ?? 1) * overlayVolume}
+                  getDelay={() => (usesCutout ? getPlaybackDelay() : 0)}
+                  dragProps={interactionProps}
+                  renderToolbar={(media) => renderOverlayToolbar(overlay, positionY, media)}
+                  onResizeStart={onOverlayEditStart}
+                  onResize={(size) => onOverlayUpdate(overlay.id, { size })}
+                />
               );
             }
             if (overlay.kind !== "text" || !overlay.text) return null;
@@ -1587,59 +1602,22 @@ export function VideoCanvas({
           {!isCapturing && !mediaUrl && <span className="sample-label"><Aperture size={12} /> Sample preview</span>}
           {showCaptionOverlay && previewText && (
             <div
-              className={`caption-overlay caption-${captionStyle}${captionBounds ? " caption-resized" : ""}${!mediaUrl && !isCapturing ? " caption-preview-placeholder" : ""}`}
+              className={`caption-overlay caption-${captionStyle}${bilingual ? " caption-bilingual" : ""}${captionBounds ? " caption-resized" : ""}${!mediaUrl && !isCapturing ? " caption-preview-placeholder" : ""}`}
               aria-live="polite"
               aria-label="Video captions. Drag a resize handle to resize the caption box, or use the mouse wheel to zoom the text."
               title="Drag the edge handles to resize; scroll to zoom the text."
               onWheel={zoomCaption}
               style={captionOverlayStyle}
             >
-              <div ref={captionViewportRef} className="caption-scroll-viewport" style={captionViewportStyle}>
-                <span className="caption-text-row">
-                  {captionWords.map((word, index) => {
-                    const emphasized = isCaptionWordEmphasized(word, captionCustomization);
-                    const active = index === visibleWordIndex;
-                    const pill = active && captionCustomization.activeHighlight === "pill";
-                    const fill = active && captionCustomization.activeHighlight === "fill";
-                    const underline = active && captionCustomization.activeHighlight === "underline";
-                    const accented = accentWordIndexes.has(index) || fill;
-                    const revealClass = active && captionCustomization.revealAnimation !== "none"
-                      ? ` caption-reveal-${captionCustomization.revealAnimation}`
-                      : "";
-                    return (
-                    <span
-                      ref={(element) => { captionWordRefs.current[index] = element; }}
-                      className={`caption-word${active ? " caption-word-active" : ""}${revealClass}`}
-                      key={`${index}-${word}`}
-                      style={{
-                        visibility: index <= visibleWordIndex ? "visible" : "hidden",
-                        color: pill ? captionCustomization.primaryColor : accented ? captionCustomization.secondaryColor : captionCustomization.primaryColor,
-                        backgroundColor: pill ? captionCustomization.secondaryColor : "transparent",
-                        borderBottom: underline ? `0.12em solid ${captionCustomization.secondaryColor}` : "none",
-                        borderRadius: pill ? "0.22em" : undefined,
-                        padding: pill ? "0.02em 0.16em" : undefined,
-                        fontFamily: captionFont.family,
-                        fontSize: `${normalCaptionFontSize * (emphasized && captionCustomization.emphasisStyle === "scale" ? 1.14 : 1)}px`,
-                        fontWeight: emphasized && captionCustomization.emphasisStyle === "bold" ? 900 : captionFont.weight,
-                        textTransform: emphasized && captionCustomization.emphasisStyle === "uppercase" ? "uppercase" : undefined,
-                        textShadow: emphasized && captionCustomization.emphasisStyle === "glow"
-                          ? `0 0 0.45em ${captionCustomization.secondaryColor}`
-                          : captionCustomization.shadow ? "0 2px 6px rgba(0,0,0,.7)" : "none",
-                        WebkitTextStroke: captionCustomization.strokeWidth > 0
-                          ? `${captionCustomization.strokeWidth}px ${captionCustomization.strokeColor}`
-                          : undefined,
-                        transition: "color .16s ease, background-color .16s ease",
-                        ...(active && captionCustomization.revealAnimation === "typewriter"
-                          ? { animationTimingFunction: `steps(${Math.max(1, Array.from(word).length)}, end)` }
-                          : {}),
-                      }}
-                    >
-                      {word}
-                    </span>
-                    );
-                  })}
-                </span>
-              </div>
+              <CaptionLine {...captionLineProps} words={captionWords} visibleWordIndex={visibleWordIndex} timed={hasCaptionTiming} />
+              {translatedWords.length > 0 && (
+                <CaptionLine
+                  {...captionLineProps}
+                  words={translatedWords}
+                  visibleWordIndex={hasTranslatedTiming ? translatedWordIndex : translatedWords.length - 1}
+                  timed={hasTranslatedTiming}
+                />
+              )}
               <span className="caption-interaction-hint" aria-hidden="true">Drag to resize · scroll to zoom</span>
               {CAPTION_RESIZE_HANDLES.map((handle) => (
                 <button

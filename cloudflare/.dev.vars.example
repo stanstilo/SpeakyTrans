@@ -15,6 +15,7 @@ VOICE_ELEVENLABS_COST_PER_MILLION_CHARS=
 GEMINI_API_KEY=
 EDITOR_AGENT_MODEL=@cf/mistralai/mistral-small-3.1-24b-instruct
 # AI media models are set in wrangler.toml; only the optional fallback keys belong here.
+POLLINATIONS_API_KEY=
 REPLICATE_API_TOKEN=
 FAL_KEY=
 PYTHON_MEDIA_API_URL=

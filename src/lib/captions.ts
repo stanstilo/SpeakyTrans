@@ -10,12 +10,12 @@ function formatTime(seconds: number): string {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(remainingSeconds).padStart(2, "0")},${String(fraction).padStart(3, "0")}`;
 }
 
-/** Builds SRT. When `segments` are given, timings follow the trimmed/cut output video. */
-export function captionsToSrt(captions: Caption[], segments: VideoSegment[] = [], transitions: VideoTransition[] = []): string {
+/** Builds SRT. When `segments` are given, timings follow the trimmed/cut output video, played at `speed`. */
+export function captionsToSrt(captions: Caption[], segments: VideoSegment[] = [], transitions: VideoTransition[] = [], speed = 1): string {
   return mapCaptionsToOutput(captions.filter((caption) => caption.text.trim()), segments, transitions)
     .map(
       (caption, index) =>
-        `${index + 1}\n${formatTime(caption.start)} --> ${formatTime(caption.end)}\n${caption.text}${caption.translation ? `\n${caption.translation}` : ""}`,
+        `${index + 1}\n${formatTime(caption.start / speed)} --> ${formatTime(caption.end / speed)}\n${caption.text}${caption.translation ? `\n${caption.translation}` : ""}`,
     )
     .join("\n\n");
 }

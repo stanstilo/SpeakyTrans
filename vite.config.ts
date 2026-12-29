@@ -35,6 +35,8 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
+    // Loaded on demand. Without this the dev server reloads the page, losing the open project, on their first use.
+    include: ["mediabunny", "@mediapipe/tasks-vision", "@huggingface/transformers", "@sapphi-red/web-noise-suppressor"],
     exclude: ["@libmedia/avtranscoder"],
   },
 });

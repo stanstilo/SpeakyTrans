@@ -12,7 +12,7 @@ export const MEDIA_TASKS = [
 ] as const;
 
 export type MediaTask = (typeof MEDIA_TASKS)[number];
-type MediaProvider = "cloudflare" | "elevenlabs" | "replicate" | "fal" | "python";
+type MediaProvider = "cloudflare" | "elevenlabs" | "pollinations" | "replicate" | "fal" | "python";
 type AuthenticatedUser = { id: string; token: string };
 type MediaInput = {
   task: MediaTask;
@@ -60,6 +60,9 @@ export type MediaEnv = {
   ELEVENLABS_API_KEY?: string;
   ELEVENLABS_MEDIA_MODELS?: string;
   ELEVENLABS_MEDIA_FIELDS?: string;
+  POLLINATIONS_API_KEY?: string;
+  POLLINATIONS_MEDIA_MODELS?: string;
+  POLLINATIONS_MEDIA_FIELDS?: string;
   REPLICATE_API_TOKEN?: string;
   REPLICATE_MEDIA_MODELS?: string;
   REPLICATE_MEDIA_FIELDS?: string;
@@ -258,9 +261,12 @@ function providerList(input: MediaInput, env: MediaEnv): MediaProvider[] {
   const elevenlabs = readModelMap(env.ELEVENLABS_MEDIA_MODELS);
   const replicate = readModelMap(env.REPLICATE_MEDIA_MODELS);
   const fal = readModelMap(env.FAL_MEDIA_MODELS);
+  const pollinations = readModelMap(env.POLLINATIONS_MEDIA_MODELS);
   return [
     ...(env.AI && cloudflare[input.task] ? ["cloudflare" as const] : []),
     ...(env.ELEVENLABS_API_KEY && elevenlabs[input.task] ? ["elevenlabs" as const] : []),
+    // Free credit comes before the paid fallbacks.
+    ...(env.POLLINATIONS_API_KEY && pollinations[input.task] ? ["pollinations" as const] : []),
     ...(env.FAL_KEY && fal[input.task] ? ["fal" as const] : []),
     ...(env.REPLICATE_API_TOKEN && replicate[input.task] ? ["replicate" as const] : []),
     ...(env.PYTHON_MEDIA_API_URL && env.PYTHON_MEDIA_API_TOKEN ? ["python" as const] : []),
@@ -272,9 +278,11 @@ function getProviderCapabilities(env: MediaEnv) {
   const elevenlabs = readModelMap(env.ELEVENLABS_MEDIA_MODELS);
   const replicate = readModelMap(env.REPLICATE_MEDIA_MODELS);
   const fal = readModelMap(env.FAL_MEDIA_MODELS);
+  const pollinations = readModelMap(env.POLLINATIONS_MEDIA_MODELS);
   return [
     { id: "cloudflare", name: "Cloudflare Workers AI", tasks: env.AI ? Object.keys(cloudflare) : [] },
     { id: "elevenlabs", name: "ElevenLabs", tasks: env.ELEVENLABS_API_KEY ? Object.keys(elevenlabs) : [] },
+    { id: "pollinations", name: "Pollinations", tasks: env.POLLINATIONS_API_KEY ? Object.keys(pollinations) : [] },
     { id: "fal", name: "fal.ai", tasks: env.FAL_KEY ? Object.keys(fal) : [] },
     { id: "replicate", name: "Replicate", tasks: env.REPLICATE_API_TOKEN ? Object.keys(replicate) : [] },
     { id: "python", name: "Self-hosted Python", tasks: env.PYTHON_MEDIA_API_URL && env.PYTHON_MEDIA_API_TOKEN ? MEDIA_TASKS : [] },
@@ -284,6 +292,7 @@ function getProviderCapabilities(env: MediaEnv) {
 function modelFor(provider: MediaProvider, task: MediaTask, env: MediaEnv) {
   if (provider === "cloudflare") return readModelMap(env.CLOUDFLARE_AI_MEDIA_MODELS)[task];
   if (provider === "elevenlabs") return readModelMap(env.ELEVENLABS_MEDIA_MODELS)[task];
+  if (provider === "pollinations") return readModelMap(env.POLLINATIONS_MEDIA_MODELS)[task];
   if (provider === "replicate") return readModelMap(env.REPLICATE_MEDIA_MODELS)[task];
   if (provider === "fal") return readModelMap(env.FAL_MEDIA_MODELS)[task];
   return undefined;
@@ -322,6 +331,7 @@ function mediaInput(input: MediaInput, provider: MediaProvider, env: MediaEnv, s
   };
   const fieldConfig = provider === "cloudflare" ? env.CLOUDFLARE_AI_MEDIA_FIELDS
     : provider === "elevenlabs" ? env.ELEVENLABS_MEDIA_FIELDS
+    : provider === "pollinations" ? env.POLLINATIONS_MEDIA_FIELDS
     : provider === "replicate" ? env.REPLICATE_MEDIA_FIELDS
       : provider === "fal" ? env.FAL_MEDIA_FIELDS : undefined;
   const mapping = readInputFieldMap(fieldConfig)[input.task];
@@ -602,6 +612,13 @@ async function elevenLabsError(response: Response) {
   return `ElevenLabs rejected the request (${response.status})${reason}.`;
 }
 
+function pollinationsError(status: number) {
+  if (status === 401 || status === 403) return `Pollinations did not accept the API key or model (${status}).`;
+  if (status === 402) return "Pollinations credit is used up or restricted (402).";
+  if (status === 429) return "Pollinations is receiving too many requests (429).";
+  return `Pollinations rejected the request (${status}).`;
+}
+
 // Replicate only accepts data URLs for small files, so larger images go through its file API.
 async function replicateSourceUrl(token: string, source: MediaInput["sourceImage"]) {
   if (!source) return undefined;
@@ -696,6 +713,34 @@ async function submitProvider(env: MediaEnv, job: MediaJob, input: MediaInput, p
     return;
   }
 
+  if (provider === "pollinations") {
+    if (!env.POLLINATIONS_API_KEY || !model) throw new Error("Pollinations is not configured for this task.");
+    const { width, height, ...values } = mediaInput(input, provider, env);
+    const response = await fetch("https://gen.pollinations.ai/v1/images/generations", {
+      method: "POST",
+      headers: { authorization: `Bearer ${env.POLLINATIONS_API_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        ...values,
+        model,
+        size: `${width}x${height}`,
+        response_format: "b64_json",
+        // Identical requests return a shared cached image, so each generation needs its own seed.
+        seed: crypto.getRandomValues(new Uint32Array(1))[0] >>> 1,
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!response.ok) throw new Error(pollinationsError(response.status));
+    const body = await readProviderJson(response, "Pollinations");
+    const image = Array.isArray(body.data) ? (body.data[0] as { b64_json?: unknown } | undefined)?.b64_json : undefined;
+    if (typeof image !== "string" || !image) throw new Error("Pollinations did not return an image.");
+    const asset = await storeInlineAsset(env, job.ownerId, job.id, job.task, decodeBase64(image));
+    if ("externalUrl" in asset) throw new Error("Pollinations did not return an image.");
+    job.assetKey = asset.key;
+    job.mimeType = asset.mimeType;
+    job.status = "completed";
+    return;
+  }
+
   if (provider === "replicate") {
     if (!env.REPLICATE_API_TOKEN || !model) throw new Error("Replicate is not configured for this task.");
     if (!/^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9._-]*$/i.test(model)) throw new Error("Replicate model configuration is invalid.");
@@ -772,7 +817,7 @@ async function createGeneration(request: Request, env: MediaEnv, user: Authentic
   const providers = providerList(input, env);
   if (!providers.length) {
     return jsonResponse({
-      error: "AI media generation is not configured. Configure Workers AI models, Replicate or fal.ai credentials and models, or the self-hosted Python fallback.",
+      error: "AI media generation is not configured. Configure Workers AI models, Pollinations, Replicate or fal.ai credentials and models, or the self-hosted Python fallback.",
     }, 503);
   }
   const now = Date.now();
@@ -879,7 +924,7 @@ async function completeProviderOutput(env: MediaEnv, job: MediaJob, output: unkn
 async function getGeneration(env: MediaEnv, user: AuthenticatedUser, id: string) {
   const job = await loadJob(env, user.id, id);
   if (!job) return jsonResponse({ error: "Generation job was not found or has expired." }, 404);
-  if (job.status !== "pending" || job.provider === "cloudflare" || job.provider === "elevenlabs") return jsonResponse(publicJob(job));
+  if (job.status !== "pending" || job.provider === "cloudflare" || job.provider === "elevenlabs" || job.provider === "pollinations") return jsonResponse(publicJob(job));
   try {
     const result = await pollProvider(env, job);
     if (result.state === "pending") return jsonResponse(publicJob(job), 202);

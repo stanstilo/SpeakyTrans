@@ -144,11 +144,18 @@ export type RecordedVideo = {
   createdAt: number;
 };
 
-/** A kept range of the source video, in source-time seconds. Gaps between segments are cut out of the export. */
+/** A clip on the timeline, in seconds. Gaps between clips are skipped in playback and export. */
 export type VideoSegment = {
   id: string;
   start: number;
   end: number;
+  /** Where the clip begins in the video file. Left out while that is the same as `start`. */
+  offset?: number;
+  /** The part of the file this clip's footage covers, so trimming can't reach into other added videos. */
+  sourceMin?: number;
+  sourceMax?: number;
+  /** 0.5 plays this clip in half-speed slow motion, taking twice as long on the timeline. Left out for normal speed. */
+  speed?: number;
 };
 
 export type VideoTransitionId =
@@ -178,7 +185,7 @@ export type ScenePlacement = "intro" | "outro" | "between";
 export type VisualOverlay = {
   id: string;
   /** For a scene, `text` is its title and may be empty. */
-  kind: "text" | "image" | "scene";
+  kind: "text" | "image" | "video" | "scene";
   scene?: SceneId;
   placement?: ScenePlacement;
   start: number;
@@ -194,6 +201,14 @@ export type VisualOverlay = {
   alignment?: "left" | "center" | "right";
   positionX?: number;
   positionY?: number;
+  /** Images and videos: width as a percentage of the frame's width, and shape as width / height. */
+  size?: number;
+  aspect?: number;
+  /** Videos: where in the file it starts playing, how long the file is, and its sound. */
+  sourceOffset?: number;
+  sourceDuration?: number;
+  volume?: number;
+  muted?: boolean;
 };
 
 /** A piece of the voiceover audio placed on the timeline. `offset` is where the clip begins inside the audio file. */
@@ -256,6 +271,8 @@ export type RecordedVideoEdits = {
   sourceLanguage: string;
   translationEnabled: boolean;
   targetLanguage: string;
+  /** Shows the spoken text with its translation underneath, instead of the translation alone. */
+  bilingualCaptions?: boolean;
 };
 
 export type SpeechRecognitionAlternative = {

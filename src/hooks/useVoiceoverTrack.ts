@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PersistedVoiceoverTrack, VoiceoverClip, VoiceoverTrack } from "../types";
 import { createId } from "../lib/timeline";
-import { resolveMediaDuration } from "../lib/renderEditedVideo";
+import { resolveMediaDuration } from "../lib/mediaDuration";
 
-function getAudioMimeType(): string | undefined {
+export function getAudioMimeType(): string | undefined {
   if (typeof MediaRecorder === "undefined") return undefined;
   return ["audio/webm;codecs=opus", "audio/mp4", "audio/webm"]
     .find((mimeType) => MediaRecorder.isTypeSupported(mimeType));

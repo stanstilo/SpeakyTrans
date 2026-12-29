@@ -115,9 +115,12 @@ npx wrangler pages secret put AZURE_SPEECH_REGION --project-name speakytrans-med
 npx wrangler pages secret put AZURE_SPEECH_ENDPOINT --project-name speakytrans-media
 npx wrangler pages secret put ELEVENLABS_API_KEY --project-name speakytrans-media
 npx wrangler pages secret put SUPABASE_SERVICE_ROLE_KEY --project-name speakytrans-media
+npx wrangler pages secret put POLLINATIONS_API_KEY --project-name speakytrans-media
 npx wrangler pages secret put FAL_KEY --project-name speakytrans-media
 npx wrangler pages secret put REPLICATE_API_TOKEN --project-name speakytrans-media
 npx wrangler pages secret put GEMINI_API_KEY --project-name speakytrans-media
+npx wrangler pages secret put POLLINATIONS_API_KEY --project-name speakytrans-media
+
 
 ## to check all secrets
 npx wrangler pages secret list --project-name speakytrans-media

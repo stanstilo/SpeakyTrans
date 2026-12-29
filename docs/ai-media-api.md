@@ -8,9 +8,10 @@ The fallback order is:
 
 1. Cloudflare (Workers AI for images, a partner model for video)
 2. ElevenLabs (music and sound effects)
-3. fal.ai
-4. Replicate
-5. An optional self-hosted Python inference service
+3. Pollinations (text to image and scene images only)
+4. fal.ai
+5. Replicate
+6. An optional self-hosted Python inference service
 
 Only providers configured for the requested task are called. Invalid requests are rejected before contacting a provider. A terminal generation failure advances to the next provider. Transient errors while checking a submitted job are retried by polling instead of immediately submitting duplicate work. Provider request errors are summarized for the editor; provider credentials and raw response bodies are not sent to the browser.
 
@@ -34,6 +35,7 @@ The Wrangler configs for the standalone Worker and Pages include these defaults.
 - **Image editing:** uploading an image under **Text to image**, or choosing **Visual enhancement**, sends a `visual-enhancement` task to FLUX.2 klein. The editor shrinks the image to 1024 px on its longest side and keeps its shape. Cloudflare documents a 512x512 input limit, but larger inputs were accepted when tested and preserved the original better.
 - **Cloudflare video:** partner models (IDs without the `@cf/` prefix) go through the `default` AI Gateway and need prepaid AI Gateway credits in the Cloudflare account. The safety filter is turned on explicitly, because the model's default is off. For cheaper, lower-quality clips, set `"draft":true` in `CLOUDFLARE_AI_MEDIA_FIELDS`.
 - **ElevenLabs:** the API key must be allowed to use music and sound effects. Generations draw on the same credits as AI voices. Music is instrumental and at least 3 seconds long.
+- **Pollinations:** used for text to image and scene images when Cloudflare fails, for example once its free daily allowance is spent. The default model, `black-forest-labs/flux.1-schnell`, costs 0.002 Pollen per image plus a safety-check fee, and accepts free Quest credit as well as paid credit (December 2026). Set a spending limit on the key. Pollinations caches generated files for about 30 days at unlisted links that anyone holding the link can open. Its image editing needs a public image URL, so image editing is not routed there.
 - **Fallback video:** requested at 720p, and at least 2 seconds long.
 
 Set model maps as Worker variables. Each map is JSON with task IDs as keys and provider model identifiers as values:
@@ -70,16 +72,19 @@ Configure these variables for local development in `cloudflare/.dev.vars`, and a
 
 - `CLOUDFLARE_AI_MEDIA_MODELS` and optional `CLOUDFLARE_AI_MEDIA_FIELDS`
 - `ELEVENLABS_MEDIA_MODELS` and optional `ELEVENLABS_MEDIA_FIELDS`
+- `POLLINATIONS_MEDIA_MODELS` and optional `POLLINATIONS_MEDIA_FIELDS`
 - `REPLICATE_MEDIA_MODELS` and optional `REPLICATE_MEDIA_FIELDS`
 - `FAL_MEDIA_MODELS` and optional `FAL_MEDIA_FIELDS`
 
 Set provider credentials only as server-side Worker secrets:
 
 ```sh
+npx wrangler secret put POLLINATIONS_API_KEY --config cloudflare/wrangler.toml
 npx wrangler secret put REPLICATE_API_TOKEN --config cloudflare/wrangler.toml
 npx wrangler secret put FAL_KEY --config cloudflare/wrangler.toml
 
 # Pages, which serves the app's configured API host
+npx wrangler pages secret put POLLINATIONS_API_KEY --project-name speakytrans-media
 npx wrangler pages secret put REPLICATE_API_TOKEN --project-name speakytrans-media
 npx wrangler pages secret put FAL_KEY --project-name speakytrans-media
 ```

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { drawScene } from "../lib/cinematicLooks";
 import { getSceneFont, getSceneOptions } from "../lib/visualOverlays";
+import { getTimelineTime } from "../lib/clipLayout";
 import type { VisualOverlay } from "../types";
 
 type Props = {
@@ -46,7 +47,7 @@ export function SceneLayer(props: Props) {
     let timer = 0;
     const draw = () => {
       const current = propsRef.current;
-      const time = video.currentTime - (current.playing ? current.getDelay() : 0);
+      const time = getTimelineTime(video) - (current.playing ? current.getDelay() : 0);
       const active = current.scenes.filter((scene) => time >= scene.start && time < scene.end);
       const context = canvas.getContext("2d");
       const width = Math.max(1, Math.round(current.width * current.pixelRatio));

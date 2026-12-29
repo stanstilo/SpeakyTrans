@@ -1,16 +1,18 @@
-import { Captions, Check, CircleStop, FileAudio, Globe2, ImagePlus, Mic2, Pause, Play, Sparkles, Trash2, Type, Upload, Volume2, WandSparkles, Crop, Gauge, Move3d } from "lucide-react";
+import { Captions, Check, CircleStop, Download, FileAudio, Globe2, ImagePlus, Mic2, Pause, Play, PictureInPicture2, Sparkles, Trash2, Type, Upload, Volume2, VolumeX, WandSparkles, Crop, Gauge, Move3d } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatTimecode, sortCaptions } from "../lib/timeline";
 import { getTranslationLanguageCode, LANGUAGES, TRANSLATION_LANGUAGES } from "../lib/languages";
 import { getCaptionFont } from "../lib/captionText";
 import { FontSelect } from "./FontSelect";
 import { SCENES } from "../lib/cinematicLooks";
-import { OVERLAY_FONT_SIZE_MAX, OVERLAY_FONT_SIZE_MIN, OVERLAY_FONT_SIZE_STEP } from "../lib/visualOverlays";
+import { OVERLAY_FONT_SIZE_MAX, OVERLAY_FONT_SIZE_MIN, OVERLAY_FONT_SIZE_STEP, OVERLAY_MEDIA_SIZE_MIN } from "../lib/visualOverlays";
 import { LookPreview } from "./LookPreview";
 import type { SceneId, ScenePlacement, Caption, CaptionCustomization, CaptionStyle, VideoColorGrade, VideoFilter, VideoMotionKeyframe, VideoTransform, VisualOverlay, VisualTextAnimation, VisualTextStyle, VoiceoverSelection, VoiceoverTrack } from "../types";
 import { BackgroundReplacement } from "./BackgroundReplacement";
 import { CaptionCustomizer } from "./CaptionCustomizer";
 import { ColorGradePanel } from "./ColorGradePanel";
+import { VoiceRecorder, type VoiceUse } from "./VoiceRecorder";
+import type { VoiceCapture } from "../hooks/useVoiceCapture";
 import { VoiceoverStudio } from "./VoiceoverStudio";
 import type { SoundEffectPreset } from "../lib/generateSoundEffect";
 import { AiMediaStudio } from "./AiMediaStudio";
@@ -24,6 +26,10 @@ type Props = {
   canTranscribeVideo: boolean;
   videoTranscriptionStage: "extracting" | "transcribing" | null;
   onTranscribeVideo: () => void;
+  voiceCapture: VoiceCapture;
+  voiceCaptureDisabled: boolean;
+  onVoiceCaptureUse: (use: VoiceUse) => void;
+  onVoiceCaptureDownload: (kind: "voice" | "transcript") => void;
   overlays: VisualOverlay[];
   overlayAssetUrls: Record<string, string>;
   durationSeconds: number;
@@ -32,6 +38,7 @@ type Props = {
   liveCaptionsSupported: boolean;
   targetLanguage: string;
   translationEnabled: boolean;
+  bilingualCaptions: boolean;
   translationLoading: boolean;
   translationError: string;
   captionStyle: CaptionStyle;
@@ -45,6 +52,8 @@ type Props = {
   editorAgentDisabledReason: string;
   onApplyEditorAgentActions: (actions: EditorAgentAction[]) => void;
   transcriptText: string;
+  onExportTranscript: () => void;
+  onExportSubtitles: () => void;
   videoTransform: VideoTransform;
   onVideoTransformChange: (value: VideoTransform) => void;
   onTransformEditStart: () => void;
@@ -101,6 +110,7 @@ type Props = {
   onSourceLanguageChange: (value: string) => void;
   onTargetLanguageChange: (value: string) => void;
   onTranslationToggle: (value: boolean) => void;
+  onBilingualCaptionsToggle: (value: boolean) => void;
   onCaptionStyleChange: (value: CaptionStyle) => void;
   onCaptionCustomizationChange: (value: CaptionCustomization) => void;
   onVideoFilterChange: (value: VideoFilter) => void;
@@ -121,6 +131,7 @@ type Props = {
   overlayEditRequest: number;
   overlaySelectRequest: number;
   onAddImageOverlay: (file: File, start: number, end: number) => void;
+  onAddVideoOverlay: (file: File) => void;
   onUpdateOverlay: (id: string, update: Partial<VisualOverlay>) => void;
   onDeleteOverlay: (id: string) => void;
   onOverlayEditStart: () => void;
@@ -159,13 +170,14 @@ type CaptionSubtab = "live" | "library";
 export function EditorPanel(props: Props) {
   const {
     captions, canTranscribeVideo, videoTranscriptionStage, onTranscribeVideo,
-    overlays, overlayAssetUrls, durationSeconds, sourceLanguage, liveCaptionsEnabled, liveCaptionsSupported, targetLanguage, translationEnabled, translationLoading, translationError,
+    voiceCapture, voiceCaptureDisabled, onVoiceCaptureUse, onVoiceCaptureDownload,
+    overlays, overlayAssetUrls, durationSeconds, sourceLanguage, liveCaptionsEnabled, liveCaptionsSupported, targetLanguage, translationEnabled, bilingualCaptions, translationLoading, translationError,
     captionStyle, captionCustomization, videoFilter, voiceTrackPlaying, voiceTrackPlaybackEnabled, voicePreviewPlaying, canPreviewVoiceover, playhead, onPreviewVoiceover, onVoicePlaybackHandlerChange, onVoiceSelectionChange, onSourceLanguageChange, onTargetLanguageChange,
     voiceoverTrack, voiceoverRecording, voiceoverError,
     musicTrack, soundEffectsTrack, onMusicUpload, onSoundEffectsUpload, onGenerateSoundEffect,
     onMusicVolumeChange, onSoundEffectsVolumeChange, onMusicMuteToggle, onSoundEffectsMuteToggle,
     audioDucking, onAudioDuckingChange, masterVolume, onMasterVolumeChange,
-    onTranslationToggle, onCaptionStyleChange, onCaptionCustomizationChange, onVideoFilterChange, onCaptionChange,
+    onTranslationToggle, onBilingualCaptionsToggle, onCaptionStyleChange, onCaptionCustomizationChange, onVideoFilterChange, onCaptionChange,
     onCaptionDelete, onCaptionBulkDelete, onAddCaption, onVoiceoverRecord, onVoiceoverStop, onVoiceoverUpload,
     onVoiceoverDelete, onVoiceoverErrorDismiss, originalVolume, selectedCaptionId, activeCaptionId,
     onOriginalVolumeChange, onVideoDisableToggle, onClipAudioMuteToggle, onVoiceoverVolumeChange, onVoiceoverMuteToggle, onExtractAudio,
@@ -174,16 +186,18 @@ export function EditorPanel(props: Props) {
     onCleanAudio, onClearCleanedAudio,
     onLiveCaptionsToggle,
     voiceGenerationEnabled, voiceSeparationInProgress, projectId, onAiVoiceoverGenerated, onVoiceTrackPlaybackToggle,
-    onAddTextOverlay, onAddScene, selectedOverlayId, overlayEditRequest, overlaySelectRequest, onAddImageOverlay, onUpdateOverlay, onDeleteOverlay, onOverlayEditStart, onAttachAiMedia,
+    onAddTextOverlay, onAddScene, selectedOverlayId, overlayEditRequest, overlaySelectRequest, onAddImageOverlay, onAddVideoOverlay, onUpdateOverlay, onDeleteOverlay, onOverlayEditStart, onAttachAiMedia,
     videoTransform, onVideoTransformChange, onTransformEditStart,
     colorGrade, videoRef, onColorGradeChange, onColorGradeEditStart,
     editorAgentContext, editorAgentDisabledReason, onApplyEditorAgentActions,
-    transcriptText,
+    transcriptText, onExportTranscript, onExportSubtitles,
   } = props;
   const voiceoverFileRef = useRef<HTMLInputElement>(null);
   const musicFileRef = useRef<HTMLInputElement>(null);
   const soundEffectsFileRef = useRef<HTMLInputElement>(null);
   const overlayImageFileRef = useRef<HTMLInputElement>(null);
+  const quickImageFileRef = useRef<HTMLInputElement>(null);
+  const quickVideoFileRef = useRef<HTMLInputElement>(null);
   const overlayListRef = useRef<HTMLDivElement>(null);
   const captionListRef = useRef<HTMLDivElement>(null);
   const selectAllCaptionRef = useRef<HTMLInputElement>(null);
@@ -337,6 +351,13 @@ export function EditorPanel(props: Props) {
     setOverlayTextDraft(next.length > 0
       ? next.map((item) => overlayWords[item]).filter(Boolean).join(" ")
       : overlayCaption?.text ?? "");
+  }
+
+  /** Brings one of the overlay tools into view and puts the cursor in it. */
+  function showOverlayTool(id: string) {
+    const input = document.getElementById(id);
+    input?.closest("section")?.scrollIntoView({ block: "start", behavior: "smooth" });
+    input?.focus({ preventScroll: true });
   }
 
   function getOverlayTiming() {
@@ -540,6 +561,15 @@ export function EditorPanel(props: Props) {
           Speech is transcribed locally with Whisper. The first run downloads the model; existing captions are replaced only after confirmation.
         </p>
       </section>
+      <VoiceRecorder
+        capture={voiceCapture}
+        disabled={voiceCaptureDisabled}
+        playhead={playhead}
+        language={sourceLanguage}
+        onLanguageChange={onSourceLanguageChange}
+        onUse={onVoiceCaptureUse}
+        onDownload={onVoiceCaptureDownload}
+      />
           {captionSubtab === "live" && (
       <section className="editor-section language-section">
         <div className="section-heading">
@@ -572,6 +602,11 @@ export function EditorPanel(props: Props) {
           <input type="checkbox" checked={translationEnabled} onChange={(event) => onTranslationToggle(event.target.checked)} aria-label="Enable caption translation" />
           <span className="toggle-track" aria-hidden="true"><span /></span>
         </label>
+        <label className="toggle-row">
+          <span className="toggle-copy"><strong>Show both languages</strong><small>Spoken text on top, translation below · online</small></span>
+          <input type="checkbox" checked={bilingualCaptions} onChange={(event) => onBilingualCaptionsToggle(event.target.checked)} aria-label="Show spoken and translated captions together" />
+          <span className="toggle-track" aria-hidden="true"><span /></span>
+        </label>
         {translationEnabled && (
           <div className="translation-options">
             <label className="field-label" htmlFor="target-language">Translate to</label>
@@ -584,6 +619,12 @@ export function EditorPanel(props: Props) {
       </section>
       <section className="caption-list-section">
         <div className="caption-list-heading"><div><h3>Your captions</h3><span>{captions.length} {captions.length === 1 ? "line" : "lines"}</span></div><button type="button" onClick={onAddCaption}>+ Add</button></div>
+        {captions.length > 0 && (
+          <div className="caption-downloads" role="group" aria-label="Download captions">
+            <button type="button" onClick={onExportTranscript} title="Plain text of everything said"><Download size={12} /> Transcript (TXT)</button>
+            <button type="button" onClick={onExportSubtitles} title="The same words with timings, for video players"><Download size={12} /> Subtitles (SRT)</button>
+          </div>
+        )}
         {captions.length > 0 && <p className="caption-list-hint">Click a time to jump there. Drag clips on the timeline to retime them.</p>}
         {captions.length === 0 ? (
           <div className="caption-empty"><div className="caption-empty-icon"><Captions size={16} /></div><p>Your words will land here.</p><span>Start recording or add a line to begin.</span></div>
@@ -642,15 +683,38 @@ export function EditorPanel(props: Props) {
         </div>
 
         <div className="editor-tab-content" id="editor-panel-overlays" role="tabpanel" aria-labelledby="editor-tab-overlays" tabIndex={0} hidden={activeTab !== "overlays"}>
+          <section className="editor-section overlay-quick-section">
+            <div className="overlay-quick-add" role="group" aria-label="Add an overlay">
+              <button type="button" onClick={() => showOverlayTool("overlay-text")}><Type size={15} /> Text</button>
+              <button type="button" disabled={durationSeconds <= 0} onClick={() => quickImageFileRef.current?.click()}><ImagePlus size={15} /> Image</button>
+              <button type="button" disabled={durationSeconds <= 0} onClick={() => quickVideoFileRef.current?.click()}><PictureInPicture2 size={15} /> Video</button>
+              <button type="button" onClick={() => showOverlayTool("scene-title")}><Sparkles size={15} /> Intro/outro</button>
+            </div>
+            <p className="caption-list-hint">{durationSeconds > 0 ? "Images and videos are added on top of your video at the playhead." : "Load or record a video first, then add images and videos on top of it."}</p>
+            <input ref={quickImageFileRef} className="visually-hidden" type="file" accept="image/*" tabIndex={-1} aria-label="Choose an image to add at the playhead" onChange={(event) => {
+              const file = event.target.files?.[0];
+              const start = Math.max(0, Math.min(playhead, durationSeconds - 1));
+              if (file) onAddImageOverlay(file, start, start + 3);
+              event.target.value = "";
+            }} />
+            <input ref={quickVideoFileRef} className="visually-hidden" type="file" accept="video/*" tabIndex={-1} aria-label="Choose a video overlay" onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) onAddVideoOverlay(file);
+              event.target.value = "";
+            }} />
+          </section>
+
           <section className="editor-section overlay-list-section">
             <div className="caption-list-heading"><div><h3>Your overlays</h3><span>{overlays.length}</span></div></div>
-            {overlays.length === 0 ? <p className="caption-list-hint">Text, images and intro scenes you add appear here, where you can edit or delete them. You can also click text and images on the video.</p> : (
+            {overlays.length === 0 ? <p className="caption-list-hint">Everything you add appears here, where you can edit or delete it. You can also click it on the video.</p> : (
               <div className="visual-overlay-list" ref={overlayListRef}>
                 {overlays.map((overlay) => (
                   <div className={`visual-overlay-item${overlay.id === selectedOverlayId ? " selected" : ""}`} key={overlay.id} data-overlay-id={overlay.id}>
                     <div className="visual-overlay-preview">
                       {overlay.kind === "image" && overlayAssetUrls[overlay.id]
                         ? <img src={overlayAssetUrls[overlay.id]} alt="" />
+                        : overlay.kind === "video" && overlayAssetUrls[overlay.id]
+                          ? <video src={overlayAssetUrls[overlay.id]} muted playsInline preload="metadata" aria-hidden="true" />
                         : <span style={{ color: overlay.color ?? "#fff" }}>{overlay.text || (overlay.kind === "scene" ? "Scene" : "Text overlay")}</span>}
                     </div>
                     <div className="visual-overlay-fields">
@@ -742,7 +806,26 @@ export function EditorPanel(props: Props) {
                             ))}
                           </div>
                         </>
-                      ) : <strong title={overlay.name}>{overlay.name || "Image"}</strong>}
+                      ) : (
+                        <>
+                          <strong title={overlay.name}>{overlay.name || (overlay.kind === "video" ? "Video" : "Image")}</strong>
+                          <div className="visual-overlay-layout-fields">
+                            <label>Size <span>{Math.round(overlay.size ?? 62)}%</span>
+                              <input type="range" min={OVERLAY_MEDIA_SIZE_MIN} max={Math.max(100, overlay.size ?? 0)} step="1" value={overlay.size ?? 62} onPointerDown={onOverlayEditStart} onKeyDown={(event) => { if (event.key.startsWith("Arrow")) onOverlayEditStart(); }} onChange={(event) => onUpdateOverlay(overlay.id, { size: Number(event.target.value) })} />
+                            </label>
+                            {overlay.kind === "video" && (
+                              <label>Volume <span>{overlay.muted ? "Muted" : `${Math.round((overlay.volume ?? 1) * 100)}%`}</span>
+                                <input type="range" min="0" max="1" step="0.05" disabled={overlay.muted} value={overlay.volume ?? 1} onPointerDown={onOverlayEditStart} onKeyDown={(event) => { if (event.key.startsWith("Arrow")) onOverlayEditStart(); }} onChange={(event) => onUpdateOverlay(overlay.id, { volume: Number(event.target.value) })} />
+                              </label>
+                            )}
+                          </div>
+                          {overlay.kind === "video" && (
+                            <button type="button" className="visual-overlay-mute" aria-pressed={Boolean(overlay.muted)} onClick={() => { onOverlayEditStart(); onUpdateOverlay(overlay.id, { muted: !overlay.muted }); }}>
+                              {overlay.muted ? <VolumeX size={12} /> : <Volume2 size={12} />} {overlay.muted ? "Unmute" : "Mute"}
+                            </button>
+                          )}
+                        </>
+                      )}
                       <div className="visual-overlay-timing">
                         <label>In <input type="number" min="0" max={durationSeconds} step="0.1" value={overlay.start.toFixed(1)} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { start: Number(event.target.value) })} /></label>
                         <label>Out <input type="number" min={overlay.start + 0.1} max={durationSeconds} step="0.1" value={overlay.end.toFixed(1)} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { end: Number(event.target.value) })} /></label>
@@ -853,7 +936,7 @@ export function EditorPanel(props: Props) {
           </section>
 
           <section className="editor-section overlay-tools-section">
-            <div className="section-heading"><span className="section-icon mint"><ImagePlus size={15} /></span><div><h3>Image emphasis</h3><p>Add a local image over the selected transcript timing.</p></div></div>
+            <div className="section-heading"><span className="section-icon mint"><ImagePlus size={15} /></span><div><h3>Image timed to words</h3><p>Shows an image while the transcript phrase chosen above is spoken.</p></div></div>
             <input
               ref={overlayImageFileRef}
               className="visually-hidden"
@@ -903,7 +986,7 @@ export function EditorPanel(props: Props) {
         </section>
 
         <section className="editor-section video-transform-section">
-          <div className="section-heading"><span className="section-icon amber"><Gauge size={15} /></span><div><h3>Playback speed</h3><p>Adjust clip speed for preview and export.</p></div></div>
+          <div className="section-heading"><span className="section-icon amber"><Gauge size={15} /></span><div><h3>Whole video speed</h3><p>Changes everything, including music. For slow motion on one clip, click it on the timeline and use Clip speed.</p></div></div>
           <label className="field-label" htmlFor="video-speed">Speed</label>
           <div className="select-wrap">
             <select id="video-speed" value={videoTransform.speed} onFocus={onTransformEditStart} onChange={(event) => onVideoTransformChange({ ...videoTransform, speed: Number(event.target.value) })}>

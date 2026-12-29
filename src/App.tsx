@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine, ArrowLeft, ChevronDown, CircleHelp, Clapperboard, Download, FileText, Film, FolderOpen, LogOut,
   Globe2, Monitor, MoreHorizontal, Pause, PictureInPicture2, Play, Settings2, Share2, Sparkles, Subtitles, Trash2, Video, X,
@@ -17,6 +17,8 @@ import { VideoLibrary } from "./components/VideoLibrary";
 import { useMediaStudio } from "./hooks/useMediaStudio";
 import { useVoiceoverTrack } from "./hooks/useVoiceoverTrack";
 import { captionsToSrt, captionsToText } from "./lib/captions";
+import { useVoiceCapture } from "./hooks/useVoiceCapture";
+import type { VoiceUse } from "./components/VoiceRecorder";
 import { createDefaultCaptionCustomization } from "./lib/captionText";
 import { getTranslationLanguageCode, TRANSLATION_LANGUAGES } from "./lib/languages";
 import { APP_PATHS, getAppView, type AppView } from "./lib/routes";
@@ -29,15 +31,20 @@ import { normalizeVideoTransform } from "./lib/videoTransform";
 import { extractAudioFromVideo } from "./lib/extractAudioFromVideo";
 import { transcribeRecording } from "./lib/transcribe";
 import type { VideoTranscodeProgress } from "./lib/transcodeVideo";
+import {
+  advancePlayback, captionsFromSource, clipSpeed, createShift, fitToFile, getTimelineTime, hasSpeedChange, insertClip, isArranged, layoutDuration,
+  limitToSource, resolveTimelineSeek, setClockSegments, sourceStart,
+} from "./lib/clipLayout";
 import { generateVoiceover, MAX_CAPTION_SPEECH_SEGMENTS, separateAudioStem } from "./lib/voiceApi";
 import type { AiMediaTask } from "./lib/mediaGeneration";
 import type { EditorAgentAction } from "./lib/editorAgent";
 import { openRecordingOverlay, type RecordingOverlayHandle } from "./lib/recordingOverlay";
 import { revokeHostedVideo, uploadRecordingForSharing, type HostedVideoLink } from "./lib/sharing";
 import {
-  createId, findCaptionAt, findVoiceClipAt, MIN_SEGMENT_DURATION, resolvePlayableTime, sortCaptions,
+  createId, findCaptionAt, findVoiceClipAt, resolvePlayableTime, sortCaptions,
 } from "./lib/timeline";
-import { SCENE_DEFAULT_DURATION } from "./lib/visualOverlays";
+import { getDefaultMediaSize, readOverlayMedia, retimeOverlay, SCENE_DEFAULT_DURATION } from "./lib/visualOverlays";
+import { getVideoAspectRatio } from "./lib/videoTransform";
 import { DEFAULT_VIDEO_COLOR_GRADE, DEFAULT_VIDEO_TRANSFORM, type AudioTimelineTrack, type Caption, type RecordedVideo, type RecordedVideoEdits, type SceneId, type ScenePlacement, type VideoColorGrade, type VideoEffectId, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverClip, type VoiceoverSelection } from "./types";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { supabase } from "./lib/supabase";
@@ -165,6 +172,7 @@ function App() {
   /** Increases whenever the user asks to edit an overlay's text, so the editor panel can focus it. */
   const [overlayEditRequest, setOverlayEditRequest] = useState(0);
   const [overlayAssetUrls, setOverlayAssetUrls] = useState<Record<string, string>>({});
+  const overlayUrlsRef = useRef(new Map<Blob, string>());
   const [originalVolume, setOriginalVolume] = useState(1);
   const [masterVolume, setMasterVolume] = useState(1);
   const [audioDucking, setAudioDucking] = useState(false);
@@ -190,6 +198,8 @@ function App() {
   const [editedExportProgress, setEditedExportProgress] = useState<number | null>(null);
   const [targetLanguage, setTargetLanguage] = useState("es");
   const [translationEnabled, setTranslationEnabled] = useState(false);
+  /** Spoken text on top, translation underneath. Only applies while translation is on. */
+  const [bilingualCaptions, setBilingualCaptions] = useState(false);
   const [translationLoading, setTranslationLoading] = useState(false);
   const [liveCaptionTranslation, setLiveCaptionTranslation] = useState<{ source: string; text: string } | null>(null);
   const [liveTranslationLoading, setLiveTranslationLoading] = useState(false);
@@ -238,6 +248,14 @@ function App() {
   mediaDurationRef.current = mediaDurationSeconds;
   const segmentsRef = useRef(segments);
   segmentsRef.current = segments;
+  const arranged = isArranged(segments);
+  const timelineDuration = layoutDuration(segments, mediaDurationSeconds);
+  const [clipImportProgress, setClipImportProgress] = useState<number | null>(null);
+  const clipImportAbortRef = useRef<AbortController | null>(null);
+  /** Set while the project's file is swapped for one with an added clip, so the edits aren't reset. */
+  /** Where the playhead goes once a newly loaded file is ready. The file's first frame may belong to a later clip. */
+  const loadSeekRef = useRef<number | null>(null);
+  const sourceSwapRef = useRef<{ url: string; duration: number; startAt: number } | null>(null);
   const transitionsRef = useRef(transitions);
   transitionsRef.current = transitions;
   const additionalAudioTracks = useMemo<AudioTimelineTrack[]>(() => [
@@ -549,6 +567,7 @@ function App() {
     musicTrack.loadTrack(edits?.audioTracks?.find((track) => track.kind === "music") ?? null);
     soundEffectsTrack.loadTrack(edits?.audioTracks?.find((track) => track.kind === "effects") ?? null);
     setTranslationEnabled(edits?.translationEnabled ?? false);
+    setBilingualCaptions(Boolean(edits?.translationEnabled && edits.bilingualCaptions));
     setTargetLanguage(edits?.targetLanguage ?? "es");
     voiceover.loadTrack(edits?.voiceover ?? null);
     setLoadedRecordingId(selectedRecording.id);
@@ -574,16 +593,46 @@ function App() {
   }, [cleanedAudioBlob]);
 
   useEffect(() => {
-    const urls = Object.fromEntries(visualOverlays.flatMap((overlay) => (
-      overlay.kind === "image" && overlay.asset
-        ? [[overlay.id, URL.createObjectURL(overlay.asset)]]
-        : []
-    )));
-    setOverlayAssetUrls(urls);
-    return () => Object.values(urls).forEach((url) => URL.revokeObjectURL(url));
+    // Each file keeps one address while it is in use, so a playing video never reloads because of another edit.
+    const known = overlayUrlsRef.current;
+    const used = new Set<Blob>();
+    const urls: Record<string, string> = {};
+    visualOverlays.forEach(({ id, asset }) => {
+      if (!asset) return;
+      used.add(asset);
+      let url = known.get(asset);
+      if (!url) known.set(asset, url = URL.createObjectURL(asset));
+      urls[id] = url;
+    });
+    known.forEach((url, asset) => {
+      if (used.has(asset)) return;
+      URL.revokeObjectURL(url);
+      known.delete(asset);
+    });
+    setOverlayAssetUrls((current) => {
+      const ids = Object.keys(urls);
+      return ids.length === Object.keys(current).length && ids.every((id) => current[id] === urls[id]) ? current : urls;
+    });
   }, [visualOverlays]);
 
+  useEffect(() => () => {
+    overlayUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    overlayUrlsRef.current.clear();
+  }, []);
+
   useEffect(() => {
+    const swap = sourceSwapRef.current;
+    sourceSwapRef.current = null;
+    if (swap && swap.url === activeMediaUrl) {
+      setMediaDurationSeconds(swap.duration);
+      setTimelineTime(swap.startAt);
+      loadSeekRef.current = swap.startAt;
+      setIsVideoPlaying(false);
+      setIsVoiceTrackPlaying(false);
+      return;
+    }
+    clipImportAbortRef.current?.abort();
+    loadSeekRef.current = 0;
     setTimelineTime(0);
     setMediaDurationSeconds(0);
     setSegments([]);
@@ -608,6 +657,33 @@ function App() {
       setSegments([{ id: createId(), start: 0, end: knownDuration }]);
     }
   }, [activeMediaUrl, selectedRecording?.id, resetHistory]);
+
+  // The video plays clips in timeline order, so it needs to know the current layout.
+  useLayoutEffect(() => {
+    if (studio.videoRef.current) setClockSegments(studio.videoRef.current, studio.captureState === "idle" ? segments : [], videoTransform.speed);
+  });
+
+  // Clips moved, were undone, or a new file loaded: show the frame that now belongs at the playhead.
+  const timelineTimeRef = useRef(timelineTime);
+  timelineTimeRef.current = timelineTime;
+  useEffect(() => {
+    const video = studio.videoRef.current;
+    if (!video || !video.paused || !activeMediaUrl || studio.captureState !== "idle" || mediaDurationSeconds <= 0) return;
+    const show = () => {
+      const wanted = loadSeekRef.current ?? timelineTimeRef.current;
+      loadSeekRef.current = null;
+      const time = Math.min(wanted, layoutDuration(segments, mediaDurationSeconds));
+      setTimelineTime(time);
+      const source = resolveTimelineSeek(video, time);
+      if (Math.abs(video.currentTime - source) > 0.001) video.currentTime = source;
+    };
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      show();
+      return;
+    }
+    video.addEventListener("loadedmetadata", show);
+    return () => video.removeEventListener("loadedmetadata", show);
+  }, [activeMediaUrl, mediaDurationSeconds, segments, studio.captureState, studio.videoRef]);
 
   useEffect(() => {
     if (
@@ -648,6 +724,7 @@ function App() {
       clipAudioMuted,
       sourceLanguage: studio.sourceLanguage,
       translationEnabled,
+      bilingualCaptions,
       targetLanguage,
     };
     const recordingId = selectedRecording.id;
@@ -676,7 +753,7 @@ function App() {
     videoEffects,
     videoTransform,
     colorGrade,
-    voiceover.track, cleanedAudioBlob, originalVolume, videoDisabled, clipAudioMuted, translationEnabled, targetLanguage,
+    voiceover.track, cleanedAudioBlob, originalVolume, videoDisabled, clipAudioMuted, translationEnabled, bilingualCaptions, targetLanguage,
     musicTrack.track, soundEffectsTrack.track, audioDucking, masterVolume,
     studio.persistRecordingEdits,
   ]);
@@ -799,20 +876,20 @@ function App() {
         frame = requestAnimationFrame(sync);
         return;
       }
-      const expected = Math.max(0, video.currentTime - aiVoicePreviewStartRef.current);
+      const expected = Math.max(0, getTimelineTime(video) - aiVoicePreviewStartRef.current);
       if (video.seeking && expected < audio.duration) {
         if (Math.abs(audio.currentTime - expected) > 0.2) audio.currentTime = expected;
-        audio.playbackRate = video.playbackRate;
+        audio.playbackRate = videoTransform.speed;
       } else {
         const drift = expected - audio.currentTime;
-        const correctedRate = Math.max(0.85, Math.min(1.15, video.playbackRate * (1 + drift * 0.1)));
+        const correctedRate = Math.max(0.85, Math.min(1.15, videoTransform.speed * (1 + drift * 0.1)));
         if (Math.abs(audio.playbackRate - correctedRate) > 0.01) audio.playbackRate = correctedRate;
       }
       frame = requestAnimationFrame(sync);
     };
     frame = requestAnimationFrame(sync);
     return () => cancelAnimationFrame(frame);
-  }, [aiVoicePreviewPlaying, studio.videoRef]);
+  }, [aiVoicePreviewPlaying, studio.videoRef, videoTransform.speed]);
 
   // In audio-only projects, drive the timeline from the voiceover audio element.
   useEffect(() => {
@@ -870,6 +947,20 @@ function App() {
     const tick = () => {
       const time = video.currentTime;
       const currentSegments = segmentsRef.current;
+      if (isArranged(currentSegments)) {
+        const position = advancePlayback(video, transitionsRef.current);
+        if (position === null) {
+          const end = currentSegments[currentSegments.length - 1].end;
+          video.pause();
+          video.currentTime = resolveTimelineSeek(video, end);
+          setTimelineTime(end);
+          return;
+        }
+        if (video.paused && !video.seeking) return;
+        setTimelineTime(position);
+        frame = requestAnimationFrame(tick);
+        return;
+      }
       if (currentSegments.length > 0) {
         const playable = resolvePlayableTime(currentSegments, time, transitionsRef.current);
         if (playable === null) {
@@ -892,6 +983,20 @@ function App() {
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
   }, [isVideoPlaying, studio.captureState, studio.videoRef]);
+
+  // The browser stops at the end of the file, but after rearranging that isn't always the last clip.
+  useEffect(() => {
+    const video = studio.videoRef.current;
+    if (!video || !arranged || studio.captureState !== "idle") return;
+    const playOn = () => {
+      const time = advancePlayback(video, transitionsRef.current);
+      if (time === null) return;
+      setTimelineTime(time);
+      void video.play().catch(() => undefined);
+    };
+    video.addEventListener("ended", playOn);
+    return () => video.removeEventListener("ended", playOn);
+  }, [activeMediaUrl, arranged, studio.captureState, studio.videoRef]);
 
   useEffect(() => {
     if (studio.captureState === "recording" || studio.captureState === "paused" || studio.captureState === "stopping") {
@@ -1110,12 +1215,10 @@ function App() {
     setMediaDurationSeconds(duration);
     setSegments((current) => {
       // An untouched single clip follows the real file length.
-      if (current.length === 1 && current[0].start === 0 && Math.abs(current[0].end - previousDuration) < 0.01) {
+      if (current.length === 1 && current[0].start === 0 && !isArranged(current) && Math.abs(current[0].end - previousDuration) < 0.01) {
         return [{ ...current[0], end: duration }];
       }
-      const fitted = current
-        .map((segment) => ({ ...segment, end: Math.min(segment.end, duration) }))
-        .filter((segment) => segment.end - segment.start >= MIN_SEGMENT_DURATION);
+      const fitted = fitToFile(current, duration);
       return fitted.length > 0 ? fitted : [{ id: createId(), start: 0, end: duration }];
     });
   }, []);
@@ -1162,6 +1265,7 @@ function App() {
     setIsVoiceTrackPlaying(false);
     voicePlaybackClipIdRef.current = null;
     setTranslationEnabled(false);
+    setBilingualCaptions(false);
     setTranslationError("");
     setLiveCaptionTranslation(null);
     setOriginalVolume(1);
@@ -1236,9 +1340,10 @@ function App() {
     if (video.paused) {
       const currentSegments = segmentsRef.current;
       const firstStart = currentSegments[0]?.start ?? 0;
-      const from = video.ended ? firstStart : video.currentTime;
+      const from = video.ended && !isArranged(currentSegments) ? firstStart : getTimelineTime(video);
       const startAt = resolvePlayableTime(currentSegments, from, transitionsRef.current) ?? firstStart;
-      if (Math.abs(startAt - video.currentTime) > 0.001) video.currentTime = startAt;
+      const source = resolveTimelineSeek(video, startAt);
+      if (Math.abs(source - video.currentTime) > 0.001) video.currentTime = source;
       try {
         await video.play();
       } catch (error) {
@@ -1272,12 +1377,12 @@ function App() {
     }
     if (!video.paused) video.pause();
 
-    const previewStart = Math.max(0, Math.min(start, mediaDurationSeconds || start));
+    const previewStart = Math.max(0, Math.min(start, timelineDuration || start));
     const requestId = ++aiVoicePreviewRequestIdRef.current;
     aiVoicePreviewPendingRef.current = true;
     aiVoicePreviewStartRef.current = previewStart;
     try {
-      await seekVideoToTime(video, previewStart);
+      await seekVideoToTime(video, resolveTimelineSeek(video, previewStart));
       if (requestId !== aiVoicePreviewRequestIdRef.current) return;
       setTimelineTime(previewStart);
       const previewUrl = URL.createObjectURL(audioBlob);
@@ -1303,7 +1408,7 @@ function App() {
       if (requestId === aiVoicePreviewRequestIdRef.current) aiVoicePreviewPendingRef.current = false;
     }
   }, [
-    activeMediaUrl, aiVoicePreviewPlaying, isVoiceTrackPlaying, mediaDurationSeconds, stopAiVoicePreview,
+    activeMediaUrl, aiVoicePreviewPlaying, isVoiceTrackPlaying, timelineDuration, stopAiVoicePreview,
     studio.captureState, studio.setMediaError, studio.videoRef, toggleTimelinePlayback,
   ]);
 
@@ -1312,10 +1417,11 @@ function App() {
     let targetTime = Math.max(0, seconds);
     const video = studio.videoRef.current;
     if (activeMediaUrl && video) {
-      if (Number.isFinite(video.duration)) targetTime = Math.min(targetTime, video.duration);
+      const length = layoutDuration(segmentsRef.current, video.duration);
+      if (Number.isFinite(length)) targetTime = Math.min(targetTime, length);
       if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
         try {
-          video.currentTime = targetTime;
+          video.currentTime = resolveTimelineSeek(video, targetTime);
         } catch (error) {
           studio.setMediaError(error instanceof Error ? `Could not seek to this time: ${error.message}` : "Could not seek to this time.");
           return;
@@ -1364,6 +1470,10 @@ function App() {
         : "Some captions still need translation. Retry translation before exporting.");
       return;
     }
+    if (clipImportAbortRef.current) {
+      notify("Wait for the new clip to finish adding before exporting.");
+      return;
+    }
     setIsExportMenuOpen(false);
     setEditedExportProgress(0);
     try {
@@ -1377,6 +1487,7 @@ function App() {
         captions: studio.captions,
         overlays: visualOverlays,
         translationEnabled,
+        bilingualCaptions,
         targetLanguage,
         captionStyle: studio.captionStyle,
         captionCustomization: studio.captionCustomization,
@@ -1404,7 +1515,7 @@ function App() {
     studio.videoFilter, studio.recordingFormat, studio.setMediaError, voiceover.isRecording,
     voiceover.track, notify, segments, transitions, originalVolume, videoDisabled, clipAudioMuted, projectTitle,
     additionalAudioTracks, audioDucking, masterVolume,
-    translationEnabled, translationLoading, liveTranslationLoading, videoEffects,
+    translationEnabled, bilingualCaptions, translationLoading, liveTranslationLoading, videoEffects,
     videoTransform,
     colorGrade,
     targetLanguage, previewOrientation,
@@ -1450,8 +1561,8 @@ function App() {
     fontSize: number,
     options: Pick<VisualOverlay, "font" | "style" | "animation" | "alignment">,
   ) => {
-    const safeStart = Math.max(0, Math.min(start, Math.max(0, mediaDurationSeconds - 0.1)));
-    const safeEnd = Math.max(safeStart + 0.1, Math.min(end, mediaDurationSeconds));
+    const safeStart = Math.max(0, Math.min(start, Math.max(0, timelineDuration - 0.1)));
+    const safeEnd = Math.max(safeStart + 0.1, Math.min(end, timelineDuration));
     if (!text.trim() || safeEnd <= safeStart) return;
     checkpoint();
     const style = options.style ?? "standard";
@@ -1469,13 +1580,13 @@ function App() {
       positionX: style === "lower-third" ? 22 : 50,
       positionY: style === "lower-third" ? 78 : style === "title" ? 32 : 20,
     }]);
-  }, [checkpoint, mediaDurationSeconds]);
+  }, [checkpoint, timelineDuration]);
 
   const addScene = useCallback((scene: SceneId, placement: ScenePlacement, title: string) => {
-    if (mediaDurationSeconds <= 0) return;
+    if (timelineDuration <= 0) return;
     const ordered = [...segments].sort((first, second) => first.start - second.start);
     const first = ordered[0]?.start ?? 0;
-    const last = ordered[ordered.length - 1]?.end ?? mediaDurationSeconds;
+    const last = ordered[ordered.length - 1]?.end ?? timelineDuration;
     const start = placement === "intro" ? first
       : placement === "outro" ? Math.max(first, last - SCENE_DEFAULT_DURATION)
         : Math.max(first, Math.min(timelineTime, last - 1));
@@ -1494,7 +1605,7 @@ function App() {
     setSelection({ kind: "overlay", id });
     notify(placement === "intro" ? "Intro added at the start. Press play to see it."
       : placement === "outro" ? "Outro added at the end." : "Scene added at the playhead.");
-  }, [checkpoint, mediaDurationSeconds, notify, segments, timelineTime]);
+  }, [checkpoint, timelineDuration, notify, segments, timelineTime]);
 
   const applyEditorAgentActions = useCallback((actions: EditorAgentAction[]) => {
     if (!actions.length) return;
@@ -1507,8 +1618,8 @@ function App() {
           ? current.includes(action.id) ? current : [...current, action.id]
           : current.filter((effect) => effect !== action.id));
       } else if (action.type === "add-title") {
-        const start = Math.max(0, Math.min(action.start, Math.max(0, mediaDurationSeconds - 0.1)));
-        const end = Math.min(mediaDurationSeconds, action.end);
+        const start = Math.max(0, Math.min(action.start, Math.max(0, timelineDuration - 0.1)));
+        const end = Math.min(timelineDuration, action.end);
         if (end - start < 0.1) continue;
         setVisualOverlays((current) => [...current, {
           id: createId(),
@@ -1526,8 +1637,8 @@ function App() {
           positionY: 32,
         }]);
       } else {
-        const start = Math.max(0, Math.min(action.start, Math.max(0, mediaDurationSeconds - 0.1)));
-        const end = Math.min(mediaDurationSeconds, action.end);
+        const start = Math.max(0, Math.min(action.start, Math.max(0, timelineDuration - 0.1)));
+        const end = Math.min(timelineDuration, action.end);
         if (end - start < 0.1) continue;
         const id = studio.addCaption(action.text, start, end);
         if (id !== null) {
@@ -1537,16 +1648,23 @@ function App() {
       }
     }
     notify(`${actions.length} AI edit${actions.length === 1 ? "" : "s"} added to the editable project.`);
-  }, [checkpoint, mediaDurationSeconds, notify, studio.addCaption]);
+  }, [checkpoint, timelineDuration, notify, studio.addCaption]);
 
-  const addImageOverlay = useCallback((file: File, start: number, end: number) => {
+  const getFrameAspect = useCallback(() => {
+    const [width, height] = getVideoAspectRatio(videoTransform.aspectRatio, previewOrientation).split(":").map(Number);
+    return width / height;
+  }, [previewOrientation, videoTransform.aspectRatio]);
+
+  const addImageOverlay = useCallback(async (file: File, start: number, end: number) => {
     if (!file.type.startsWith("image/")) {
       notify("Choose an image file for a visual overlay.");
       return;
     }
-    const safeStart = Math.max(0, Math.min(start, Math.max(0, mediaDurationSeconds - 0.1)));
-    const safeEnd = Math.max(safeStart + 0.1, Math.min(end, mediaDurationSeconds));
+    const safeStart = Math.max(0, Math.min(start, Math.max(0, timelineDuration - 0.1)));
+    const safeEnd = Math.max(safeStart + 0.1, Math.min(end, timelineDuration));
     if (safeEnd <= safeStart) return;
+    const media = await readOverlayMedia(file, "image").catch((error: Error) => { notify(error.message); return null; });
+    if (!media) return;
     checkpoint();
     const id = createId();
     setSelection({ kind: "overlay", id });
@@ -1557,8 +1675,41 @@ function App() {
       end: safeEnd,
       asset: file,
       name: file.name,
+      aspect: media.aspect,
+      size: getDefaultMediaSize("image", media.aspect, getFrameAspect()),
+      positionX: 50,
+      positionY: 50,
     }]);
-  }, [checkpoint, mediaDurationSeconds, notify]);
+  }, [checkpoint, getFrameAspect, timelineDuration, notify]);
+
+  /** Adds a picture-in-picture video at the playhead. */
+  const addVideoOverlay = useCallback(async (file: File) => {
+    if (timelineDuration <= 0) return;
+    const at = timelineTime;
+    const media = await readOverlayMedia(file, "video").catch((error: Error) => { notify(error.message); return null; });
+    if (!media) return;
+    // Near the end of the timeline there may be no room left, so start earlier.
+    const start = timelineDuration - at >= Math.min(1, media.duration) ? at : Math.max(0, timelineDuration - media.duration);
+    checkpoint();
+    const id = createId();
+    setSelection({ kind: "overlay", id });
+    setVisualOverlays((current) => [...current, {
+      id,
+      kind: "video",
+      start,
+      end: Math.min(timelineDuration, start + media.duration),
+      asset: file,
+      name: file.name,
+      aspect: media.aspect,
+      size: getDefaultMediaSize("video", media.aspect, getFrameAspect()),
+      positionX: 75,
+      positionY: 20,
+      sourceOffset: 0,
+      sourceDuration: media.duration,
+      volume: 1,
+    }]);
+    notify("Video overlay added at the playhead. Drag it on the video to move it, or drag its corner to resize it.");
+  }, [checkpoint, getFrameAspect, timelineDuration, timelineTime, notify]);
 
   const attachAiMedia = useCallback(async (file: File, task: AiMediaTask) => {
     if (task === "music-generation") {
@@ -1574,17 +1725,137 @@ function App() {
       return true;
     }
     if (task === "text-to-image" || task === "scene-generation" || task === "visual-enhancement") {
-      if (mediaDurationSeconds <= timelineTime) throw new Error("Load a video with remaining timeline duration before adding an image.");
-      const end = Math.min(mediaDurationSeconds, timelineTime + 3);
-      addImageOverlay(file, timelineTime, end);
+      if (timelineDuration <= timelineTime) throw new Error("Load a video with remaining timeline duration before adding an image.");
+      const end = Math.min(timelineDuration, timelineTime + 3);
+      void addImageOverlay(file, timelineTime, end);
       notify("AI-generated image added as a timed visual overlay.");
       return true;
     }
     return false;
-  }, [addImageOverlay, confirmWithToast, mediaDurationSeconds, musicTrack.track, musicTrack.uploadAudio, notify, soundEffectsTrack.track, soundEffectsTrack.uploadAudio, timelineTime]);
+  }, [addImageOverlay, confirmWithToast, timelineDuration, musicTrack.track, musicTrack.uploadAudio, notify, soundEffectsTrack.track, soundEffectsTrack.uploadAudio, timelineTime]);
+
+  /** Applies a new clip layout and brings captions, overlays, voiceover and sound effects along with their footage. */
+  const applyLayout = useCallback((before: VideoSegment[], after: VideoSegment[]) => {
+    if (after.length === 0) return;
+    const shift = createShift(before, after);
+    const speedChanged = hasSpeedChange(before, after);
+    // Sound and overlay videos keep their own speed, so when a clip is slowed they stay where they begin.
+    const shiftOf = (start: number, end: number) => shift(speedChanged ? start : (start + end) / 2);
+    const first = after[0].start;
+    const last = after[after.length - 1].end;
+    studio.captions.forEach((item) => {
+      const delta = shift((item.start + item.end) / 2);
+      if (speedChanged) studio.updateCaptionTiming(item.id, item.start + shift(item.start), item.end + shift(item.end));
+      else if (Math.abs(delta) > 1e-6) studio.updateCaptionTiming(item.id, item.start + delta, item.end + delta);
+    });
+    setVisualOverlays((current) => current.map((item) => {
+      // An intro stays at the very start and an outro at the very end.
+      const delta = item.kind === "scene" && item.placement === "intro" ? first - item.start
+        : item.kind === "scene" && item.placement === "outro" ? last - item.end
+          : shiftOf(item.start, item.end);
+      if (speedChanged && (item.kind === "text" || item.kind === "image")) {
+        return { ...item, start: item.start + shift(item.start), end: item.end + shift(item.end) };
+      }
+      return Math.abs(delta) > 1e-6 ? { ...item, start: Math.max(0, item.start + delta), end: Math.max(0, item.start + delta) + item.end - item.start } : item;
+    }));
+    const shiftClips = (clips: VoiceoverClip[]) => clips.map((clip) => (
+      { ...clip, start: Math.max(0, clip.start + shiftOf(clip.start, clip.start + clip.duration)) }
+    ));
+    if (voiceover.track) voiceover.setClips(shiftClips(voiceover.track.clips));
+    if (soundEffectsTrack.track) soundEffectsTrack.setClips(shiftClips(soundEffectsTrack.track.clips));
+    setSegments(after);
+    // A transition only makes sense between two clips that are still next to each other.
+    setTransitions((current) => current.filter((item) => after.some((segment, index) => (
+      segment.id === item.fromSegmentId && after[index + 1]?.id === item.toSegmentId
+    ))));
+  }, [soundEffectsTrack.setClips, soundEffectsTrack.track, studio.captions, studio.updateCaptionTiming, voiceover.setClips, voiceover.track]);
+  const applyLayoutRef = useRef(applyLayout);
+  applyLayoutRef.current = applyLayout;
+
+  const changeClipLayout = useCallback((after: VideoSegment[]) => {
+    checkpoint();
+    applyLayout(segmentsRef.current, after);
+  }, [applyLayout, checkpoint]);
+
+  /** Joins new videos onto the project's file, then places them on the timeline as clips. */
+  const addVideoClips = useCallback(async (files: File[], time: number) => {
+    const videos = files.filter((file) => file.type.startsWith("video/"));
+    if (!videos.length) {
+      notify("Choose a video file to add as a clip.");
+      return;
+    }
+    if (!activeMediaUrl || mediaDurationRef.current <= 0) {
+      handleUpload(videos[0]);
+      return;
+    }
+    if (clipImportAbortRef.current || studio.captureState !== "idle" || editedExportProgress !== null || isCleaningAudio) {
+      notify("Finish the current recording, export or audio cleanup before adding a clip.");
+      return;
+    }
+    const sourceUrl = activeMediaUrl;
+    const recordingId = selectedRecording?.id ?? null;
+    const controller = new AbortController();
+    clipImportAbortRef.current = controller;
+    setClipImportProgress(0);
+    studio.setMediaError("");
+    try {
+      const { joinVideos } = await import("./lib/joinVideos");
+      const project = await (await fetch(sourceUrl)).blob();
+      const { blob, parts } = await joinVideos([project, ...videos], controller.signal, setClipImportProgress);
+      controller.signal.throwIfAborted();
+      if (activeMediaUrlRef.current !== sourceUrl || selectedRecordingIdRef.current !== recordingId || captureStateRef.current !== "idle") return;
+
+      checkpoint();
+      const limit = (items: VideoSegment[]) => limitToSource(items, parts[0].duration);
+      // Undo and redo keep working because the project's own footage stays at the start of the new file.
+      const history = historyRef.current;
+      history.past = history.past.map((item) => ({ ...item, segments: limit(item.segments) }));
+      history.future = history.future.map((item) => ({ ...item, segments: limit(item.segments) }));
+      const before = limit(segmentsRef.current);
+      const ids: string[] = [];
+      let after = before;
+      let at = time;
+      parts.slice(1).forEach((part) => {
+        const id = createId();
+        ids.push(id);
+        // Start just inside the new footage so rounding can't show the last frame of the video before it.
+        after = insertClip(after, { id, sourceMin: part.start + 0.002, sourceMax: part.start + part.duration }, at);
+        at = after.find((segment) => segment.id === id)?.end ?? at;
+      });
+      const added = after.find((segment) => segment.id === ids[0]);
+      const duration = parts.reduce((sum, part) => sum + part.duration, 0);
+      const url = URL.createObjectURL(blob);
+      sourceSwapRef.current = { url, duration, startAt: added?.start ?? 0 };
+      applyLayoutRef.current(before, after);
+      setSelection({ kind: "video", id: ids[0] });
+      if (recordingId) {
+        void studio.replaceRecordingSource(recordingId, blob, url, duration);
+      } else {
+        setMediaUrl(url);
+        setMediaFile(new File([blob], `${mediaName.replace(/\.[^.]+$/, "") || "video"}.mp4`, { type: blob.type }));
+        window.setTimeout(() => URL.revokeObjectURL(mediaUrl), 1000);
+      }
+      const hadCleanedAudio = Boolean(cleanedAudioBlob);
+      setCleanedAudioBlob(null);
+      notify(`${ids.length === 1 ? "Clip" : `${ids.length} clips`} added. Drag it along the timeline to move it.${hadCleanedAudio ? " Clean the audio again to include it." : ""}`);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        studio.setMediaError(error instanceof Error ? `Could not add the clip: ${error.message}` : "Could not add the clip.");
+      }
+    } finally {
+      if (clipImportAbortRef.current === controller) {
+        clipImportAbortRef.current = null;
+        setClipImportProgress(null);
+      }
+    }
+  }, [activeMediaUrl, checkpoint, cleanedAudioBlob, editedExportProgress, handleUpload, isCleaningAudio, mediaName, mediaUrl, notify, selectedRecording?.id, studio]);
 
   const handleTimelineAssetDrop = useCallback(async (files: File[], time: number) => {
     const videoFiles = files.filter((file) => file.type.startsWith("video/"));
+    if (videoFiles.length > 0 && activeMediaUrl) {
+      await addVideoClips(videoFiles, time);
+      return;
+    }
     if (videoFiles.length > 1) {
       try {
         notify("Combining video clips on this device…");
@@ -1603,13 +1874,13 @@ function App() {
       return;
     }
     if (file.type.startsWith("image/")) {
-      const start = Math.max(0, Math.min(time, mediaDurationSeconds));
-      const end = Math.min(mediaDurationSeconds, start + 3);
+      const start = Math.max(0, Math.min(time, timelineDuration));
+      const end = Math.min(timelineDuration, start + 3);
       if (end <= start) {
         notify("Load a video with a known duration before adding an image to the timeline.");
         return;
       }
-      addImageOverlay(file, start, end);
+      void addImageOverlay(file, start, end);
       notify(`Image added to the timeline at ${start.toFixed(1)} seconds.`);
       return;
     }
@@ -1620,7 +1891,7 @@ function App() {
       return;
     }
     notify("Drop a video, image, or audio file onto the timeline.");
-  }, [addImageOverlay, handleUpload, mediaDurationSeconds, musicTrack.uploadAudio, notify, studio.setMediaError]);
+  }, [activeMediaUrl, addImageOverlay, addVideoClips, handleUpload, timelineDuration, musicTrack.uploadAudio, notify, studio.setMediaError]);
 
   const generateSoundEffectAtPlayhead = useCallback(async (preset: SoundEffectPreset, duration: number) => {
     try {
@@ -1637,11 +1908,10 @@ function App() {
   const updateOverlay = useCallback((id: string, update: Partial<VisualOverlay>) => {
     setVisualOverlays((current) => current.map((overlay) => {
       if (overlay.id !== id) return overlay;
-      const start = Math.max(0, Math.min(update.start ?? overlay.start, Math.max(0, mediaDurationSeconds - 0.1)));
-      const end = Math.max(start + 0.1, Math.min(update.end ?? overlay.end, mediaDurationSeconds));
-      return { ...overlay, ...update, start, end };
+      if (update.start === undefined && update.end === undefined) return { ...overlay, ...update };
+      return { ...overlay, ...update, ...retimeOverlay(overlay, update.start ?? overlay.start, update.end ?? overlay.end, timelineDuration) };
     }));
-  }, [mediaDurationSeconds]);
+  }, [timelineDuration]);
 
   const deleteOverlay = useCallback((id: string) => {
     checkpoint();
@@ -1692,6 +1962,53 @@ function App() {
     void voiceover.startRecording(timelineTime);
   }, [timelineTime, voiceover.startRecording]);
 
+  const voiceCapture = useVoiceCapture(studio.sourceLanguage);
+  // The microphone and timeline belong to one job at a time.
+  const voiceCaptureDisabled = studio.captureState !== "idle" || voiceover.isRecording || editedExportProgress !== null
+    || extractingAudio || videoTranscriptionStage !== null;
+  useEffect(() => {
+    if (studio.captureState !== "idle" || voiceover.isRecording) voiceCapture.stop();
+  }, [studio.captureState, voiceCapture.stop, voiceover.isRecording]);
+
+  /** Puts the recorded voice, its transcript, or both on the timeline at the playhead. */
+  const placeVoiceCapture = useCallback(async (use: VoiceUse) => {
+    const { take, captions } = voiceCapture;
+    if (!take || voiceCaptureDisabled) return;
+    const at = timelineTime;
+    const added = use === "voiceover" ? [] : captions.map((item) => ({ ...item, start: item.start + at, end: item.end + at }));
+    const first = Math.min(...added.map((item) => item.start));
+    const last = Math.max(...added.map((item) => item.end));
+    // Only captions in the same stretch of the timeline have to make way.
+    const replaced = added.length ? studio.captions.filter((item) => item.start < last && item.end > first) : [];
+    const losses = [
+      ...(use !== "transcript" && voiceover.track ? ["the current voiceover"] : []),
+      ...(replaced.length ? [`${replaced.length} ${replaced.length === 1 ? "caption" : "captions"} at this spot`] : []),
+    ];
+    if (losses.length && !await confirmWithToast(`Replace ${losses.join(" and ")}?`, "Replace")) return;
+    if (use !== "transcript" && !await voiceover.uploadAudio(take.file, at, take.duration)) {
+      studio.setMediaError("Could not add the voice to the timeline.");
+      return;
+    }
+    if (added.length) {
+      checkpoint();
+      const replacedIds = new Set(replaced.map((item) => item.id));
+      replaced.forEach((item) => abortCaptionTranslation(item.id));
+      studio.loadCaptions(sortCaptions([...studio.captions.filter((item) => !replacedIds.has(item.id)), ...added]));
+      setSelection(null);
+      setFocusCaptionId(null);
+    }
+    notify(use === "both" ? "Transcript and voice added to the timeline."
+      : use === "transcript" ? "Transcript added to the timeline." : "Voice added to the timeline as a voiceover.");
+  }, [abortCaptionTranslation, checkpoint, confirmWithToast, notify, studio.captions, studio.loadCaptions, studio.setMediaError, timelineTime, voiceCapture, voiceCaptureDisabled, voiceover.track, voiceover.uploadAudio]);
+
+  const downloadVoiceCapture = useCallback((kind: "voice" | "transcript") => {
+    const { take, captions } = voiceCapture;
+    if (kind === "voice" && take) downloadFile(take.file, take.file.name);
+    if (kind === "transcript" && captions.length) {
+      downloadFile(new Blob([captionsToText(captions)], { type: "text/plain;charset=utf-8" }), "voice-transcript.txt");
+    }
+  }, [voiceCapture]);
+
   const uploadVoiceover = useCallback((file: File) => {
     void voiceover.uploadAudio(file, timelineTime);
   }, [timelineTime, voiceover.uploadAudio]);
@@ -1709,13 +2026,22 @@ function App() {
       const extension = blob.type.includes("mp4") ? "m4a" : "webm";
       const baseName = mediaName.replace(/\.[^.]+$/, "") || "video";
       const file = new File([blob], `${baseName}-audio.${extension}`, { type: blob.type });
-      if (await voiceover.uploadAudio(file, 0, mediaDurationSeconds)) notify("Video audio extracted to an editable timeline track.");
+      const added = await voiceover.uploadAudio(file, 0, mediaDurationSeconds);
+      if (added && isArranged(segmentsRef.current)) {
+        voiceover.setClips(segmentsRef.current.map((segment) => ({
+          id: createId(), start: segment.start, offset: sourceStart(segment),
+          duration: (segment.end - segment.start) * Math.min(1, clipSpeed(segment)),
+        })));
+      }
+      if (added) notify(segmentsRef.current.some((segment) => clipSpeed(segment) !== 1)
+        ? "Video audio extracted. It plays at normal speed, so it won't match clips whose speed you changed."
+        : "Video audio extracted to an editable timeline track.");
     } catch (error) {
       voiceover.setError(error instanceof Error ? error.message : "Could not extract audio from the video.");
     } finally {
       setExtractingAudio(false);
     }
-  }, [activeMediaUrl, mediaDurationSeconds, mediaName, notify, voiceover.setError, voiceover.uploadAudio]);
+  }, [activeMediaUrl, mediaDurationSeconds, mediaName, notify, voiceover.setClips, voiceover.setError, voiceover.uploadAudio]);
 
   const transcribeLoadedVideo = useCallback(async () => {
     if (!activeMediaUrl || studio.captureState !== "idle" || studio.isTranscribing || voiceover.isRecording
@@ -1734,7 +2060,7 @@ function App() {
       if (!requestIsCurrent()) return;
       if (captions.length === 0) throw new Error("No speech was recognized in this video.");
       checkpoint();
-      studio.loadCaptions(captions);
+      studio.loadCaptions(captionsFromSource(captions, segmentsRef.current));
       setSelection(null);
       setFocusCaptionId(null);
       notify(`Generated ${captions.length} editable caption segments from the video.`);
@@ -1913,10 +2239,10 @@ function App() {
     }
     // When the video was trimmed or cut, subtitle times follow the edited output.
     const outputSegments = activeMediaUrl && mediaDurationSeconds > 0 ? segments : [];
-    downloadFile(new Blob([captionsToSrt(studio.captions, outputSegments, transitions)], { type: "text/srt;charset=utf-8" }), "speakytrans-captions.srt");
+    downloadFile(new Blob([captionsToSrt(studio.captions, outputSegments, transitions, outputSegments.length ? videoTransform.speed : 1)], { type: "text/srt;charset=utf-8" }), "speakytrans-captions.srt");
     setIsExportMenuOpen(false);
     notify("SRT subtitles downloaded.");
-  }, [activeMediaUrl, mediaDurationSeconds, notify, segments, transitions, studio.captions]);
+  }, [activeMediaUrl, mediaDurationSeconds, notify, segments, transitions, studio.captions, videoTransform.speed]);
 
   const exportRecording = useCallback((recording: RecordedVideo) => {
     const extension = recording.blob.type.toLowerCase().includes("mp4") ? "mp4" : "webm";
@@ -2024,7 +2350,7 @@ function App() {
 
   // Playback stops at the last segment's end, which can be earlier than the file's duration or the caption's end.
   const playbackEnd = studio.captureState === "idle" && activeMediaUrl
-    ? segments[segments.length - 1]?.end ?? mediaDurationSeconds
+    ? segments[segments.length - 1]?.end ?? timelineDuration
     : 0;
   // Look just inside the end so the last caption stays on screen when playback finishes.
   const foundCaption = findCaptionAt(
@@ -2045,17 +2371,16 @@ function App() {
       && isSameUtterance(liveCaptionTranslation.source, latestCaption.text)
       ? liveCaptionTranslation.text
       : "";
-  const overlayCaption = translationEnabled
-    ? liveCaptionText
-      ? liveOverlayTranslation
-      : committedTranslation
-    : liveCaptionText || latestCaption?.text || "";
+  const spokenCaption = liveCaptionText || latestCaption?.text || "";
+  const translatedCaption = liveCaptionText ? liveOverlayTranslation : committedTranslation;
+  const showBothLanguages = translationEnabled && bilingualCaptions;
+  const overlayCaption = translationEnabled && !showBothLanguages ? translatedCaption : spokenCaption;
   const translationPending = translationEnabled
     && !translationError
     && (liveCaptionText ? !liveOverlayTranslation : Boolean(latestCaption && !committedTranslation));
   useEffect(() => {
-    studio.setCaptionTranslationOverlay(translationEnabled, overlayCaption);
-  }, [studio.setCaptionTranslationOverlay, translationEnabled, overlayCaption]);
+    studio.setCaptionTranslationOverlay(translationEnabled, translatedCaption, showBothLanguages);
+  }, [studio.setCaptionTranslationOverlay, translationEnabled, translatedCaption, showBothLanguages]);
   const disableCapture = studio.captureState === "starting" || studio.captureState === "stopping";
   const showCaptionOverlay = studio.captureState === "starting" || studio.captureState === "recording" || studio.captureState === "paused" || Boolean(activeMediaUrl) || !selectedRecording;
   const canPlayback = Boolean(activeMediaUrl || voiceover.track?.clips.length || additionalAudioTracks.some((track) => track.clips.length)) && studio.captureState === "idle";
@@ -2233,6 +2558,7 @@ function App() {
                 mediaUrl={activeMediaUrl}
                 cleanedAudioUrl={cleanedAudioUrl}
                 caption={overlayCaption}
+                translatedCaption={showBothLanguages ? translatedCaption : null}
                 captionStart={latestCaption?.start ?? null}
                 captionEnd={latestCaption?.end ?? null}
                 currentTime={timelineTime}
@@ -2262,7 +2588,8 @@ function App() {
                   setOverlayEditRequest((current) => current + 1);
                 }}
                 onOverlayDelete={deleteOverlay}
-                onOverlayFontSizeChange={(id, fontSize) => updateOverlay(id, { fontSize })}
+                onOverlayUpdate={updateOverlay}
+                overlayVolume={aiVoicePreviewPlaying ? 0 : masterVolume}
                 effectsUnavailableReason={effectsUnavailableReason}
                 volume={clipAudioMuted || aiVoicePreviewPlaying ? 0 : originalVolume * masterVolume}
                 videoDisabled={videoDisabled}
@@ -2428,6 +2755,19 @@ function App() {
                   </div>
                 )}
               </div>
+              {clipImportProgress !== null && (
+                <div className="media-transcode-status" role="status" aria-live="polite">
+                  <div className="media-transcode-heading">
+                    <span>Adding your clip on this device…</span>
+                    <span>{Math.round(clipImportProgress)}%</span>
+                  </div>
+                  <progress max={100} value={clipImportProgress} />
+                  <div className="media-transcode-footer">
+                    <span>Keep this tab open. Your files aren’t uploaded.</span>
+                    <button type="button" onClick={() => clipImportAbortRef.current?.abort()}>Cancel</button>
+                  </div>
+                </div>
+              )}
               {videoTranscodeProgress?.sourceUrl === activeSourceUrl && (
                 <div className="media-transcode-status" role="status" aria-live="polite">
                   <div className="media-transcode-heading">
@@ -2449,7 +2789,7 @@ function App() {
                 captions={studio.captions}
                 interimCaption={studio.interimCaption}
                 currentTime={timelineTime}
-                durationSeconds={studio.captureState === "idle" ? Math.max(studio.elapsedSeconds, mediaDurationSeconds) : studio.elapsedSeconds}
+                durationSeconds={studio.captureState === "idle" ? arranged ? timelineDuration : Math.max(studio.elapsedSeconds, mediaDurationSeconds) : studio.elapsedSeconds}
                 isCaptureActive={studio.captureState !== "idle"}
                 isCaptureRecording={studio.captureState === "recording"}
                 canPlayback={canPlayback}
@@ -2489,6 +2829,10 @@ function App() {
                 onSplitCaption={splitCaptionAt}
                 onDeleteCaption={deleteCaption}
                 onDeleteAllCaptions={() => deleteCaptions(studio.captions.map((item) => item.id))}
+                fileDurationSeconds={mediaDurationSeconds}
+                onClipLayoutChange={changeClipLayout}
+                onAddVideoClips={(files, time) => void addVideoClips(files, time)}
+                addingClip={clipImportProgress !== null}
                 onAssetDrop={handleTimelineAssetDrop}
                 onOverlayTimingChange={(id, start, end) => updateOverlay(id, { start, end })}
                 onOverlayDelete={deleteOverlay}
@@ -2506,14 +2850,19 @@ function App() {
                 && videoTranscriptionStage === null}
               videoTranscriptionStage={videoTranscriptionStage}
               onTranscribeVideo={() => void transcribeLoadedVideo()}
+              voiceCapture={voiceCapture}
+              voiceCaptureDisabled={voiceCaptureDisabled}
+              onVoiceCaptureUse={(use) => void placeVoiceCapture(use)}
+              onVoiceCaptureDownload={downloadVoiceCapture}
               overlays={visualOverlays}
               overlayAssetUrls={overlayAssetUrls}
-              durationSeconds={mediaDurationSeconds}
+              durationSeconds={timelineDuration}
               sourceLanguage={studio.sourceLanguage}
               liveCaptionsEnabled={studio.liveCaptionsEnabled}
               liveCaptionsSupported={studio.recognitionSupported}
               targetLanguage={targetLanguage}
               translationEnabled={translationEnabled}
+              bilingualCaptions={showBothLanguages}
               translationLoading={translationLoading || liveTranslationLoading}
               translationError={translationError}
               captionStyle={studio.captionStyle}
@@ -2525,7 +2874,7 @@ function App() {
               onColorGradeChange={setColorGrade}
               onColorGradeEditStart={checkpoint}
               editorAgentContext={{
-                duration: mediaDurationSeconds,
+                duration: timelineDuration,
                 playhead: timelineTime,
                 captions: studio.captions.slice(0, 40).map(({ text, start, end }) => ({ text, start, end })),
                 effects: videoEffects,
@@ -2537,6 +2886,8 @@ function App() {
                   : !activeMediaUrl ? "Import or record a video to create an edit plan." : ""}
               onApplyEditorAgentActions={applyEditorAgentActions}
               transcriptText={captionsToText(studio.captions)}
+              onExportTranscript={exportTranscript}
+              onExportSubtitles={exportSubtitles}
               videoTransform={videoTransform}
               onVideoTransformChange={(update) => setVideoTransform((current) => normalizeVideoTransform({ ...current, ...update }))}
               onTransformEditStart={checkpoint}
@@ -2624,7 +2975,13 @@ function App() {
               onTranslationToggle={(enabled) => {
                 cancelPendingTranslations();
                 setTranslationEnabled(enabled);
+                if (!enabled) setBilingualCaptions(false);
                 setTranslationError("");
+              }}
+              onBilingualCaptionsToggle={(enabled) => {
+                setBilingualCaptions(enabled);
+                // Showing both languages needs the translation, so turn it on too.
+                if (enabled) setTranslationEnabled(true);
               }}
               onCaptionStyleChange={studio.setCaptionStyle}
               onVideoFilterChange={studio.setVideoFilter}
@@ -2644,7 +3001,8 @@ function App() {
               selectedOverlayId={selection?.kind === "overlay" ? selection.id : null}
               overlayEditRequest={overlayEditRequest}
               overlaySelectRequest={overlaySelectRequest}
-              onAddImageOverlay={addImageOverlay}
+              onAddImageOverlay={(file, start, end) => void addImageOverlay(file, start, end)}
+              onAddVideoOverlay={(file) => void addVideoOverlay(file)}
               onUpdateOverlay={updateOverlay}
               onDeleteOverlay={deleteOverlay}
               onOverlayEditStart={checkpoint}
