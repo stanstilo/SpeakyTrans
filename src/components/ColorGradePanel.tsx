@@ -217,7 +217,7 @@ export function ColorGradePanel({ value, videoRef, onChange, onEditStart }: Prop
         )}
       </section>
 
-      <section className="editor-section">
+      <section id="tool-lut" className="editor-section">
         <div className="section-heading"><span className="section-icon amber">▦</span><div><h3>3D LUT</h3><p>Import a .cube look-up table for preview and export.</p></div></div>
         <label className="color-lut-upload">
           <Upload size={13} /> {value.lutCube ? "Replace .cube LUT" : "Import .cube LUT"}

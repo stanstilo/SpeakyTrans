@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AudioLines, Captions, CircleStop, Download, Mic2, RotateCcw, Trash2, Upload } from "lucide-react";
+import { AudioLines, Captions, CircleStop, Download, MapPin, Mic2, RotateCcw, Trash2, Upload } from "lucide-react";
 import type { VoiceCapture } from "../hooks/useVoiceCapture";
 import { captionsToText } from "../lib/captions";
 import { LANGUAGES } from "../lib/languages";
@@ -67,7 +67,7 @@ export function VoiceRecorder({ capture, disabled, playhead, language, onLanguag
       <div className="select-wrap"><select id="voice-recorder-language" value={language} disabled={busy} onChange={(event) => onLanguageChange(event.target.value)}>{LANGUAGES.map((item) => <option value={item.code} key={item.code}>{item.name}</option>)}</select></div>
 
       <div className="voice-track-actions">
-        <button type="button" className={`voice-track-button${recording ? " recording" : ""}`} onClick={recording ? capture.stop : () => void capture.start()} disabled={status === "starting" || (disabled && !recording)}>
+        <button id="voice-recorder-button" type="button" className={`voice-track-button${recording ? " recording" : ""}`} onClick={recording ? capture.stop : () => void capture.start(playhead)} disabled={status === "starting" || (disabled && !recording)}>
           {recording ? <CircleStop size={13} /> : <Mic2 size={13} />}
           {recording ? "Stop recording" : status === "starting" ? "Starting…" : take ? "Record again" : "Record voice"}
         </button>
@@ -94,8 +94,9 @@ export function VoiceRecorder({ capture, disabled, playhead, language, onLanguag
             <button type="button" className="voice-track-button secondary" onClick={() => onUse("transcript")} disabled={disabled || !text}><Captions size={13} /> Transcript only</button>
             <button type="button" className="voice-track-button secondary" onClick={() => onUse("voiceover")} disabled={disabled}><AudioLines size={13} /> Voiceover only</button>
           </div>
-          <p className="video-transcription-note">Added at the playhead, {formatTimecode(playhead, 1)}. You can edit the words after adding them.</p>
+          <p className="video-transcription-note">{take.start === null ? `Added at the playhead, ${formatTimecode(playhead, 1)}.` : `Added at ${formatTimecode(take.start, 1)}, where you started recording.`} You can edit the words after adding them.</p>
           <div className="voice-recorder-links">
+            {take.start !== null && <button type="button" onClick={capture.clearStart}><MapPin size={11} /> Use playhead instead</button>}
             <button type="button" onClick={() => onDownload("voice")}><Download size={11} /> Voice</button>
             <button type="button" onClick={() => onDownload("transcript")} disabled={!text}><Download size={11} /> Transcript</button>
             <button type="button" onClick={() => void capture.transcribe()} disabled={status === "transcribing"}><RotateCcw size={11} /> Transcribe again</button>

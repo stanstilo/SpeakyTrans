@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Aperture, Captions, Check, Maximize2, Mic2, Pause, Play, Shrink, Sparkles, Upload, WandSparkles, X } from "lucide-react";
-import { clipSpeed, getTimelineTime, layoutDuration, toSourceTime } from "../lib/clipLayout";
+import { Aperture, Captions, Maximize2, Mic2, Pause, Play, Shrink, Upload, WandSparkles } from "lucide-react";
+import { findSegmentAt } from "../lib/timeline";
+import { clipSpeed, clipVolume, getTimelineTime, layoutDuration, toSourceTime } from "../lib/clipLayout";
 import type { CaptionCustomization, CaptionStyle, VideoColorGrade, VideoEffectId, VideoFilter, VideoSegment, VideoTransform, VideoTransition, VisualOverlay } from "../types";
 import type { TemplatePreset } from "../lib/templates";
 import type { CameraBubblePosition, CameraCorner, RecordingSource } from "../lib/screenCapture";
@@ -16,7 +17,7 @@ import { MediaOverlay } from "./MediaOverlay";
 import { setAudioDelay } from "../lib/audioDelay";
 import { drawForegroundFrame, ForegroundTracker, getPlaybackDelay, settlePlaybackDelay } from "../lib/backgroundRemoval";
 import { resolveMediaDuration } from "../lib/mediaDuration";
-import { applyVideoPixelEffects, getCombinedVideoFilter, getVideoEffectTransform, getVideoOverlayEffects, hasCanvasVideoEffects, hasVideoEffect, VIDEO_EFFECTS, VIDEO_EFFECT_CATEGORIES, type VideoEffectCategory } from "../lib/videoEffects";
+import { applyVideoPixelEffects, getCombinedVideoFilter, getVideoEffectTransform, getVideoOverlayEffects, hasCanvasVideoEffects, hasVideoEffect } from "../lib/videoEffects";
 import { drawVideoTransition, findActiveTransition, getTransitionDurationForJoin } from "../lib/videoTransitions";
 import { getVideoAspectRatio, getVideoMotionAtTime } from "../lib/videoTransform";
 import { applyVideoColorGrade, getColorGradeFilter, hasAdvancedColorGrade } from "../lib/colorGrading";
@@ -87,7 +88,6 @@ type Props = {
   onOverlayUpdate: (id: string, update: Partial<VisualOverlay>) => void;
   /** Sound level of picture-in-picture videos. */
   overlayVolume: number;
-  effectsUnavailableReason: string | null;
   volume: number;
   videoDisabled: boolean;
   audioMuted: boolean;
@@ -106,7 +106,7 @@ type Props = {
   onPlaybackChange: (isPlaying: boolean) => void;
   onTogglePlayback: () => void;
   onUpload: (file: File) => void;
-  onVideoEffectsChange: (value: VideoEffectId[]) => void;
+  onOpenEffects: () => void;
   onError: (message: string) => void;
   onUnsupportedMedia: (sourceUrl: string) => boolean;
 };
@@ -155,7 +155,6 @@ export function VideoCanvas({
   onOverlayDelete,
   onOverlayUpdate,
   overlayVolume,
-  effectsUnavailableReason,
   volume,
   videoDisabled,
   audioMuted,
@@ -174,7 +173,7 @@ export function VideoCanvas({
   onPlaybackChange,
   onTogglePlayback,
   onUpload,
-  onVideoEffectsChange,
+  onOpenEffects,
   onError,
   onUnsupportedMedia,
 }: Props) {
@@ -182,10 +181,7 @@ export function VideoCanvas({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenExitVisible, setFullscreenExitVisible] = useState(false);
   const [replacementBackground, setReplacementBackground] = useState<HTMLImageElement | null>(null);
-  const [effectsGalleryOpen, setEffectsGalleryOpen] = useState(false);
   const [backgroundRemovalLoading, setBackgroundRemovalLoading] = useState(false);
-  const [effectCategory, setEffectCategory] = useState<VideoEffectCategory | "All">("All");
-  const [effectsGalleryPosition, setEffectsGalleryPosition] = useState<{ left: number; top: number } | null>(null);
   const [captionBounds, setCaptionBounds] = useState<CaptionBounds | null>(null);
   const [captionZoom, setCaptionZoom] = useState(1);
   const [frameSize, setFrameSize] = useState({ width: 0, height: 0 });
@@ -210,8 +206,6 @@ export function VideoCanvas({
     maxLeft: number;
     maxTop: number;
   } | null>(null);
-  const effectsTriggerRef = useRef<HTMLButtonElement>(null);
-  const effectsPopoverRef = useRef<HTMLDivElement>(null);
   const captionPositionUpdater = useRef<(time: number) => void>(() => {});
   const activeWordIndexRef = useRef(0);
   const cleanedAudioRef = useRef<HTMLAudioElement>(null);
@@ -219,15 +213,6 @@ export function VideoCanvas({
   const cleanedTailAudioRef = useRef<HTMLAudioElement>(null);
   const cleanedAudioMixRef = useRef(1);
   const captionResizeRef = useRef<CaptionResizeSession | null>(null);
-  const effectsDragRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    startLeft: number;
-    startTop: number;
-    width: number;
-    height: number;
-  } | null>(null);
   const resolvingDuration = useRef(false);
   const removeBackground = hasVideoEffect(videoEffects, "remove-background");
   const advancedColorGrade = hasAdvancedColorGrade(colorGrade);
@@ -317,97 +302,6 @@ export function VideoCanvas({
       if (video.srcObject === cameraPreviewStream) video.srcObject = null;
     };
   }, [cameraPreviewStream, onError]);
-
-  useEffect(() => {
-    if (!effectsGalleryOpen) return;
-    const handlePointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && !effectsPopoverRef.current?.contains(event.target)) {
-        setEffectsGalleryOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setEffectsGalleryOpen(false);
-        effectsTriggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [effectsGalleryOpen]);
-
-  function toggleEffectsGallery() {
-    if (effectsGalleryOpen) {
-      setEffectsGalleryOpen(false);
-      return;
-    }
-
-    const triggerRect = effectsTriggerRef.current?.getBoundingClientRect();
-    if (triggerRect) {
-      const width = Math.min(440, window.innerWidth - 24);
-      const left = Math.max(12, Math.min(triggerRect.right - width, window.innerWidth - width - 12));
-      const top = Math.max(8, Math.min(triggerRect.bottom + 7, window.innerHeight - 290));
-      setEffectsGalleryPosition({ left, top });
-    }
-    setEffectsGalleryOpen(true);
-  }
-
-  function startEffectsGalleryDrag(event: React.PointerEvent<HTMLElement>) {
-    if (event.button !== 0 || (event.target instanceof Element && event.target.closest("button"))) return;
-    const gallery = effectsPopoverRef.current?.querySelector(".effects-gallery");
-    const rect = gallery?.getBoundingClientRect();
-    if (!rect || !effectsGalleryPosition) return;
-    event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    effectsDragRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      startLeft: effectsGalleryPosition.left,
-      startTop: effectsGalleryPosition.top,
-      width: rect.width,
-      height: rect.height,
-    };
-  }
-
-  function moveEffectsGallery(event: React.PointerEvent<HTMLElement>) {
-    const drag = effectsDragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const maxLeft = Math.max(8, window.innerWidth - drag.width - 8);
-    const maxTop = Math.max(8, window.innerHeight - drag.height - 8);
-    setEffectsGalleryPosition({
-      left: Math.max(8, Math.min(maxLeft, drag.startLeft + event.clientX - drag.startX)),
-      top: Math.max(8, Math.min(maxTop, drag.startTop + event.clientY - drag.startY)),
-    });
-  }
-
-  function stopEffectsGalleryDrag(event: React.PointerEvent<HTMLElement>) {
-    if (effectsDragRef.current?.pointerId === event.pointerId) effectsDragRef.current = null;
-  }
-
-  function moveEffectsGalleryWithKeyboard(event: React.KeyboardEvent<HTMLElement>) {
-    const directions: Record<string, { x: number; y: number }> = {
-      ArrowLeft: { x: -20, y: 0 },
-      ArrowRight: { x: 20, y: 0 },
-      ArrowUp: { x: 0, y: -20 },
-      ArrowDown: { x: 0, y: 20 },
-    };
-    const direction = directions[event.key];
-    if (!direction || !effectsGalleryPosition) return;
-    event.preventDefault();
-    const rect = effectsPopoverRef.current?.querySelector(".effects-gallery")?.getBoundingClientRect();
-    if (!rect) return;
-    const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
-    const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
-    setEffectsGalleryPosition({
-      left: Math.max(8, Math.min(maxLeft, effectsGalleryPosition.left + direction.x)),
-      top: Math.max(8, Math.min(maxTop, effectsGalleryPosition.top + direction.y)),
-    });
-  }
 
   function startCaptionResize(event: React.PointerEvent<HTMLButtonElement>, handle: CaptionResizeHandle) {
     if (event.button !== 0) return;
@@ -823,13 +717,13 @@ export function VideoCanvas({
         }
         const incomingMix = active.transition.type === "j-l-cut" && active.transition.audioMode === "l-cut"
           ? 0
-          : active.progress;
-        const cleanedMainMix = active.transition.type === "j-l-cut" && active.transition.audioMode === "l-cut"
+          : active.progress * clipVolume(active.to);
+        const cleanedMainMix = (active.transition.type === "j-l-cut" && active.transition.audioMode === "l-cut"
           ? 1
-          : 1 - active.progress;
+          : 1 - active.progress) * clipVolume(active.from);
         cleanedAudioMixRef.current = cleanedMainMix;
         if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * cleanedMainMix));
-        mainVideo.volume = Math.max(0, Math.min(1, previewVolume * (1 - active.progress)));
+        mainVideo.volume = Math.max(0, Math.min(1, previewVolume * (1 - active.progress) * clipVolume(active.from)));
         incomingVideo.muted = previewVolume === 0;
         incomingVideo.volume = Math.max(0, Math.min(1, previewVolume * incomingMix));
         if (cleanedIncomingAudio && cleanedAudioUrl && cleanedIncomingAudio.readyState >= HTMLMediaElement.HAVE_METADATA) {
@@ -866,10 +760,12 @@ export function VideoCanvas({
         }
       } else if (audioTail) {
         const tailProgress = audioTail.progress;
+        const mainMix = tailProgress * clipVolume(audioTail.to);
+        const tailMix = (1 - tailProgress) * clipVolume(audioTail.from);
         matchRate(audioTail.from, tailVideo, cleanedTailAudio);
-        mainVideo.volume = Math.max(0, Math.min(1, previewVolume * tailProgress));
-        cleanedAudioMixRef.current = tailProgress;
-        if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * tailProgress));
+        mainVideo.volume = Math.max(0, Math.min(1, previewVolume * mainMix));
+        cleanedAudioMixRef.current = mainMix;
+        if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * mainMix));
         incomingVideo.volume = 0;
         incomingVideo.muted = true;
         if (!incomingVideo.paused) incomingVideo.pause();
@@ -880,7 +776,7 @@ export function VideoCanvas({
         if (cleanedTailAudio && cleanedAudioUrl && cleanedTailAudio.readyState >= HTMLMediaElement.HAVE_METADATA) {
           const tailTime = toSourceTime(audioTail.from, audioTail.from.end + tailProgress * audioTail.duration);
           if (Math.abs(cleanedTailAudio.currentTime - tailTime) > (playing ? 0.18 : 0.015)) cleanedTailAudio.currentTime = tailTime;
-          cleanedTailAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * (1 - tailProgress)));
+          cleanedTailAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * tailMix));
           if (playing && cleanedTailAudio.paused && !cleanTailPlayPending && !cleanTailPlayRejected) {
             cleanTailPlayPending = true;
             void cleanedTailAudio.play().then(() => {
@@ -896,7 +792,7 @@ export function VideoCanvas({
         if (tailVideo.readyState >= HTMLMediaElement.HAVE_METADATA
           && Math.abs(tailVideo.currentTime - tailTime) > (playing ? 0.18 : 0.015)) tailVideo.currentTime = tailTime;
         tailVideo.muted = previewVolume === 0;
-        tailVideo.volume = Math.max(0, Math.min(1, previewVolume * (1 - tailProgress)));
+        tailVideo.volume = Math.max(0, Math.min(1, previewVolume * tailMix));
         if (playing && tailVideo.paused && !tailPlayPending && !tailPlayRejected) {
           tailPlayPending = true;
           void tailVideo.play().then(() => {
@@ -908,9 +804,10 @@ export function VideoCanvas({
           });
         } else if (!playing && !tailVideo.paused) tailVideo.pause();
       } else {
-        cleanedAudioMixRef.current = 1;
-        if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume));
-        mainVideo.volume = Math.max(0, Math.min(1, volume));
+        const mix = clipVolume(findSegmentAt(segments, getTimelineTime(mainVideo)));
+        cleanedAudioMixRef.current = mix;
+        if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * mix));
+        mainVideo.volume = Math.max(0, Math.min(1, volume * mix));
         incomingVideo.volume = 0;
         incomingVideo.muted = true;
         if (!incomingVideo.paused) incomingVideo.pause();
@@ -984,6 +881,32 @@ export function VideoCanvas({
       canvas.style.opacity = "0";
     };
   }, [mediaUrl, playing, segments, transitions, isCapturing, videoDisabled, videoEffects, videoFilter, colorGrade, audioMuted, cleanedAudioUrl, volume, onError, videoRef, frameSize, orientation, readsPixels, usesCutout, replacementBackground, videoTransform.speed]);
+
+  // Without transitions, this silences each clip whose sound was moved to its own track.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || isCapturing || (transitions.length > 0 && !videoDisabled) || !segments.some((segment) => segment.audioDetached)) return;
+    let frameId = 0;
+    const apply = () => {
+      const mix = clipVolume(findSegmentAt(segments, getTimelineTime(video)));
+      cleanedAudioMixRef.current = mix;
+      video.volume = Math.min(1, Math.max(0, volume * mix));
+      if (cleanedAudioRef.current) cleanedAudioRef.current.volume = Math.min(1, Math.max(0, volume * mix));
+    };
+    const tick = () => {
+      apply();
+      frameId = requestAnimationFrame(tick);
+    };
+    if (playing) tick();
+    else apply();
+    video.addEventListener("seeked", apply);
+    return () => {
+      cancelAnimationFrame(frameId);
+      video.removeEventListener("seeked", apply);
+      cleanedAudioMixRef.current = 1;
+      video.volume = Math.min(1, Math.max(0, volume));
+    };
+  }, [cleanedAudioUrl, isCapturing, mediaUrl, playing, segments, transitions.length, videoDisabled, videoRef, volume]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1295,75 +1218,9 @@ export function VideoCanvas({
               event.target.value = "";
             }}
           />
-          <div className="effects-gallery-wrap" ref={effectsPopoverRef}>
-            <button
-              ref={effectsTriggerRef}
-              className={`icon-button preview-effects-button${videoEffects.length > 0 ? " has-effects" : ""}`}
-              type="button"
-              onClick={toggleEffectsGallery}
-              aria-expanded={effectsGalleryOpen}
-              aria-controls="video-effects-gallery"
-              title={effectsUnavailableReason ? `${effectsUnavailableReason} to apply effects` : "Open video effects"}
-            >
-              <WandSparkles size={14} /><span>Effects</span>{videoEffects.length > 0 && <b>{videoEffects.length}</b>}
-            </button>
-            {effectsGalleryOpen && (
-              <section
-                className="effects-gallery"
-                id="video-effects-gallery"
-                aria-labelledby="effects-gallery-title"
-                style={effectsGalleryPosition ? { left: effectsGalleryPosition.left, top: effectsGalleryPosition.top } : undefined}
-              >
-                <header
-                  className="effects-gallery-header"
-                  onPointerDown={startEffectsGalleryDrag}
-                  onPointerMove={moveEffectsGallery}
-                  onPointerUp={stopEffectsGalleryDrag}
-                  onPointerCancel={stopEffectsGalleryDrag}
-                  onKeyDown={moveEffectsGalleryWithKeyboard}
-                  role="group"
-                  aria-label="Move effects panel with arrow keys or drag"
-                  tabIndex={0}
-                >
-                  <div><span className="section-icon amber"><Sparkles size={14} /></span><div><h2 id="effects-gallery-title">Video effects</h2><p>Choose effects for your preview and export.</p></div></div>
-                  <button type="button" className="effects-gallery-close" onClick={() => {
-                    setEffectsGalleryOpen(false);
-                    effectsTriggerRef.current?.focus();
-                  }} aria-label="Close effects gallery"><X size={15} /></button>
-                </header>
-                <nav className="effects-category-tabs" aria-label="Effect categories">
-                  <button type="button" className={effectCategory === "All" ? "active" : ""} onClick={() => setEffectCategory("All")} aria-pressed={effectCategory === "All"}>All</button>
-                  {VIDEO_EFFECT_CATEGORIES.map((category) => <button type="button" key={category} className={effectCategory === category ? "active" : ""} onClick={() => setEffectCategory(category)} aria-pressed={effectCategory === category}>{category}</button>)}
-                </nav>
-                <div className="effects-gallery-grid" aria-label="Available video effects">
-                  {VIDEO_EFFECTS.filter((effect) => effectCategory === "All" || effect.category === effectCategory).map((effect) => {
-                    const selected = videoEffects.includes(effect.id);
-                    return (
-                      <button
-                        type="button"
-                        key={effect.id}
-                        className={`effect-gallery-card${selected ? " selected" : ""}`}
-                        disabled={Boolean(effectsUnavailableReason)}
-                        title={effectsUnavailableReason ? `${effectsUnavailableReason} to apply effects` : effect.description}
-                        onClick={() => onVideoEffectsChange(selected
-                          ? videoEffects.filter((item) => item !== effect.id)
-                          : [...videoEffects, effect.id])}
-                        aria-pressed={selected}
-                      >
-                        <span className={`effect-gallery-preview effect-preview-${effect.id}`} aria-hidden="true"><i /></span>
-                        <span className="effect-gallery-card-copy"><strong>{effect.name}</strong><small>{effect.description}</small></span>
-                        <span className="effect-gallery-check" aria-hidden="true">{selected && <Check size={12} />}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-                <footer className="effects-gallery-footer">
-                  <p>{videoEffects.length} selected. {effectsUnavailableReason ? `${effectsUnavailableReason} to apply effects. ` : "Effects and timeline transitions are applied to preview and edited export. "}{backgroundRemovalLoading ? "Loading the background-removal model… " : ""}Tracking and speed ramps aren’t included yet.</p>
-                  <button type="button" onClick={() => onVideoEffectsChange([])} disabled={videoEffects.length === 0}>Clear all</button>
-                </footer>
-              </section>
-            )}
-          </div>
+          <button className={`icon-button preview-effects-button${videoEffects.length > 0 ? " has-effects" : ""}`} type="button" onClick={onOpenEffects} title="Open the effects gallery">
+            <WandSparkles size={14} /><span>Effects</span>{videoEffects.length > 0 && <b>{videoEffects.length}</b>}
+          </button>
           <button className="icon-button square-button" type="button" onClick={() => void toggleFullscreen()} aria-label={isFullscreen ? "Exit fullscreen preview" : "Fullscreen preview"} title={isFullscreen ? "Exit fullscreen" : "Fullscreen preview"}>
             {isFullscreen ? <Shrink size={15} /> : <Maximize2 size={15} />}
           </button>

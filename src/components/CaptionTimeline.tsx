@@ -1,17 +1,18 @@
 import {
-  ArrowLeft, ArrowLeftToLine, ArrowRight, ArrowRightToLine, Gauge, AudioLines, ChevronLeft, ChevronRight, Film, Keyboard,
-  Magnet, Minus, Pause, Play, Plus, Redo2, Scissors, SkipBack, Trash2, Undo2, X,
+  ArrowLeft, ArrowLeftToLine, ArrowRight, ArrowRightToLine, Gauge, AudioLines, ChevronLeft, ChevronRight, Combine, Download, Eye, EyeOff, Film, Keyboard,
+  Magnet, Minus, Pause, Play, Plus, Redo2, Scissors, SkipBack, Trash2, Undo2, Volume2, VolumeX, X,
 } from "lucide-react";
 import {
   useEffect, useLayoutEffect, useRef, useState,
   type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
-  clamp, createId, findCaptionAt, formatTimecode, FRAME_STEP, MIN_CAPTION_DURATION, MIN_SEGMENT_DURATION,
+  AUDIO_TRACK_NAMES, clamp, createId, findCaptionAt, formatTimecode, FRAME_STEP, MIN_CAPTION_DURATION, MIN_SEGMENT_DURATION,
   MIN_VOICE_CLIP_DURATION, outputDuration, parseTimecode, pickRulerStep, snapTime, sortCaptions,
 } from "../lib/timeline";
+import { ClipWaveform } from "./ClipWaveform";
 import { clipBounds, clipSpeed, closeGaps, setClipSpeed, isArranged, moveClip, sourceStart, toSourceTime, trimClip } from "../lib/clipLayout";
-import type { AudioTimelineTrack, Caption, VideoSegment, VideoTransition, VideoTransitionId, VisualOverlay, VoiceoverClip, VoiceoverTrack } from "../types";
+import type { HiddenTracks, AudioTimelineTrack, Caption, VideoSegment, VideoTransition, VideoTransitionId, VisualOverlay, VoiceoverClip, VoiceoverTrack } from "../types";
 import {
   TRANSITION_DEFAULT_DURATION, TRANSITION_MAX_DURATION, TRANSITION_MIN_DURATION,
   getTransitionDurationForJoin, VIDEO_TRANSITIONS, type VideoTransitionCategory,
@@ -62,6 +63,22 @@ type Props = {
   onTransitionsChange: (transitions: VideoTransition[]) => void;
   onVoiceClipsChange: (clips: VoiceoverClip[]) => void;
   onAudioClipsChange: (trackId: string, clips: VoiceoverClip[]) => void;
+  /** The video clips have no sound of their own, for example because it was extracted. */
+  clipsSilent: boolean;
+  pictureOff: boolean;
+  hiddenTracks: HiddenTracks;
+  onPictureToggle: () => void;
+  onClipSoundToggle: () => void;
+  onHiddenTrackToggle: (track: keyof HiddenTracks) => void;
+  onVoiceToggle: () => void;
+  onAudioTrackToggle: (trackId: string) => void;
+  canExtractAudio: boolean;
+  extractingAudio: boolean;
+  extractLabel: string;
+  onExtractAudio: () => void;
+  mergingAudio: boolean;
+  onDownloadExtractedAudio: () => void;
+  onMergeExtractedAudio: () => void;
   onVoiceVolumeChange: (volume: number) => void;
   onCaptionChange: (id: number, text: string) => void;
   onCaptionTimingChange: (id: number, start: number, end: number) => void;
@@ -76,6 +93,8 @@ type Props = {
   onClipLayoutChange: (segments: VideoSegment[]) => void;
   onAddVideoClips: (files: File[], time: number) => void;
   addingClip: boolean;
+  /** Goes up each time the transition library is asked for from elsewhere. */
+  transitionPickerRequest: number;
 };
 
 type EdgeMode = "move" | "start" | "end";
@@ -212,6 +231,11 @@ export function CaptionTimeline(props: Props) {
     isCaptureRecording, hasVideo, segments, transitions, overlays,
     voiceoverTrack, selection, focusCaptionId, shortcutsEnabled, canUndo, canRedo, onUndo, onRedo, onCheckpoint,
     audioTracks,
+    clipsSilent, pictureOff, hiddenTracks, onPictureToggle, onClipSoundToggle, onHiddenTrackToggle, onVoiceToggle, onAudioTrackToggle,
+    canExtractAudio, extractingAudio, extractLabel, onExtractAudio,
+    mergingAudio,
+    onDownloadExtractedAudio,
+    onMergeExtractedAudio,
     onNotify, onSelectionChange, onAddCaption, onSeek, onTogglePlayback, onSegmentsChange, onTransitionsChange, onVoiceClipsChange,
     onVoiceVolumeChange, onCaptionChange, onCaptionTimingChange, onSplitCaption, onDeleteCaption, onDeleteAllCaptions,
     onAssetDrop, fileDurationSeconds, onClipLayoutChange, onAddVideoClips, addingClip, onOverlayTimingChange, onOverlayDelete,
@@ -227,6 +251,15 @@ export function CaptionTimeline(props: Props) {
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showTransitionPicker, setShowTransitionPicker] = useState(false);
+  useEffect(() => {
+    if (props.transitionPickerRequest === 0) return;
+    if (!props.hasVideo || props.segments.length < 2) {
+      props.onNotify("Transitions go between clips. Split your video or add another clip first.");
+      return;
+    }
+    setShowTransitionPicker(true);
+    requestAnimationFrame(() => document.querySelector(".transition-picker")?.scrollIntoView({ block: "center" }));
+  }, [props.transitionPickerRequest]);
   const [transitionCategory, setTransitionCategory] = useState<VideoTransitionCategory | "All">("Cinematic");
   /** While a video clip is dragged: where it is under the pointer, and the layout it would drop into. */
   const [clipMove, setClipMove] = useState<{ id: string; start: number; layout: VideoSegment[] } | null>(null);
@@ -996,6 +1029,56 @@ export function CaptionTimeline(props: Props) {
   const playheadLeft = percent(clamp(currentTime, 0, timelineDuration));
   const canSplit = !isCaptureActive && (hasVideo || captions.length > 0 || voiceClips.length > 0);
 
+  /** The on/off button beside a track. Switched-off tracks keep their content but are left out of the preview and export. */
+  const renderTrackSwitch = (name: string, on: boolean, onToggle: () => void, kind: "picture" | "sound", unavailable = "") => {
+    const Icon = kind === "sound" ? on ? Volume2 : VolumeX : on ? Eye : EyeOff;
+    return (
+      <button
+        type="button"
+        className={`tl-track-switch${on ? "" : " off"}`}
+        aria-label={name}
+        aria-pressed={on}
+        title={unavailable || `Turn ${name.toLowerCase()} ${on ? "off" : "on"}`}
+        onClick={onToggle}
+        disabled={isCaptureActive || Boolean(unavailable)}
+      ><Icon size={12} aria-hidden="true" /></button>
+    );
+  };
+  const allClipsExtracted = segments.length > 0 && segments.every((segment) => segment.audioDetached);
+  const renderAudioLabel = (track: AudioTimelineTrack) => (
+    <span className={`tl-label audio-${track.kind}-label`} key={track.id}>{AUDIO_TRACK_NAMES[track.kind].short}{renderTrackSwitch(AUDIO_TRACK_NAMES[track.kind].track, !track.muted, () => onAudioTrackToggle(track.id), "sound")}</span>
+  );
+  const renderAudioLane = (track: AudioTimelineTrack) => (
+    <div className={`tl-lane tl-voice-lane tl-${track.kind}-lane${track.muted ? " track-off" : ""}`} role="group" aria-label={`${AUDIO_TRACK_NAMES[track.kind].track} track`} key={track.id}>
+      {track.kind === "source" && track.clips.length === 0 && <div className="tl-empty">The extracted audio was deleted. Undo, or merge to bring back the video's sound.</div>}
+      {track.clips.map((clip) => (
+        <button
+          type="button"
+          key={clip.id}
+          className={`tl-clip voiceover-clip${selection?.kind === "audio" && selection.trackId === track.id && selection.id === clip.id ? " selected" : ""}`}
+          aria-pressed={selection?.kind === "audio" && selection.trackId === track.id && selection.id === clip.id}
+          style={{ left: percent(clip.start), width: percent(clip.duration) }}
+          onPointerDown={(event) => {
+            if (isCaptureActive || event.button !== 0) return;
+            onSelectionChange({ kind: "audio", id: clip.id, trackId: track.id });
+            beginDrag(event, {
+              type: "audio", pointerId: event.pointerId, startX: event.clientX, moved: false,
+              id: clip.id, trackId: track.id, mode: edgeFromEvent(event), clip,
+              bounds: [0, contentEnd], snaps: collectSnapPoints(`audio:${track.id}:${clip.id}`),
+            });
+          }}
+          aria-label={`${AUDIO_TRACK_NAMES[track.kind].clip} clip at ${formatTimecode(clip.start)}, ${clip.duration.toFixed(1)} seconds. Drag to move, drag edges to trim.`}
+          title={`${track.name} · ${formatTimecode(clip.start)} · drag to move or trim`}
+        >
+          <i className="tl-handle left" data-edge="start" aria-hidden="true" />
+          {track.kind === "source" && <ClipWaveform blob={track.blob} offset={clip.offset} duration={clip.duration} />}
+          <strong>{track.name}</strong>
+          <i className="tl-handle right" data-edge="end" aria-hidden="true" />
+        </button>
+      ))}
+    </div>
+  );
+
   return (
     <section className="timeline-section" aria-label="Video editing timeline">
       <div className="timeline-header">
@@ -1033,6 +1116,15 @@ export function CaptionTimeline(props: Props) {
           <span className="tl-zoom-readout" aria-hidden="true">{Math.round(pixelsPerSecond)} px/s</span>
           <button className="tl-tool" type="button" onClick={() => changeZoom(zoom * 1.5)} disabled={zoom >= MAX_ZOOM} aria-label="Zoom in" title="Zoom in (+, or scroll up over the timeline)"><Plus size={12} /></button>
           <button className="tl-tool" type="button" onClick={() => setShowShortcuts((value) => !value)} aria-pressed={showShortcuts} aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><Keyboard size={13} /></button>
+          {hasVideo && !isCaptureActive && (canExtractAudio || extractingAudio) && (
+            <button className="timeline-tool add-clip" type="button" onClick={onExtractAudio} disabled={extractingAudio} title="Moves the clip's sound to its own track and leaves the clip silent"><AudioLines size={13} /><span>{extractingAudio ? "Extracting…" : extractLabel}</span></button>
+          )}
+          {audioTracks.some((track) => track.kind === "source") && (
+            <>
+              <button className="timeline-tool add-clip" type="button" onClick={onDownloadExtractedAudio} disabled={isCaptureActive} title="Save the extracted audio, as cut on its track"><Download size={13} /><span>Download audio</span></button>
+              <button className="timeline-tool add-clip" type="button" onClick={onMergeExtractedAudio} disabled={isCaptureActive || mergingAudio} title="Put the extracted audio back into the video clip"><Combine size={13} /><span>{mergingAudio ? "Merging…" : "Merge audio"}</span></button>
+            </>
+          )}
           <span className="tl-add-clip">
             <button className="timeline-tool add-clip" onClick={() => setShowAddClip((value) => !value)} type="button" disabled={!hasVideo || isCaptureActive || addingClip} aria-expanded={showAddClip} title="Add another video to this project"><Film size={13} /><span>{addingClip ? "Adding…" : "Add clip"}</span></button>
             {showAddClip && (
@@ -1107,17 +1199,23 @@ export function CaptionTimeline(props: Props) {
       <div className="tl-body">
         <div className="tl-labels">
           <span className="tl-label-ruler" />
-          <span className="tl-label"><Film size={12} /></span>
-          {transitionPairs.length > 0 && <span className="tl-label transition-lane-label">FX</span>}
+          <span className="tl-label video-lane-label">
+            <Film size={12} aria-hidden="true" />
+            {hasVideo && renderTrackSwitch("Video picture", !pictureOff, onPictureToggle, "picture")}
+            {hasVideo && renderTrackSwitch("Video clip sound", !clipsSilent && !allClipsExtracted, onClipSoundToggle, "sound", allClipsExtracted ? "This sound is on the AUD track below" : "")}
+          </span>
+          {audioTracks.filter((track) => track.kind === "source").map(renderAudioLabel)}
+          {transitionPairs.length > 0 && <span className="tl-label transition-lane-label">FX{renderTrackSwitch("Transitions", !hiddenTracks.transitions, () => onHiddenTrackToggle("transitions"), "picture")}</span>}
           <span className="tl-label caption-lane-label">
             CC
+            {captions.length > 0 && renderTrackSwitch("Captions", !hiddenTracks.captions, () => onHiddenTrackToggle("captions"), "picture")}
             {captions.length > 0 && (
-              <button type="button" onClick={onDeleteAllCaptions} disabled={isCaptureActive} aria-label="Delete all captions" title={isCaptureActive ? "Stop recording to delete captions" : "Delete all captions"}><Trash2 size={13} /></button>
+              <button className="tl-delete-captions" type="button" onClick={onDeleteAllCaptions} disabled={isCaptureActive} aria-label="Delete all captions" title={isCaptureActive ? "Stop recording to delete captions" : "Delete all captions"}><Trash2 size={12} /></button>
             )}
           </span>
-          {overlays.length > 0 && <span className="tl-label overlay-lane-label">OVR</span>}
-          {voiceoverTrack && <span className="tl-label voice"><AudioLines size={12} /></span>}
-          {audioTracks.map((track) => <span className={`tl-label audio-${track.kind}-label`} key={track.id}>{track.kind === "music" ? "MUS" : "SFX"}</span>)}
+          {overlays.length > 0 && <span className="tl-label overlay-lane-label">OVR{renderTrackSwitch("Overlays", !hiddenTracks.overlays, () => onHiddenTrackToggle("overlays"), "picture")}</span>}
+          {voiceoverTrack && <span className="tl-label voice">VO{renderTrackSwitch("Voiceover", !voiceoverTrack.muted, onVoiceToggle, "sound")}</span>}
+          {audioTracks.filter((track) => track.kind !== "source").map(renderAudioLabel)}
         </div>
         <div className="tl-scroll" ref={scrollRef} title="Scroll over the timeline to zoom; use the slider or +/− controls.">
           <div
@@ -1151,7 +1249,7 @@ export function CaptionTimeline(props: Props) {
               ))}
             </div>
 
-            <div className="tl-lane tl-video-lane" role="group" aria-label="Video track">
+            <div className={`tl-lane tl-video-lane${pictureOff ? " track-off" : ""}`} role="group" aria-label="Video track">
               {isCaptureActive ? (
                 durationSeconds > 0 ? (
                   // Live clip that grows while recording; it becomes an editable clip when you stop.
@@ -1205,7 +1303,7 @@ export function CaptionTimeline(props: Props) {
                     >
                       <i className="tl-handle left" data-edge="start" aria-hidden="true" />
                       {renderFilmstrip(sourceStart(segment), toSourceTime(segment, segment.end))}
-                      <strong>Clip {index + 1}</strong>
+                      <strong>Clip {index + 1}{(clipsSilent || segment.audioDetached) && <VolumeX className="tl-silent-icon" size={10} aria-label="No sound" />}</strong>
                       <small>{(segment.end - segment.start).toFixed(1)}s{clipSpeed(segment) !== 1 && <b className="tl-speed-badge">{clipSpeed(segment)}×</b>}</small>
                       <i className="tl-handle right" data-edge="end" aria-hidden="true" />
                     </button>
@@ -1215,8 +1313,11 @@ export function CaptionTimeline(props: Props) {
               ) : <div className="tl-empty">Import or record a video to trim and cut it.</div>}
             </div>
 
+            {/* Extracted sound sits right under the video it came from. */}
+            {audioTracks.filter((track) => track.kind === "source").map(renderAudioLane)}
+
             {transitionPairs.length > 0 && (
-              <div className="tl-lane tl-transition-lane" role="group" aria-label="Video transitions">
+              <div className={`tl-lane tl-transition-lane${hiddenTracks.transitions ? " track-off" : ""}`} role="group" aria-label="Video transitions">
                 {transitionPairs.map(({ from, to }) => {
                   const join = { fromSegmentId: from.id, toSegmentId: to.id };
                   const transition = transitions.find((item) => item.fromSegmentId === from.id && item.toSegmentId === to.id);
@@ -1264,7 +1365,7 @@ export function CaptionTimeline(props: Props) {
               </div>
             )}
 
-            <div className="tl-lane tl-caption-lane" role="group" aria-label={`Caption track, ${captions.length} captions`}>
+            <div className={`tl-lane tl-caption-lane${hiddenTracks.captions ? " track-off" : ""}`} role="group" aria-label={`Caption track, ${captions.length} captions`}>
               {captions.length === 0 && !interimCaption && <div className="tl-empty">Captions appear here as you speak — or press “Add caption”.</div>}
               {orderedCaptions.map((item) => (
                 <button
@@ -1303,7 +1404,7 @@ export function CaptionTimeline(props: Props) {
             </div>
 
             {overlays.length > 0 && (
-              <div className="tl-lane tl-overlay-lane" role="group" aria-label={`Visual overlays track, ${overlays.length} items`}>
+              <div className={`tl-lane tl-overlay-lane${hiddenTracks.overlays ? " track-off" : ""}`} role="group" aria-label={`Visual overlays track, ${overlays.length} items`}>
                 {overlays.map((overlay) => (
                   <button
                     type="button"
@@ -1332,7 +1433,7 @@ export function CaptionTimeline(props: Props) {
             )}
 
             {voiceoverTrack && (
-              <div className="tl-lane tl-voice-lane" role="group" aria-label="Voiceover track">
+              <div className={`tl-lane tl-voice-lane${voiceoverTrack.muted ? " track-off" : ""}`} role="group" aria-label="Voiceover track">
                 {voiceClips.length === 0 && <div className="tl-empty">All voiceover clips were removed. Undo or record a new take.</div>}
                 {voiceClips.map((clip) => (
                   <button
@@ -1362,34 +1463,7 @@ export function CaptionTimeline(props: Props) {
               </div>
             )}
 
-            {audioTracks.map((track) => (
-              <div className={`tl-lane tl-voice-lane tl-${track.kind}-lane`} role="group" aria-label={`${track.kind === "music" ? "Background music" : "Sound effects"} track`} key={track.id}>
-                {track.clips.map((clip) => (
-                  <button
-                    type="button"
-                    key={clip.id}
-                    className={`tl-clip voiceover-clip${selection?.kind === "audio" && selection.trackId === track.id && selection.id === clip.id ? " selected" : ""}`}
-                    aria-pressed={selection?.kind === "audio" && selection.trackId === track.id && selection.id === clip.id}
-                    style={{ left: percent(clip.start), width: percent(clip.duration) }}
-                    onPointerDown={(event) => {
-                      if (isCaptureActive || event.button !== 0) return;
-                      onSelectionChange({ kind: "audio", id: clip.id, trackId: track.id });
-                      beginDrag(event, {
-                        type: "audio", pointerId: event.pointerId, startX: event.clientX, moved: false,
-                        id: clip.id, trackId: track.id, mode: edgeFromEvent(event), clip,
-                        bounds: [0, contentEnd], snaps: collectSnapPoints(`audio:${track.id}:${clip.id}`),
-                      });
-                    }}
-                    aria-label={`${track.kind === "music" ? "Music" : "Sound effect"} clip at ${formatTimecode(clip.start)}, ${clip.duration.toFixed(1)} seconds. Drag to move, drag edges to trim.`}
-                    title={`${track.name} · ${formatTimecode(clip.start)} · drag to move or trim`}
-                  >
-                    <i className="tl-handle left" data-edge="start" aria-hidden="true" />
-                    <strong>{track.name}</strong>
-                    <i className="tl-handle right" data-edge="end" aria-hidden="true" />
-                  </button>
-                ))}
-              </div>
-            ))}
+            {audioTracks.filter((track) => track.kind !== "source").map(renderAudioLane)}
 
             <div
               className="playhead"

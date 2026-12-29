@@ -156,6 +156,8 @@ export type VideoSegment = {
   sourceMax?: number;
   /** 0.5 plays this clip in half-speed slow motion, taking twice as long on the timeline. Left out for normal speed. */
   speed?: number;
+  /** True once this clip's sound was moved to its own track, so the clip itself is silent. */
+  audioDetached?: boolean;
 };
 
 export type VideoTransitionId =
@@ -240,13 +242,17 @@ export type VoiceoverSelection = {
 };
 
 export type PersistedVoiceoverTrack = Omit<VoiceoverTrack, "previewUrl">;
-export type AudioTrackKind = "music" | "effects";
+/** `source` is the video's own sound after it was extracted from the clip. */
+export type AudioTrackKind = "music" | "effects" | "source";
 export type PersistedAudioTrack = PersistedVoiceoverTrack & {
   kind: AudioTrackKind;
 };
 export type AudioTimelineTrack = VoiceoverTrack & {
   kind: AudioTrackKind;
 };
+
+/** Timeline tracks that are switched off. They keep their content but are left out of the preview and export. */
+export type HiddenTracks = { captions?: boolean; overlays?: boolean; transitions?: boolean };
 
 export type RecordedVideoEdits = {
   captions: Caption[];
@@ -268,6 +274,7 @@ export type RecordedVideoEdits = {
   videoDisabled?: boolean;
   clipAudioMuted?: boolean;
   clipAudioDisabled?: boolean;
+  hiddenTracks?: HiddenTracks;
   sourceLanguage: string;
   translationEnabled: boolean;
   targetLanguage: string;

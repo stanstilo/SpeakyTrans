@@ -1,7 +1,7 @@
 import { resolveMediaDuration } from "./mediaDuration";
-import { byStart, clipSpeed, fitToFile, fromSourceTime, layoutDuration, sourceStart, toSourceTime } from "./clipLayout";
+import { byStart, clipSpeed, clipVolume, fitToFile, fromSourceTime, layoutDuration, sourceStart, toSourceTime } from "./clipLayout";
 import { DEFAULT_VIDEO_COLOR_GRADE, type AudioTimelineTrack, type Caption, type CaptionCustomization, type CaptionStyle, type VideoColorGrade, type VideoEffectId, type VideoFilter, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverTrack } from "../types";
-import { findCaptionAt, findVoiceClipAt, outputDuration } from "./timeline";
+import { AUDIO_TRACK_NAMES, findCaptionAt, findVoiceClipAt, outputDuration } from "./timeline";
 import { getSupportedRecordingFormats, type VideoFormat } from "./videoFormats";
 import { drawStyledCaption, drawStyledCaptionStack, getCaptionFont, getCaptionWordTiming } from "./captionText";
 import { drawForegroundFrame, ForegroundTracker } from "./backgroundRemoval";
@@ -641,7 +641,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       element.src = track.previewUrl;
       element.preload = "auto";
       element.playbackRate = speed;
-      await waitForAudioMetadata(element, track.kind === "music" ? "background music" : "sound effects");
+      await waitForAudioMetadata(element, AUDIO_TRACK_NAMES[track.kind].track.toLowerCase());
       const source = audioContext.createMediaElementSource(element);
       const gain = audioContext.createGain();
       gain.gain.value = track.muted ? 0 : track.volume;
@@ -898,7 +898,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       gain.gain.setTargetAtTime(track.muted ? 0 : track.volume * duck, audioContext.currentTime, 0.035);
       if (playing && element.paused) {
         void element.play().catch((error: unknown) => {
-          playbackError = error instanceof Error ? error : new Error(`Could not play ${track.kind === "music" ? "background music" : "sound effects"} during export.`);
+          playbackError = error instanceof Error ? error : new Error(`Could not play ${AUDIO_TRACK_NAMES[track.kind].track.toLowerCase()} during export.`);
         });
       } else if (!playing && !element.paused) element.pause();
     });
@@ -928,11 +928,14 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     nextSegment?: VideoSegment,
     transition?: VideoTransition,
     transitionDuration = 0,
-    audioTail?: { from: number; duration: number; at: number; speed: number },
+    audioTail?: { from: number; duration: number; at: number; speed: number; volume: number },
     startRecording?: () => void,
   ) => new Promise<void>((resolve, reject) => {
     let incomingStarted = false;
     let playbackStartedAt = 0;
+    // Clips whose sound was moved to its own track play silently.
+    const ownVolume = clipVolume(segment);
+    const nextVolume = clipVolume(nextSegment);
     const timeline: Array<{ at: number; draw: () => void }> = [];
     /** The timeline time in the next clip; its file time can differ once clips were moved. */
     const getNextTime = () => (nextSegment
@@ -995,14 +998,14 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         const incomingMix = transition.audioMode === "l-cut" ? 0 : progress;
         const outgoingMix = transition.audioMode === "l-cut" ? 1 : 1 - progress;
         if (!options.cleanedAudioBlob) {
-          incomingGain.gain.value = originalSourceVolume * incomingMix;
-          sourceGain.gain.value = originalSourceVolume * outgoingMix;
+          incomingGain.gain.value = originalSourceVolume * incomingMix * nextVolume;
+          sourceGain.gain.value = originalSourceVolume * outgoingMix * ownVolume;
         } else {
           cleanedAudioMix = transition.audioMode === "l-cut" ? 1 : 1 - progress;
           if (cleanedIncomingAudio && cleanedIncomingGain) {
             const desiredCleanTime = toSourceTime(nextSegment, nextSegment.start + progress * transitionDuration);
             if (Math.abs(cleanedIncomingAudio.currentTime - desiredCleanTime) > 0.15) cleanedIncomingAudio.currentTime = desiredCleanTime;
-            cleanedIncomingGain.gain.value = options.originalVolume * incomingMix;
+            cleanedIncomingGain.gain.value = options.originalVolume * incomingMix * nextVolume;
             if (transition.audioMode !== "l-cut" && cleanedIncomingAudio.paused) {
               void cleanedIncomingAudio.play().catch((error: unknown) => {
                 playbackError = error instanceof Error ? error : new Error("Could not play cleaned transition audio.");
@@ -1017,7 +1020,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
           incomingStarted = false;
         }
         incomingGain.gain.value = 0;
-        sourceGain.gain.value = originalSourceVolume;
+        sourceGain.gain.value = originalSourceVolume * ownVolume;
         cleanedIncomingGain && (cleanedIncomingGain.gain.value = 0);
         if (cleanedIncomingAudio && !cleanedIncomingAudio.paused) cleanedIncomingAudio.pause();
         show(videoTime);
@@ -1026,10 +1029,10 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         const tailProgress = Math.max(0, Math.min(1, (videoTime - audioTail.at) / audioTail.duration));
         const desiredTailTime = audioTail.from + (videoTime - audioTail.at) * audioTail.speed;
         if (options.cleanedAudioBlob) cleanedAudioMix = tailProgress;
-        else sourceGain.gain.value = originalSourceVolume * tailProgress;
+        else sourceGain.gain.value = originalSourceVolume * tailProgress * ownVolume;
         if (options.cleanedAudioBlob && cleanedTailAudio && cleanedTailGain) {
           if (Math.abs(cleanedTailAudio.currentTime - desiredTailTime) > 0.15) cleanedTailAudio.currentTime = desiredTailTime;
-          cleanedTailGain.gain.value = options.originalVolume * (1 - tailProgress);
+          cleanedTailGain.gain.value = options.originalVolume * (1 - tailProgress) * audioTail.volume;
           if (cleanedTailAudio.paused) {
             void cleanedTailAudio.play().catch((error: unknown) => {
               playbackError = error instanceof Error ? error : new Error("Could not play the cleaned transition tail.");
@@ -1037,7 +1040,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
           }
         } else {
           if (Math.abs(outgoingTailVideo.currentTime - desiredTailTime) > 0.15) outgoingTailVideo.currentTime = desiredTailTime;
-          outgoingTailGain.gain.value = originalSourceVolume * (1 - tailProgress);
+          outgoingTailGain.gain.value = originalSourceVolume * (1 - tailProgress) * audioTail.volume;
           if (outgoingTailVideo.paused) {
             void outgoingTailVideo.play().catch((error: unknown) => {
               playbackError = error instanceof Error ? error : new Error("Could not play the outgoing transition audio.");
@@ -1052,7 +1055,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       }
       syncVoice(videoTime, true);
       syncAdditionalAudio(videoTime, true);
-      syncCleanedAudio(video.currentTime, true, cleanedAudioMix);
+      syncCleanedAudio(video.currentTime, true, cleanedAudioMix * ownVolume);
       if (segmentationError) {
         reject(segmentationError);
         return;
@@ -1073,7 +1076,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         cleanedTailAudio?.pause();
         cleanedTailGain && (cleanedTailGain.gain.value = 0);
         incomingGain.gain.value = 0;
-        sourceGain.gain.value = originalSourceVolume;
+        sourceGain.gain.value = originalSourceVolume * ownVolume;
         cleanedAudio?.pause();
         voiceAudio?.pause();
         if (pictureDelay) {
@@ -1113,7 +1116,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       try {
         await audioContext.resume();
         let completed = 0;
-        let pendingAudioTail: { from: number; duration: number; at: number; speed: number } | undefined;
+        let pendingAudioTail: { from: number; duration: number; at: number; speed: number; volume: number } | undefined;
         for (const [index, segment] of segments.entries()) {
           const previousOverlap = index > 0 ? joinDurations[index - 1] : 0;
           const firstTime = Math.min(segment.end, segment.start + previousOverlap);
@@ -1174,7 +1177,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
           if (transition?.audioMode === "l-cut" && nextSegment && transitionDuration > 0) {
             pendingAudioTail = {
               from: toSourceTime(segment, segment.end),
-              speed: clipSpeed(segment),
+              speed: clipSpeed(segment), volume: clipVolume(segment),
               duration: transitionDuration,
               at: nextSegment.start + transitionDuration,
             };

@@ -13,7 +13,7 @@ export type JoinedVideo = {
 };
 
 /** Reads part of an audio track as one buffer. Doing this before resampling avoids clicks where decoded pieces meet. */
-async function readAudio(track: InputAudioTrack | null, from: number, length: number, rate: number): Promise<AudioBuffer> {
+export async function readAudio(track: InputAudioTrack | null, from: number, length: number, rate: number): Promise<AudioBuffer> {
   const output = new AudioBuffer({ length: Math.max(1, Math.round(length * rate)), numberOfChannels: 2, sampleRate: rate });
   if (!track) return output;
   let joined: AudioBuffer | null = null;

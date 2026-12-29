@@ -103,7 +103,7 @@ All routes must require `Authorization: Bearer <PYTHON_MEDIA_API_TOKEN>`, enforc
 
 ## Editor behavior and limitations
 
-The AI Media tab supports text-to-image, text-to-video, image-to-video, music, sound effects, scene images, image enhancement, and B-roll generation. Image and audio results can be added to the current project; generated video can be previewed and downloaded for import. Video is not silently merged into the active edit because that editor currently treats its main source as a single video asset.
+Media → Create with AI supports text-to-image, text-to-video, image-to-video, music, sound effects, scene images, image enhancement, and B-roll generation. Image and audio results can be added to the current project; generated video can be previewed and downloaded for import. Video is not silently merged into the active edit because that editor currently treats its main source as a single video asset.
 
 Prompts and selected input images are sent to configured providers when generation starts. Provider usage is billed according to the configured accounts. Set provider-side spend limits and retention policies before enabling generation for users. AI voice generation is separate and continues to use the existing Azure AI Speech/ElevenLabs Voice API.
 
@@ -122,19 +122,19 @@ Google's [terms](https://ai.google.dev/gemini-api/terms) restrict the free Gemin
 
 ## AI edit assistant
 
-The **AI Edit** tab sends the instruction and a limited project summary (duration, playhead, up to 40 captions, and current effects) to the authenticated `POST /api/v1/editor/agent` route. The route uses the text models described in **Text models** below. The assistant returns a bounded plan; the user reviews and explicitly applies it.
+**AI tools → Edit assistant** sends the instruction and a limited project summary (duration, playhead, up to 40 captions, and current effects) to the authenticated `POST /api/v1/editor/agent` route. The route uses the text models described in **Text models** below. The assistant returns a bounded plan; the user reviews and explicitly applies it.
 
 Plans currently support primary color changes, toggling existing effects, and adding timed titles or captions. Applied titles, captions, effects, and color adjustments remain editable in Studio and can be undone. The agent does not search stock libraries, remove arbitrary objects, or make unrestricted timeline changes. Instructions and the compact project summary are sent to Google Gemini or Cloudflare Workers AI; captions may contain user-provided text.
 
 ## AI transcript insights
 
-The **AI Insights** tab sends the current captions or pasted transcript to the authenticated `POST /api/v1/editor/transcript-analysis` route. The endpoint uses the text models described in **Text models** below to return key points, learning resources, beginner context, and suggested next steps. Requests are limited to 30,000 transcript characters.
+**AI tools → Insights** sends the current captions or pasted transcript to the authenticated `POST /api/v1/editor/transcript-analysis` route. The endpoint uses the text models described in **Text models** below to return key points, learning resources, beginner context, and suggested next steps. Requests are limited to 30,000 transcript characters.
 
 Transcript text is sent to Cloudflare for analysis. Learning resources use site-scoped Google searches limited to an allowlist of educational websites; they are generated searches, not verified direct URLs. The feature does not fetch or validate linked pages.
 
 ## Color and visual effects
 
-Studio's **Color** tab includes brightness, exposure, contrast, saturation, temperature, tint, shadow/midtone/highlight channel controls, per-channel RGB curve adjustments, hue/saturation adjustments, a hue qualifier, `.cube` 3D LUT import, and live waveform, RGB parade, histogram, and vectorscope views. LUT imports support 3D tables with `LUT_3D_SIZE` from 2 through 33 and are limited to 2 MiB. Color changes are persisted with the project and rendered on export.
+Studio's **Effects → Color** group includes brightness, exposure, contrast, saturation, temperature, tint, shadow/midtone/highlight channel controls, per-channel RGB curve adjustments, hue/saturation adjustments, a hue qualifier, `.cube` 3D LUT import, and live waveform, RGB parade, histogram, and vectorscope views. LUT imports support 3D tables with `LUT_3D_SIZE` from 2 through 33 and are limited to 2 MiB. Color changes are persisted with the project and rendered on export.
 
 The Effects gallery includes on-device background removal and local sharpen, motion-blur, chromatic-aberration, fisheye, ripple, wave-distortion, and stop-motion effects alongside the existing presets. A user-provided still image can replace the background after foreground segmentation. Generative object removal/replacement is not implemented; that requires an inpainting model and a tracked object mask.
 

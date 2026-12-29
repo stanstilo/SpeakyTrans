@@ -1,10 +1,16 @@
-import type { Caption, VideoSegment, VideoTransition, VoiceoverClip } from "../types";
+import type { AudioTrackKind, Caption, VideoSegment, VideoTransition, VoiceoverClip } from "../types";
 import { getTransitionDurationForJoin } from "./videoTransitions";
 
 export const MIN_CAPTION_DURATION = 0.2;
 export const MIN_SEGMENT_DURATION = 0.1;
 export const MIN_VOICE_CLIP_DURATION = 0.1;
 export const FRAME_STEP = 1 / 30;
+
+export const AUDIO_TRACK_NAMES: Record<AudioTrackKind, { track: string; clip: string; short: string }> = {
+  music: { track: "Background music", clip: "Music", short: "MUS" },
+  effects: { track: "Sound effects", clip: "Sound effect", short: "SFX" },
+  source: { track: "Video audio", clip: "Video audio", short: "AUD" },
+};
 
 export function createId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;

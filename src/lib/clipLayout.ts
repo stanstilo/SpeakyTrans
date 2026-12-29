@@ -23,6 +23,11 @@ export function clipSpeed(segment: VideoSegment): number {
   return segment.speed ?? 1;
 }
 
+/** 0 once the clip's sound was moved to its own track. */
+export function clipVolume(segment: VideoSegment | undefined): number {
+  return segment?.audioDetached ? 0 : 1;
+}
+
 export function toSourceTime(segment: VideoSegment, time: number): number {
   return sourceStart(segment) + (time - segment.start) * clipSpeed(segment);
 }

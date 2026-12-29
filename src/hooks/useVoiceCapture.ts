@@ -4,7 +4,8 @@ import { resolveMediaDuration } from "../lib/mediaDuration";
 import { transcribeRecording } from "../lib/transcribe";
 import { getAudioMimeType } from "./useVoiceoverTrack";
 
-export type VoiceTake = { file: File; url: string; duration: number };
+/** `start` is where the playhead was when recording began, or null to follow the playhead. */
+export type VoiceTake = { file: File; url: string; duration: number; start: number | null };
 export type VoiceCaptureStatus = "idle" | "starting" | "recording" | "transcribing" | "ready";
 
 const MIN_TAKE_SECONDS = 0.3;
@@ -21,6 +22,7 @@ export function useVoiceCapture(language: string) {
   /** Increases whenever earlier work (a permission prompt, a transcription) no longer matters. */
   const requestRef = useRef(0);
   const startedAtRef = useRef(0);
+  const timelineStartRef = useRef<number | null>(null);
   const languageRef = useRef(language);
   languageRef.current = language;
 
@@ -56,7 +58,7 @@ export function useVoiceCapture(language: string) {
     setStatus("ready");
   }, []);
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (timelineStart: number) => {
     if (recorderRef.current) return;
     setError("");
     if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
@@ -95,11 +97,12 @@ export function useVoiceCapture(language: string) {
           return;
         }
         const file = new File([blob], `voice-recording.${type.includes("mp4") ? "m4a" : "webm"}`, { type });
-        replaceTake({ file, url: URL.createObjectURL(file), duration });
+        replaceTake({ file, url: URL.createObjectURL(file), duration, start: timelineStartRef.current });
         void transcribe();
       };
       recorder.start(250);
       startedAtRef.current = performance.now();
+      timelineStartRef.current = Math.max(0, timelineStart);
       setStatus("recording");
     } catch (caught) {
       releaseMicrophone();
@@ -113,6 +116,14 @@ export function useVoiceCapture(language: string) {
 
   const stop = useCallback(() => {
     if (recorderRef.current?.state === "recording") recorderRef.current.stop();
+  }, []);
+
+  /** Forgets where recording began, so the take is added at the playhead. */
+  const clearStart = useCallback(() => {
+    timelineStartRef.current = null;
+    if (!takeRef.current || takeRef.current.start === null) return;
+    takeRef.current = { ...takeRef.current, start: null };
+    setTake(takeRef.current);
   }, []);
 
   const discard = useCallback(() => {
@@ -146,7 +157,7 @@ export function useVoiceCapture(language: string) {
         URL.revokeObjectURL(url);
         return;
       }
-      replaceTake({ file, url, duration });
+      replaceTake({ file, url, duration, start: null });
       void transcribe();
     } catch (caught) {
       URL.revokeObjectURL(url);
@@ -163,7 +174,7 @@ export function useVoiceCapture(language: string) {
     if (takeRef.current) URL.revokeObjectURL(takeRef.current.url);
   }, []);
 
-  return { status, take, captions, error, streamRef, startedAtRef, start, stop, discard, open, transcribe };
+  return { status, take, captions, error, streamRef, startedAtRef, start, stop, clearStart, discard, open, transcribe };
 }
 
 export type VoiceCapture = ReturnType<typeof useVoiceCapture>;

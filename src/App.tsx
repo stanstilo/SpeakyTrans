@@ -18,6 +18,7 @@ import { useMediaStudio } from "./hooks/useMediaStudio";
 import { useVoiceoverTrack } from "./hooks/useVoiceoverTrack";
 import { captionsToSrt, captionsToText } from "./lib/captions";
 import { useVoiceCapture } from "./hooks/useVoiceCapture";
+import type { ToolAction } from "./lib/toolCatalog";
 import type { VoiceUse } from "./components/VoiceRecorder";
 import { createDefaultCaptionCustomization } from "./lib/captionText";
 import { getTranslationLanguageCode, TRANSLATION_LANGUAGES } from "./lib/languages";
@@ -33,7 +34,7 @@ import { transcribeRecording } from "./lib/transcribe";
 import type { VideoTranscodeProgress } from "./lib/transcodeVideo";
 import {
   advancePlayback, captionsFromSource, clipSpeed, createShift, fitToFile, getTimelineTime, hasSpeedChange, insertClip, isArranged, layoutDuration,
-  limitToSource, resolveTimelineSeek, setClockSegments, sourceStart,
+  limitToSource, resolveTimelineSeek, setClockSegments,
 } from "./lib/clipLayout";
 import { generateVoiceover, MAX_CAPTION_SPEECH_SEGMENTS, separateAudioStem } from "./lib/voiceApi";
 import type { AiMediaTask } from "./lib/mediaGeneration";
@@ -41,11 +42,15 @@ import type { EditorAgentAction } from "./lib/editorAgent";
 import { openRecordingOverlay, type RecordingOverlayHandle } from "./lib/recordingOverlay";
 import { revokeHostedVideo, uploadRecordingForSharing, type HostedVideoLink } from "./lib/sharing";
 import {
+  AUDIO_TRACK_NAMES,
   createId, findCaptionAt, findVoiceClipAt, resolvePlayableTime, sortCaptions,
 } from "./lib/timeline";
+import {
+  continueAudio, detachedAudioClips, extractVideoSound, followPicture, hasLooseAudio, isDetachedAudioInPlace, renderAudioClips, renderMergedAudio,
+} from "./lib/detachedAudio";
 import { getDefaultMediaSize, readOverlayMedia, retimeOverlay, SCENE_DEFAULT_DURATION } from "./lib/visualOverlays";
 import { getVideoAspectRatio } from "./lib/videoTransform";
-import { DEFAULT_VIDEO_COLOR_GRADE, DEFAULT_VIDEO_TRANSFORM, type AudioTimelineTrack, type Caption, type RecordedVideo, type RecordedVideoEdits, type SceneId, type ScenePlacement, type VideoColorGrade, type VideoEffectId, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverClip, type VoiceoverSelection } from "./types";
+import { DEFAULT_VIDEO_COLOR_GRADE, DEFAULT_VIDEO_TRANSFORM, type AudioTimelineTrack, type Caption, type HiddenTracks, type RecordedVideo, type RecordedVideoEdits, type SceneId, type ScenePlacement, type VideoColorGrade, type VideoEffectId, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverClip, type VoiceoverSelection } from "./types";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { supabase } from "./lib/supabase";
 import type { User } from "@supabase/supabase-js";
@@ -137,11 +142,25 @@ const HISTORY_LIMIT = 100;
 /** Keystrokes closer together than this are undone as one step. */
 const TEXT_EDIT_GROUP_MS = 1500;
 
+const NO_TRANSITIONS: VideoTransition[] = [];
+const NO_OVERLAYS: VisualOverlay[] = [];
+
+/** Edits saved before single clips could be extracted muted the whole video instead. */
+function detachedWholeVideo(edits: RecordedVideoEdits | undefined): boolean {
+  return Boolean(edits?.clipAudioMuted && edits.audioTracks?.some((track) => track.kind === "source")
+    && !edits.segments?.some((segment) => segment.audioDetached));
+}
+
 function App() {
   const studio = useMediaStudio();
   const voiceover = useVoiceoverTrack();
   const musicTrack = useVoiceoverTrack();
   const soundEffectsTrack = useVoiceoverTrack();
+  /** The video's own sound once extracted. While it exists the video clip itself is silent. */
+  const sourceAudioTrack = useVoiceoverTrack();
+  const [mergingAudio, setMergingAudio] = useState(false);
+  const voiceCapture = useVoiceCapture(studio.sourceLanguage);
+  const voiceRecording = voiceCapture.status === "starting" || voiceCapture.status === "recording";
   const captureStateRef = useRef(studio.captureState);
   captureStateRef.current = studio.captureState;
   const location = useLocation();
@@ -178,6 +197,7 @@ function App() {
   const [audioDucking, setAudioDucking] = useState(false);
   const [videoDisabled, setVideoDisabled] = useState(false);
   const [clipAudioMuted, setClipAudioMuted] = useState(false);
+  const [hiddenTracks, setHiddenTracks] = useState<HiddenTracks>({});
   const [videoEffects, setVideoEffects] = useState<VideoEffectId[]>([]);
   const [videoTransform, setVideoTransform] = useState<VideoTransform>(DEFAULT_VIDEO_TRANSFORM);
   const [colorGrade, setColorGrade] = useState<VideoColorGrade>(DEFAULT_VIDEO_COLOR_GRADE);
@@ -213,6 +233,8 @@ function App() {
   const [toast, setToast] = useState("");
   const [toastUndo, setToastUndo] = useState<EditSnapshot | null>(null);
   const [toastConfirmation, setToastConfirmation] = useState<{ id: string; message: string; confirmLabel: string } | null>(null);
+  const [effectsRequest, setEffectsRequest] = useState(0);
+  const [transitionPickerRequest, setTransitionPickerRequest] = useState(0);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState(false);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
@@ -257,11 +279,16 @@ function App() {
   const loadSeekRef = useRef<number | null>(null);
   const sourceSwapRef = useRef<{ url: string; duration: number; startAt: number } | null>(null);
   const transitionsRef = useRef(transitions);
-  transitionsRef.current = transitions;
+  const shownTransitions = hiddenTracks.transitions ? NO_TRANSITIONS : transitions;
+  transitionsRef.current = shownTransitions;
+  // After merging or undoing, the audio stays loaded so redo works, but it is no longer part of the edit.
+  const extractedAudio = sourceAudioTrack.track
+    && (sourceAudioTrack.track.clips.length > 0 || segments.some((segment) => segment.audioDetached)) ? sourceAudioTrack.track : null;
   const additionalAudioTracks = useMemo<AudioTimelineTrack[]>(() => [
+    ...(extractedAudio ? [{ ...extractedAudio, kind: "source" as const }] : []),
     ...(musicTrack.track ? [{ ...musicTrack.track, kind: "music" as const }] : []),
     ...(soundEffectsTrack.track ? [{ ...soundEffectsTrack.track, kind: "effects" as const }] : []),
-  ], [musicTrack.track, soundEffectsTrack.track]);
+  ], [musicTrack.track, soundEffectsTrack.track, extractedAudio]);
   const historyRef = useRef<{ past: EditSnapshot[]; future: EditSnapshot[] }>({ past: [], future: [] });
   const textEditSession = useRef<{ id: number; at: number } | null>(null);
   const editStateRef = useRef<EditSnapshot>({ captions: [], segments: [], transitions: [], overlays: [], videoEffects: [], videoTransform: DEFAULT_VIDEO_TRANSFORM, colorGrade: DEFAULT_VIDEO_COLOR_GRADE, voice: null, auxiliaryAudio: [] });
@@ -277,6 +304,17 @@ function App() {
     auxiliaryAudio: additionalAudioTracks.map((track) => ({ trackId: track.id, clips: track.clips })),
   };
   const selectedRecording = studio.recordings.find((recording) => recording.id === selectedRecordingId) ?? null;
+  // Adding to a track that is switched off turns it back on, so the new item is visible.
+  const trackCountsRef = useRef<{ project: string | null; captions: number; overlays: number; transitions: number } | null>(null);
+  useEffect(() => {
+    const previous = trackCountsRef.current;
+    const counts = { project: loadedRecordingId, captions: studio.captions.length, overlays: visualOverlays.length, transitions: transitions.length };
+    trackCountsRef.current = counts;
+    if (!previous || previous.project !== counts.project) return;
+    (["captions", "overlays", "transitions"] as const).forEach((track) => {
+      if (counts[track] > previous[track]) setHiddenTracks((current) => (current[track] ? { ...current, [track]: false } : current));
+    });
+  }, [loadedRecordingId, studio.captions.length, visualOverlays.length, transitions.length]);
   const selectedRecordingIdRef = useRef<string | null>(selectedRecording?.id ?? null);
   selectedRecordingIdRef.current = selectedRecording?.id ?? null;
   const pendingEditSaveRef = useRef<{ recordingId: string; edits: RecordedVideoEdits } | null>(null);
@@ -338,7 +376,7 @@ function App() {
   const isExportingEdit = editedExportProgress !== null;
   useEffect(() => () => settleToastConfirmation(false), [
     activeMediaUrl, activeView, extractingAudio, isExportingEdit, selectedRecordingId, settleToastConfirmation,
-    studio.captureState, studio.isTranscribing, videoTranscriptionStage, voiceover.isRecording,
+    studio.captureState, studio.isTranscribing, videoTranscriptionStage, voiceRecording,
   ]);
 
   const openFloatingRecordingOverlay = useCallback(async () => {
@@ -419,7 +457,7 @@ function App() {
 
   const signOut = useCallback(async () => {
     if (!supabase || signingOut) return;
-    if (studio.captureState !== "idle" || voiceover.isRecording) {
+    if (studio.captureState !== "idle" || voiceRecording) {
       notify("Stop active video and voiceover recordings before signing out.");
       return;
     }
@@ -433,7 +471,7 @@ function App() {
     } finally {
       setSigningOut(false);
     }
-  }, [navigate, notify, signingOut, studio.captureState, voiceover.isRecording]);
+  }, [navigate, notify, signingOut, studio.captureState, voiceRecording]);
 
   const checkpoint = useCallback(() => {
     const history = historyRef.current;
@@ -458,12 +496,14 @@ function App() {
     setVideoTransform(snapshot.videoTransform);
     setColorGrade(snapshot.colorGrade);
     if (snapshot.voice && voiceover.track?.id === snapshot.voice.trackId) voiceover.setClips(snapshot.voice.clips);
+    if (!snapshot.auxiliaryAudio.some((item) => item.trackId === sourceAudioTrack.track?.id)) sourceAudioTrack.setClips([]);
     snapshot.auxiliaryAudio.forEach((item) => {
       if (musicTrack.track?.id === item.trackId) musicTrack.setClips(item.clips);
       if (soundEffectsTrack.track?.id === item.trackId) soundEffectsTrack.setClips(item.clips);
+      if (sourceAudioTrack.track?.id === item.trackId) sourceAudioTrack.setClips(item.clips);
     });
     textEditSession.current = null;
-  }, [musicTrack.setClips, musicTrack.track?.id, soundEffectsTrack.setClips, soundEffectsTrack.track?.id, studio.loadCaptions, voiceover.setClips, voiceover.track?.id]);
+  }, [musicTrack.setClips, musicTrack.track?.id, soundEffectsTrack.setClips, soundEffectsTrack.track?.id, sourceAudioTrack.setClips, sourceAudioTrack.track?.id, studio.loadCaptions, voiceover.setClips, voiceover.track?.id]);
 
   const undo = useCallback(() => {
     const history = historyRef.current;
@@ -537,6 +577,7 @@ function App() {
       studio.setCaptionCustomization(createDefaultCaptionCustomization());
       setVideoDisabled(false);
       setClipAudioMuted(false);
+      setHiddenTracks({});
       setVideoEffects([]);
       setVideoTransform(DEFAULT_VIDEO_TRANSFORM);
       setColorGrade(DEFAULT_VIDEO_COLOR_GRADE);
@@ -544,6 +585,7 @@ function App() {
       setAudioDucking(false);
       musicTrack.loadTrack(null);
       soundEffectsTrack.loadTrack(null);
+      sourceAudioTrack.loadTrack(null);
       voiceover.loadTrack(null);
       return;
     }
@@ -558,7 +600,8 @@ function App() {
     setMasterVolume(edits?.masterVolume ?? 1);
     setAudioDucking(Boolean(edits?.audioDucking));
     setVideoDisabled(Boolean(edits?.videoDisabled));
-    setClipAudioMuted(Boolean(edits?.clipAudioMuted ?? edits?.clipAudioDisabled));
+    setHiddenTracks(edits?.hiddenTracks ?? {});
+    setClipAudioMuted(Boolean(edits?.clipAudioMuted ?? edits?.clipAudioDisabled) && !detachedWholeVideo(edits));
     setVideoEffects(edits?.videoEffects ?? []);
     setVideoTransform(normalizeVideoTransform(edits?.videoTransform));
     setColorGrade({ ...DEFAULT_VIDEO_COLOR_GRADE, ...edits?.colorGrade });
@@ -566,12 +609,13 @@ function App() {
     setCleanedAudioBlob(edits?.cleanedAudioBlob ?? null);
     musicTrack.loadTrack(edits?.audioTracks?.find((track) => track.kind === "music") ?? null);
     soundEffectsTrack.loadTrack(edits?.audioTracks?.find((track) => track.kind === "effects") ?? null);
+    sourceAudioTrack.loadTrack(edits?.audioTracks?.find((track) => track.kind === "source") ?? null);
     setTranslationEnabled(edits?.translationEnabled ?? false);
     setBilingualCaptions(Boolean(edits?.translationEnabled && edits.bilingualCaptions));
     setTargetLanguage(edits?.targetLanguage ?? "es");
     voiceover.loadTrack(edits?.voiceover ?? null);
     setLoadedRecordingId(selectedRecording.id);
-  }, [selectedRecording?.id, studio.loadCaptions, studio.setCaptionCustomization, studio.setCaptionStyle, studio.setVideoFilter, voiceover.loadTrack, musicTrack.loadTrack, soundEffectsTrack.loadTrack]);
+  }, [selectedRecording?.id, studio.loadCaptions, studio.setCaptionCustomization, studio.setCaptionStyle, studio.setVideoFilter, voiceover.loadTrack, musicTrack.loadTrack, soundEffectsTrack.loadTrack, sourceAudioTrack.loadTrack]);
 
   useEffect(() => {
     cleanAudioAbortRef.current?.abort();
@@ -652,7 +696,9 @@ function App() {
     const savedTransitions = selectedRecording?.edits?.transitions;
     if (savedTransitions?.length) setTransitions(savedTransitions);
     if (savedSegments?.length) {
-      setSegments(savedSegments);
+      setSegments(detachedWholeVideo(selectedRecording?.edits)
+        ? savedSegments.map((segment) => ({ ...segment, audioDetached: true }))
+        : savedSegments);
     } else if (knownDuration > 0) {
       setSegments([{ id: createId(), start: 0, end: knownDuration }]);
     }
@@ -707,6 +753,7 @@ function App() {
         clips: voiceover.track.clips,
       } : null,
       audioTracks: [
+        ...(extractedAudio ? [{ id: extractedAudio.id, blob: extractedAudio.blob, name: extractedAudio.name, sourceDuration: extractedAudio.sourceDuration, volume: extractedAudio.volume, muted: extractedAudio.muted ?? false, clips: extractedAudio.clips, kind: "source" as const }] : []),
         ...(musicTrack.track ? [{ id: musicTrack.track.id, blob: musicTrack.track.blob, name: musicTrack.track.name, sourceDuration: musicTrack.track.sourceDuration, volume: musicTrack.track.volume, muted: musicTrack.track.muted ?? false, clips: musicTrack.track.clips, kind: "music" as const }] : []),
         ...(soundEffectsTrack.track ? [{ id: soundEffectsTrack.track.id, blob: soundEffectsTrack.track.blob, name: soundEffectsTrack.track.name, sourceDuration: soundEffectsTrack.track.sourceDuration, volume: soundEffectsTrack.track.volume, muted: soundEffectsTrack.track.muted ?? false, clips: soundEffectsTrack.track.clips, kind: "effects" as const }] : []),
       ],
@@ -722,6 +769,7 @@ function App() {
       originalVolume,
       videoDisabled,
       clipAudioMuted,
+      hiddenTracks,
       sourceLanguage: studio.sourceLanguage,
       translationEnabled,
       bilingualCaptions,
@@ -753,8 +801,8 @@ function App() {
     videoEffects,
     videoTransform,
     colorGrade,
-    voiceover.track, cleanedAudioBlob, originalVolume, videoDisabled, clipAudioMuted, translationEnabled, bilingualCaptions, targetLanguage,
-    musicTrack.track, soundEffectsTrack.track, audioDucking, masterVolume,
+    voiceover.track, cleanedAudioBlob, originalVolume, videoDisabled, clipAudioMuted, hiddenTracks, translationEnabled, bilingualCaptions, targetLanguage,
+    musicTrack.track, soundEffectsTrack.track, extractedAudio, audioDucking, masterVolume,
     studio.persistRecordingEdits,
   ]);
 
@@ -848,8 +896,8 @@ function App() {
         if (audio.paused) {
           void audio.play().catch((error: unknown) => {
             studio.setMediaError(error instanceof Error
-              ? `Could not play ${track.kind === "music" ? "background music" : "sound effects"}: ${error.message}`
-              : `Could not play ${track.kind === "music" ? "background music" : "sound effects"}.`);
+              ? `Could not play ${AUDIO_TRACK_NAMES[track.kind].track.toLowerCase()}: ${error.message}`
+              : `Could not play ${AUDIO_TRACK_NAMES[track.kind].track.toLowerCase()}.`);
           });
         }
       } else {
@@ -1124,12 +1172,14 @@ function App() {
     setCleanedAudioBlob(null);
     setVideoDisabled(false);
     setClipAudioMuted(false);
+    setHiddenTracks({});
     setVideoEffects([]);
     voiceover.deleteTrack();
+    sourceAudioTrack.deleteTrack();
     setProjectTitle(file.name.replace(/\.[^.]+$/, "") || "Untitled video");
     studio.setMediaError("");
     notify("Video added. Your file stays on this device.");
-  }, [mediaUrl, notify, studio, voiceover.deleteTrack]);
+  }, [mediaUrl, notify, sourceAudioTrack.deleteTrack, studio, voiceover.deleteTrack]);
 
   const handleUnsupportedVideo = useCallback((sourceUrl: string) => {
     if (sourceUrl !== activeMediaUrl) return false;
@@ -1239,7 +1289,7 @@ function App() {
     if (
       !selectedRecording
       || studio.captureState !== "idle"
-      || voiceover.isRecording
+      || voiceRecording
       || studio.isTranscribing
       || editedExportProgress !== null
       || extractingAudio
@@ -1278,7 +1328,7 @@ function App() {
     notify("Studio cleared. Your saved recording and captions are still in My Videos.");
   }, [
     cancelPendingTranslations, editedExportProgress, extractingAudio, isCleaningAudio, notify, resetHistory,
-    selectedRecording?.id, stopAiVoicePreview, studio, voiceSeparationInProgress, voiceover.isRecording, voiceover.loadTrack,
+    selectedRecording?.id, stopAiVoicePreview, studio, voiceSeparationInProgress, voiceRecording, voiceover.loadTrack,
   ]);
 
   const handlePreviewPlaybackChange = useCallback((isPlaying: boolean) => {
@@ -1454,12 +1504,13 @@ function App() {
       notify("Load a video before exporting an edited version.");
       return;
     }
-    if (studio.captureState !== "idle" || voiceover.isRecording) {
+    if (studio.captureState !== "idle" || voiceRecording) {
       notify("Stop video and voiceover recording before exporting.");
       return;
     }
     const exportSegments = segments.length > 0 ? segments : [{ id: "full", start: 0, end: mediaDurationSeconds }];
-    const captionsInRange = studio.captions.filter((item) => item.text.trim() && exportSegments.some((segment) => (
+    const exportCaptions = hiddenTracks.captions ? [] : studio.captions;
+    const captionsInRange = exportCaptions.filter((item) => item.text.trim() && exportSegments.some((segment) => (
       item.end > segment.start && item.start < segment.end
     )));
     if (translationEnabled && captionsInRange.some((item) => (
@@ -1480,12 +1531,12 @@ function App() {
       const blob = await renderEditedVideo({
         sourceUrl: activeMediaUrl,
         segments: exportSegments,
-        transitions,
+        transitions: shownTransitions,
         originalVolume: clipAudioMuted ? 0 : originalVolume,
         videoDisabled,
         keepSourceShape: previewOrientation === "landscape",
-        captions: studio.captions,
-        overlays: visualOverlays,
+        captions: exportCaptions,
+        overlays: hiddenTracks.overlays ? [] : visualOverlays,
         translationEnabled,
         bilingualCaptions,
         targetLanguage,
@@ -1512,8 +1563,8 @@ function App() {
     }
   }, [
     activeMediaUrl, mediaDurationSeconds, studio.captureState, studio.captions, studio.captionStyle, studio.captionCustomization,
-    studio.videoFilter, studio.recordingFormat, studio.setMediaError, voiceover.isRecording,
-    voiceover.track, notify, segments, transitions, originalVolume, videoDisabled, clipAudioMuted, projectTitle,
+    studio.videoFilter, studio.recordingFormat, studio.setMediaError, voiceRecording,
+    voiceover.track, notify, segments, shownTransitions, hiddenTracks, originalVolume, videoDisabled, clipAudioMuted, projectTitle,
     additionalAudioTracks, audioDucking, masterVolume,
     translationEnabled, bilingualCaptions, translationLoading, liveTranslationLoading, videoEffects,
     videoTransform,
@@ -1763,12 +1814,30 @@ function App() {
     ));
     if (voiceover.track) voiceover.setClips(shiftClips(voiceover.track.clips));
     if (soundEffectsTrack.track) soundEffectsTrack.setClips(shiftClips(soundEffectsTrack.track.clips));
+    if (sourceAudioTrack.track) {
+      const { clips, sourceDuration } = sourceAudioTrack.track;
+      // Extracted audio that wasn't edited stays under its picture.
+      sourceAudioTrack.setClips(followPicture(clips, before, after, sourceDuration) ?? shiftClips(clips));
+    }
     setSegments(after);
     // A transition only makes sense between two clips that are still next to each other.
     setTransitions((current) => current.filter((item) => after.some((segment, index) => (
       segment.id === item.fromSegmentId && after[index + 1]?.id === item.toSegmentId
     ))));
-  }, [soundEffectsTrack.setClips, soundEffectsTrack.track, studio.captions, studio.updateCaptionTiming, voiceover.setClips, voiceover.track]);
+  }, [soundEffectsTrack.setClips, soundEffectsTrack.track, sourceAudioTrack.setClips, sourceAudioTrack.track, studio.captions, studio.updateCaptionTiming, voiceover.setClips, voiceover.track]);
+
+  /** Trims, splits and deletes that leave the other clips where they are. */
+  const changeSegments = useCallback((after: VideoSegment[]) => {
+    const before = segmentsRef.current;
+    if (sourceAudioTrack.track) {
+      const { clips, sourceDuration } = sourceAudioTrack.track;
+      // Starting over with one fresh clip also gives the video its own sound back.
+      const startedOver = !after.some((segment) => before.some((item) => item.id === segment.id));
+      const next = startedOver && after.length > 0 ? [] : followPicture(clips, before, after, sourceDuration);
+      if (next) sourceAudioTrack.setClips(next);
+    }
+    setSegments(after);
+  }, [sourceAudioTrack.setClips, sourceAudioTrack.track]);
   const applyLayoutRef = useRef(applyLayout);
   applyLayoutRef.current = applyLayout;
 
@@ -1958,23 +2027,20 @@ function App() {
     setFocusCaptionId(null);
   }, []);
 
-  const startVoiceoverRecording = useCallback(() => {
-    void voiceover.startRecording(timelineTime);
-  }, [timelineTime, voiceover.startRecording]);
-
-  const voiceCapture = useVoiceCapture(studio.sourceLanguage);
   // The microphone and timeline belong to one job at a time.
-  const voiceCaptureDisabled = studio.captureState !== "idle" || voiceover.isRecording || editedExportProgress !== null
+  const voiceCaptureDisabled = studio.captureState !== "idle" || editedExportProgress !== null
     || extractingAudio || videoTranscriptionStage !== null;
   useEffect(() => {
-    if (studio.captureState !== "idle" || voiceover.isRecording) voiceCapture.stop();
-  }, [studio.captureState, voiceCapture.stop, voiceover.isRecording]);
+    if (studio.captureState !== "idle") voiceCapture.stop();
+  }, [studio.captureState, voiceCapture.stop]);
+  // A position remembered on one video means nothing on another.
+  useEffect(() => voiceCapture.clearStart(), [activeMediaUrl, voiceCapture.clearStart]);
 
-  /** Puts the recorded voice, its transcript, or both on the timeline at the playhead. */
+  /** Puts the recorded voice, its transcript, or both on the timeline where recording began, or at the playhead. */
   const placeVoiceCapture = useCallback(async (use: VoiceUse) => {
     const { take, captions } = voiceCapture;
     if (!take || voiceCaptureDisabled) return;
-    const at = timelineTime;
+    const at = take.start ?? timelineTime;
     const added = use === "voiceover" ? [] : captions.map((item) => ({ ...item, start: item.start + at, end: item.end + at }));
     const first = Math.min(...added.map((item) => item.start));
     const last = Math.max(...added.map((item) => item.end));
@@ -2009,42 +2075,120 @@ function App() {
     }
   }, [voiceCapture]);
 
-  const uploadVoiceover = useCallback((file: File) => {
-    void voiceover.uploadAudio(file, timelineTime);
-  }, [timelineTime, voiceover.uploadAudio]);
+  const uploadVoiceover = useCallback(async (file: File) => {
+    if (voiceover.track && !await confirmWithToast("Replace the current voiceover?", "Replace")) return;
+    await voiceover.uploadAudio(file, timelineTime);
+  }, [confirmWithToast, timelineTime, voiceover.track, voiceover.uploadAudio]);
 
-  const extractSourceAudio = useCallback(async () => {
-    if (!activeMediaUrl) {
-      voiceover.setError("Load a video before extracting its audio.");
-      return;
-    }
+  // The selected clip, or every clip when none is selected.
+  const selectedVideoClip = selection?.kind === "video" ? segments.find((segment) => segment.id === selection.id) : undefined;
+  const extractTargets = (selectedVideoClip ? [selectedVideoClip] : segments).filter((segment) => !segment.audioDetached);
+  const extractLabel = selectedVideoClip && segments.length > 1
+    ? `Extract clip ${segments.indexOf(selectedVideoClip) + 1} audio`
+    : "Extract video audio";
+  const canExtractAudio = Boolean(activeMediaUrl) && mediaDurationSeconds > 0 && studio.captureState === "idle" && !isCleaningAudio
+    && !voiceRecording && !extractingAudio && !mergingAudio && editedExportProgress === null && clipImportProgress === null && extractTargets.length > 0;
 
+  /** Moves the sound of the chosen clips onto its own timeline track and leaves those clips silent. */
+  const extractSourceAudio = async () => {
+    if (!activeMediaUrl || !canExtractAudio) return;
+    const sourceUrl = activeMediaUrl;
+    const recordingId = selectedRecording?.id ?? null;
+    const targetIds = new Set(extractTargets.map((segment) => segment.id));
+    const isCurrent = () => activeMediaUrlRef.current === sourceUrl && selectedRecordingIdRef.current === recordingId;
     setExtractingAudio(true);
-    voiceover.setError("");
+    studio.setMediaError("");
     try {
-      const blob = await extractAudioFromVideo(activeMediaUrl);
-      const extension = blob.type.includes("mp4") ? "m4a" : "webm";
-      const baseName = mediaName.replace(/\.[^.]+$/, "") || "video";
-      const file = new File([blob], `${baseName}-audio.${extension}`, { type: blob.type });
-      const added = await voiceover.uploadAudio(file, 0, mediaDurationSeconds);
-      if (added && isArranged(segmentsRef.current)) {
-        voiceover.setClips(segmentsRef.current.map((segment) => ({
-          id: createId(), start: segment.start, offset: sourceStart(segment),
-          duration: (segment.end - segment.start) * Math.min(1, clipSpeed(segment)),
-        })));
+      const existing = extractedAudio;
+      // Sound extracted earlier is reused, unless a clip was added to the project since then.
+      if (!existing || existing.sourceDuration < mediaDurationSeconds - 0.05) {
+        // Cleaned audio is what the clip currently plays, so that is what moves to the track.
+        const sound = cleanedAudioBlob ?? await extractVideoSound(sourceUrl);
+        if (existing) {
+          const blob = await continueAudio(existing.blob, sound, existing.sourceDuration, mediaDurationSeconds);
+          if (!isCurrent()) return;
+          sourceAudioTrack.loadTrack({ ...existing, blob, sourceDuration: mediaDurationSeconds });
+        } else {
+          if (!isCurrent()) return;
+          const extension = sound.type.includes("mp4") ? "m4a" : "webm";
+          const name = `${mediaName.replace(/\.[^.]+$/, "") || "video"}-audio.${extension}`;
+          // Keeping the same id lets undo and redo still find the track after a merge.
+          sourceAudioTrack.loadTrack({
+            id: sourceAudioTrack.track?.id ?? createId(), blob: sound, name, sourceDuration: mediaDurationSeconds,
+            volume: originalVolume, muted: false, clips: [],
+          });
+        }
       }
-      if (added) notify(segmentsRef.current.some((segment) => clipSpeed(segment) !== 1)
-        ? "Video audio extracted. It plays at normal speed, so it won't match clips whose speed you changed."
-        : "Video audio extracted to an editable timeline track.");
+      const added = detachedAudioClips(
+        segmentsRef.current.filter((segment) => targetIds.has(segment.id)).map((segment) => ({ ...segment, audioDetached: true })),
+        mediaDurationSeconds,
+      );
+      checkpoint();
+      sourceAudioTrack.setClips([...(existing?.clips ?? []), ...added]);
+      setSegments((current) => current.map((segment) => (targetIds.has(segment.id) ? { ...segment, audioDetached: true } : segment)));
+      const sped = segmentsRef.current.some((segment) => targetIds.has(segment.id) && clipSpeed(segment) !== 1);
+      notify(sped
+        ? "Audio extracted to its own track. It plays at normal speed, so it won't match clips whose speed you changed."
+        : `Audio extracted to the track under the video. ${targetIds.size === 1 ? "That clip is" : "Those clips are"} now silent.`);
     } catch (error) {
-      voiceover.setError(error instanceof Error ? error.message : "Could not extract audio from the video.");
+      studio.setMediaError(error instanceof Error ? error.message : "Could not extract audio from the video.");
     } finally {
       setExtractingAudio(false);
     }
-  }, [activeMediaUrl, mediaDurationSeconds, mediaName, notify, voiceover.setClips, voiceover.setError, voiceover.uploadAudio]);
+  };
+
+  const downloadExtractedAudio = async () => {
+    if (!extractedAudio?.clips.length) {
+      notify("The extracted audio was deleted, so there is nothing to download.");
+      return;
+    }
+    try {
+      const blob = await renderAudioClips(extractedAudio.blob, extractedAudio.clips);
+      downloadFile(blob, `${extractedAudio.name.replace(/\.[^.]+$/, "")}.m4a`);
+    } catch (error) {
+      studio.setMediaError(error instanceof Error ? `Could not save the audio: ${error.message}` : "Could not save the audio.");
+    }
+  };
+
+  /** Gives the extracted audio, with any edits made to it, back to the video clips. */
+  const mergeSourceAudio = async () => {
+    const track = extractedAudio;
+    if (!track || !activeMediaUrl || mergingAudio || extractingAudio) return;
+    const sourceUrl = activeMediaUrl;
+    const recordingId = selectedRecording?.id ?? null;
+    const layout = segmentsRef.current;
+    const allDetached = layout.every((segment) => segment.audioDetached);
+    // With every clip merged the track's volume becomes the source volume; otherwise it is mixed into the sound.
+    const gain = allDetached || originalVolume <= 0 ? 1 : track.volume / originalVolume;
+    const edited = !isDetachedAudioInPlace(track.clips, layout, track.sourceDuration);
+    const canKeepEdits = track.clips.length > 0 && layout.every((segment) => clipSpeed(segment) === 1);
+    if (edited && track.clips.length > 0) {
+      const warning = !canKeepEdits ? "Some clips play at another speed, so merging will restore the original sound and drop your changes to the extracted audio."
+        : hasLooseAudio(track.clips, layout) ? "Extracted audio with no video clip above it will be removed." : "";
+      if (warning && !await confirmWithToast(warning, "Merge")) return;
+    }
+    setMergingAudio(true);
+    try {
+      if (canKeepEdits && (edited || Math.abs(gain - 1) > 0.01)) {
+        const base = cleanedAudioBlob ?? await extractVideoSound(sourceUrl);
+        const merged = await renderMergedAudio(base, track.blob, track.clips, layout, mediaDurationSeconds, gain);
+        if (activeMediaUrlRef.current !== sourceUrl || selectedRecordingIdRef.current !== recordingId) return;
+        setCleanedAudioBlob(merged);
+      }
+      checkpoint();
+      if (allDetached) setOriginalVolume(track.volume);
+      setSegments((current) => current.map((segment) => ({ ...segment, audioDetached: undefined })));
+      sourceAudioTrack.setClips([]);
+      notify(edited && canKeepEdits ? "Audio merged back into the video with your changes." : "Audio merged back into the video.");
+    } catch (error) {
+      studio.setMediaError(error instanceof Error ? `Could not merge the audio: ${error.message}` : "Could not merge the audio.");
+    } finally {
+      setMergingAudio(false);
+    }
+  };
 
   const transcribeLoadedVideo = useCallback(async () => {
-    if (!activeMediaUrl || studio.captureState !== "idle" || studio.isTranscribing || voiceover.isRecording
+    if (!activeMediaUrl || studio.captureState !== "idle" || studio.isTranscribing || voiceRecording
       || editedExportProgress !== null || extractingAudio || videoTranscriptionStage) return;
     if (studio.captions.length > 0 && !await confirmWithToast("Replace the current captions with a new transcript of this video?", "Replace")) return;
     const sourceUrl = activeMediaUrl;
@@ -2073,7 +2217,7 @@ function App() {
     }
   }, [
     activeMediaUrl, checkpoint, confirmWithToast, notify, studio.captureState, studio.captions.length, studio.isTranscribing,
-    selectedRecording?.id, studio.loadCaptions, studio.setMediaError, studio.sourceLanguage, voiceover.isRecording,
+    selectedRecording?.id, studio.loadCaptions, studio.setMediaError, studio.sourceLanguage, voiceRecording,
     editedExportProgress, extractingAudio, videoTranscriptionStage,
   ]);
 
@@ -2147,12 +2291,17 @@ function App() {
     if (!attached) throw new Error("Could not attach the generated audio to the voiceover timeline.");
     if (accompaniment) {
       setCleanedAudioBlob(accompaniment);
+      if (sourceAudioTrack.track) {
+        // The extracted audio still has the original voice, so the separated sound takes its place.
+        sourceAudioTrack.setClips([]);
+        setSegments((current) => current.map((segment) => ({ ...segment, audioDetached: undefined })));
+      }
       setCleanAudioError("");
     }
     notify(preserveBackground
       ? "AI voiceover attached. Original vocals were separated while music and system audio were kept."
       : "AI voiceover attached. The original audio track remains unchanged.");
-  }, [activeMediaUrl, notify, selectedRecordingId, voiceover.uploadAudio]);
+  }, [activeMediaUrl, notify, selectedRecordingId, sourceAudioTrack.setClips, sourceAudioTrack.track, voiceover.uploadAudio]);
 
   useEffect(() => {
     if (!automaticDubRequest
@@ -2239,10 +2388,10 @@ function App() {
     }
     // When the video was trimmed or cut, subtitle times follow the edited output.
     const outputSegments = activeMediaUrl && mediaDurationSeconds > 0 ? segments : [];
-    downloadFile(new Blob([captionsToSrt(studio.captions, outputSegments, transitions, outputSegments.length ? videoTransform.speed : 1)], { type: "text/srt;charset=utf-8" }), "speakytrans-captions.srt");
+    downloadFile(new Blob([captionsToSrt(studio.captions, outputSegments, shownTransitions, outputSegments.length ? videoTransform.speed : 1)], { type: "text/srt;charset=utf-8" }), "speakytrans-captions.srt");
     setIsExportMenuOpen(false);
     notify("SRT subtitles downloaded.");
-  }, [activeMediaUrl, mediaDurationSeconds, notify, segments, transitions, studio.captions, videoTransform.speed]);
+  }, [activeMediaUrl, mediaDurationSeconds, notify, segments, shownTransitions, studio.captions, videoTransform.speed]);
 
   const exportRecording = useCallback((recording: RecordedVideo) => {
     const extension = recording.blob.type.toLowerCase().includes("mp4") ? "mp4" : "webm";
@@ -2387,7 +2536,7 @@ function App() {
   const canDeleteRecording = Boolean(selectedRecording) && studio.captureState === "idle";
   const canClearStudio = Boolean(selectedRecording)
     && studio.captureState === "idle"
-    && !voiceover.isRecording
+    && !voiceRecording
     && !studio.isTranscribing
     && editedExportProgress === null
     && !extractingAudio
@@ -2396,6 +2545,19 @@ function App() {
   const effectsUnavailableReason = studio.captureState !== "idle"
     ? "Stop recording"
     : !activeMediaUrl ? "Load a video" : null;
+  const handleToolAction = (action: ToolAction) => {
+    if (action === "my-videos") navigateToView("My videos");
+    else if (action === "templates") navigateToView("Templates");
+    else if (action === "export") navigateToView("Export");
+    else if (action === "help") navigateToView("Help");
+    else if (action === "transitions") setTransitionPickerRequest((current) => current + 1);
+    else {
+      const recorder = document.getElementById("tool-recorder");
+      recorder?.scrollIntoView({ block: "center" });
+      recorder?.classList.add("tool-found");
+      window.setTimeout(() => recorder?.classList.remove("tool-found"), 1600);
+    }
+  };
   const changeVideoEffects = (next: VideoEffectId[]) => {
     if (next.length === videoEffects.length && next.every((effect) => videoEffects.includes(effect))) return;
     checkpoint();
@@ -2459,7 +2621,7 @@ function App() {
                       <div className="export-menu-title">Download your work</div>
                       <button type="button" role="menuitem" onClick={exportVideo} disabled={(!selectedRecording && !mediaFile) || studio.captureState !== "idle"}><Video size={15} /><span><strong>Original video</strong><small>{selectedRecording ? "Download the original recording" : mediaFile ? mediaName : "Load or record a video first"}</small></span><Download size={14} /></button>
                       {selectedRecording && <button type="button" role="menuitem" disabled={sharingRecordingId !== null} onClick={() => void shareRecording(selectedRecording)}><Share2 size={15} /><span><strong>{sharingRecordingId === selectedRecording.id ? `Uploading · ${shareUploadProgress}%` : "Share recording"}</strong><small>Upload once, then choose a social app</small></span></button>}
-                      <button type="button" role="menuitem" onClick={() => void exportEditedVideo()} disabled={!activeMediaUrl || mediaDurationSeconds <= 0 || studio.captureState !== "idle" || voiceover.isRecording || editedExportProgress !== null}>
+                      <button type="button" role="menuitem" onClick={() => void exportEditedVideo()} disabled={!activeMediaUrl || mediaDurationSeconds <= 0 || studio.captureState !== "idle" || voiceRecording || editedExportProgress !== null}>
                         <Sparkles size={15} />
                         <span><strong>{editedExportProgress === null ? "Export edited video" : `Rendering video · ${Math.round(editedExportProgress)}%`}</strong><small>Trim · corrected captions · voiceover · {studio.recordingFormat.toUpperCase()}</small></span>
                         <Download size={14} />
@@ -2474,7 +2636,7 @@ function App() {
                       <p>Shared video links are public to anyone who has them.</p>
                     </div>
                   )}
-                  <button type="button" className="account-button" onClick={() => void signOut()} disabled={signingOut || studio.captureState !== "idle" || voiceover.isRecording} aria-label={signingOut ? "Signing out" : "Sign out"} title={studio.captureState !== "idle" || voiceover.isRecording ? "Stop active recordings before signing out" : `Sign out ${authUser.email ?? ""}`}>
+                  <button type="button" className="account-button" onClick={() => void signOut()} disabled={signingOut || studio.captureState !== "idle" || voiceRecording} aria-label={signingOut ? "Signing out" : "Sign out"} title={studio.captureState !== "idle" || voiceRecording ? "Stop active recordings before signing out" : `Sign out ${authUser.email ?? ""}`}>
                     <LogOut size={14} /><span>{signingOut ? "Signing out…" : "Sign out"}</span>
                   </button>
                 </div>
@@ -2573,8 +2735,8 @@ function App() {
                 colorGrade={colorGrade}
                 videoTransform={videoTransform}
                 segments={segments}
-                transitions={transitions}
-                overlays={visualOverlays}
+                transitions={shownTransitions}
+                overlays={hiddenTracks.overlays && studio.captureState === "idle" ? NO_OVERLAYS : visualOverlays}
                 overlayAssetUrls={overlayAssetUrls}
                 selectedOverlayId={selection?.kind === "overlay" ? selection.id : null}
                 onOverlayPositionChange={(id, positionX, positionY) => updateOverlay(id, { positionX, positionY })}
@@ -2590,7 +2752,6 @@ function App() {
                 onOverlayDelete={deleteOverlay}
                 onOverlayUpdate={updateOverlay}
                 overlayVolume={aiVoicePreviewPlaying ? 0 : masterVolume}
-                effectsUnavailableReason={effectsUnavailableReason}
                 volume={clipAudioMuted || aiVoicePreviewPlaying ? 0 : originalVolume * masterVolume}
                 videoDisabled={videoDisabled}
                 audioMuted={clipAudioMuted || aiVoicePreviewPlaying}
@@ -2603,17 +2764,18 @@ function App() {
                 cameraCorner={studio.cameraCorner}
                 cameraPosition={studio.cameraPosition}
                 onCameraPositionChange={studio.setCameraPosition}
-                showCaptionOverlay={showCaptionOverlay}
+                showCaptionOverlay={showCaptionOverlay && !(hiddenTracks.captions && studio.captureState === "idle")}
                 onTimeChange={handlePreviewTimeChange}
                 onDurationChange={handlePreviewDurationChange}
                 onPlaybackChange={handlePreviewPlaybackChange}
                 onTogglePlayback={() => void toggleTimelinePlayback()}
                 onUpload={handleUpload}
-                onVideoEffectsChange={changeVideoEffects}
+                onOpenEffects={() => setEffectsRequest((current) => current + 1)}
                 onError={studio.setMediaError}
                 onUnsupportedMedia={handleUnsupportedVideo}
               />
-              <div className="capture-controls">
+              <div className="capture-controls" id="tool-recorder" role="group" aria-labelledby="recorder-title">
+                <h2 className="recorder-title" id="recorder-title">Recorder</h2>
                 <div className="capture-info">
                   <span className={`capture-dot${studio.captureState === "recording" ? " recording" : ""}`} />
                   <span>{studio.captureState === "paused"
@@ -2677,7 +2839,7 @@ function App() {
                   )}
                 </div>
                 <label className="recording-format-control" htmlFor="recording-format">
-                  <span>Next recording</span>
+                  <span>Format</span>
                   <select
                     id="recording-format"
                     aria-label="Recording video format"
@@ -2816,13 +2978,33 @@ function App() {
                 onAddCaption={addManualCaption}
                 onSeek={seekTimeline}
                 onTogglePlayback={() => void toggleTimelinePlayback()}
-                onSegmentsChange={setSegments}
+                onSegmentsChange={changeSegments}
                 onTransitionsChange={setTransitions}
                 onVoiceClipsChange={voiceover.setClips}
                 onAudioClipsChange={(trackId, clips) => {
                   if (musicTrack.track?.id === trackId) musicTrack.setClips(clips);
                   if (soundEffectsTrack.track?.id === trackId) soundEffectsTrack.setClips(clips);
+                  if (sourceAudioTrack.track?.id === trackId) sourceAudioTrack.setClips(clips);
                 }}
+                clipsSilent={clipAudioMuted}
+                pictureOff={videoDisabled}
+                hiddenTracks={hiddenTracks}
+                onPictureToggle={() => setVideoDisabled((disabled) => !disabled)}
+                onClipSoundToggle={() => setClipAudioMuted((muted) => !muted)}
+                onHiddenTrackToggle={(track) => setHiddenTracks((current) => ({ ...current, [track]: !current[track] }))}
+                onVoiceToggle={() => voiceover.setMuted(!voiceover.track?.muted)}
+                onAudioTrackToggle={(trackId) => {
+                  [musicTrack, soundEffectsTrack, sourceAudioTrack].forEach((item) => {
+                    if (item.track?.id === trackId) item.setMuted(!item.track.muted);
+                  });
+                }}
+                mergingAudio={mergingAudio}
+                canExtractAudio={canExtractAudio}
+                extractingAudio={extractingAudio}
+                extractLabel={extractLabel}
+                onExtractAudio={() => void extractSourceAudio()}
+                onDownloadExtractedAudio={() => void downloadExtractedAudio()}
+                onMergeExtractedAudio={() => void mergeSourceAudio()}
                 onVoiceVolumeChange={voiceover.setVolume}
                 onCaptionChange={changeCaptionText}
                 onCaptionTimingChange={studio.updateCaptionTiming}
@@ -2833,18 +3015,28 @@ function App() {
                 onClipLayoutChange={changeClipLayout}
                 onAddVideoClips={(files, time) => void addVideoClips(files, time)}
                 addingClip={clipImportProgress !== null}
+                transitionPickerRequest={transitionPickerRequest}
                 onAssetDrop={handleTimelineAssetDrop}
                 onOverlayTimingChange={(id, start, end) => updateOverlay(id, { start, end })}
                 onOverlayDelete={deleteOverlay}
               />
             </div>
             <EditorPanel
+              videoEffects={videoEffects}
+              effectsUnavailableReason={effectsUnavailableReason}
+              onVideoEffectsChange={changeVideoEffects}
+              effectsRequest={effectsRequest}
+              canImportMedia={studio.captureState === "idle" && clipImportProgress === null}
+              onUploadVideo={handleUpload}
+              onAddClips={(files) => void addVideoClips(files, Number.MAX_SAFE_INTEGER)}
+              outputFormat={studio.recordingFormat}
+              onToolAction={handleToolAction}
               captions={studio.captions}
               canTranscribeVideo={Boolean(activeMediaUrl)
                 && mediaDurationSeconds > 0
                 && studio.captureState === "idle"
                 && !studio.isTranscribing
-                && !voiceover.isRecording
+                && !voiceRecording
                 && editedExportProgress === null
                 && !extractingAudio
                 && videoTranscriptionStage === null}
@@ -2902,6 +3094,12 @@ function App() {
               voiceoverTrack={voiceover.track}
               musicTrack={musicTrack.track}
               soundEffectsTrack={soundEffectsTrack.track}
+              extractedAudioTrack={extractedAudio}
+              mergingAudio={mergingAudio}
+              onExtractedAudioVolumeChange={sourceAudioTrack.setVolume}
+              onExtractedAudioMuteToggle={() => sourceAudioTrack.setMuted(!sourceAudioTrack.track?.muted)}
+              onDownloadExtractedAudio={() => void downloadExtractedAudio()}
+              onMergeExtractedAudio={() => void mergeSourceAudio()}
               onMusicUpload={(file) => { void musicTrack.uploadAudio(file, timelineTime); }}
               onSoundEffectsUpload={(file) => { void soundEffectsTrack.uploadAudio(file, timelineTime); }}
               onGenerateSoundEffect={(preset, duration) => { void generateSoundEffectAtPlayhead(preset, duration); }}
@@ -2911,22 +3109,23 @@ function App() {
               onAudioDuckingChange={setAudioDucking}
               masterVolume={masterVolume}
               onMasterVolumeChange={setMasterVolume}
-              voiceoverRecording={voiceover.isRecording}
+              voiceRecording={voiceRecording}
               voiceoverError={voiceover.error}
               originalVolume={originalVolume}
               videoDisabled={videoDisabled}
               clipAudioMuted={clipAudioMuted}
               voiceoverMuted={Boolean(voiceover.track?.muted)}
-              canExtractAudio={Boolean(activeMediaUrl) && mediaDurationSeconds > 0 && studio.captureState === "idle"}
+              canExtractAudio={canExtractAudio}
+              extractLabel={extractLabel}
               extractingAudio={extractingAudio}
-              canCleanAudio={Boolean(activeMediaUrl) && Number.isFinite(mediaDurationSeconds) && mediaDurationSeconds > 0 && studio.captureState === "idle" && !voiceover.isRecording && editedExportProgress === null && !extractingAudio}
+              canCleanAudio={Boolean(activeMediaUrl) && Number.isFinite(mediaDurationSeconds) && mediaDurationSeconds > 0 && studio.captureState === "idle" && !voiceRecording && editedExportProgress === null && !extractingAudio && !extractedAudio}
               cleaningAudioProgress={cleanAudioProgress}
               isCleaningAudio={isCleaningAudio}
               cleanAudioError={cleanAudioError}
               hasCleanedAudio={Boolean(cleanedAudioBlob)}
               voiceGenerationEnabled={Boolean(activeMediaUrl)
                 && studio.captureState === "idle"
-                && !voiceover.isRecording
+                && !voiceRecording
                 && editedExportProgress === null}
               voiceSeparationInProgress={voiceSeparationInProgress}
               projectId={selectedRecordingId ?? projectTitle}
@@ -2986,9 +3185,7 @@ function App() {
               onCaptionStyleChange={studio.setCaptionStyle}
               onVideoFilterChange={studio.setVideoFilter}
               onVoiceTrackPlaybackToggle={() => void toggleTimelinePlayback(true)}
-              onVoiceoverRecord={startVoiceoverRecording}
-              onVoiceoverStop={voiceover.stopRecording}
-              onVoiceoverUpload={uploadVoiceover}
+              onVoiceoverUpload={(file) => void uploadVoiceover(file)}
               onVoiceoverDelete={voiceover.deleteTrack}
               onVoiceoverErrorDismiss={() => voiceover.setError("")}
               onAiVoiceoverGenerated={handleAiVoiceoverGenerated}

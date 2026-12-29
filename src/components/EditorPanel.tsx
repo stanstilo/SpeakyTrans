@@ -1,13 +1,17 @@
-import { Captions, Check, CircleStop, Download, FileAudio, Globe2, ImagePlus, Mic2, Pause, Play, PictureInPicture2, Sparkles, Trash2, Type, Upload, Volume2, VolumeX, WandSparkles, Crop, Gauge, Move3d } from "lucide-react";
+import { Captions, Check, ChevronRight, CircleHelp, Combine, Download, FileAudio, Film, Globe2, ImagePlus, Pause, Play, PictureInPicture2, Sparkles, Trash2, Type, Upload, Volume2, VolumeX, WandSparkles, Crop, Gauge, Move3d } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatTimecode, sortCaptions } from "../lib/timeline";
 import { getTranslationLanguageCode, LANGUAGES, TRANSLATION_LANGUAGES } from "../lib/languages";
 import { getCaptionFont } from "../lib/captionText";
 import { FontSelect } from "./FontSelect";
+import { EffectsLibrary } from "./EffectsLibrary";
+import { ToolDirectory } from "./ToolDirectory";
+import { VIDEO_EFFECT_CATEGORIES } from "../lib/videoEffects";
+import { EDITOR_TABS, type EditorTab, type ToolAction, type ToolTarget } from "../lib/toolCatalog";
 import { SCENES } from "../lib/cinematicLooks";
 import { OVERLAY_FONT_SIZE_MAX, OVERLAY_FONT_SIZE_MIN, OVERLAY_FONT_SIZE_STEP, OVERLAY_MEDIA_SIZE_MIN } from "../lib/visualOverlays";
 import { LookPreview } from "./LookPreview";
-import type { SceneId, ScenePlacement, Caption, CaptionCustomization, CaptionStyle, VideoColorGrade, VideoFilter, VideoMotionKeyframe, VideoTransform, VisualOverlay, VisualTextAnimation, VisualTextStyle, VoiceoverSelection, VoiceoverTrack } from "../types";
+import type { SceneId, ScenePlacement, Caption, CaptionCustomization, CaptionStyle, VideoColorGrade, VideoEffectId, VideoFilter, VideoMotionKeyframe, VideoTransform, VisualOverlay, VisualTextAnimation, VisualTextStyle, VoiceoverSelection, VoiceoverTrack } from "../types";
 import { BackgroundReplacement } from "./BackgroundReplacement";
 import { CaptionCustomizer } from "./CaptionCustomizer";
 import { ColorGradePanel } from "./ColorGradePanel";
@@ -68,6 +72,13 @@ type Props = {
   voiceoverTrack: VoiceoverTrack | null;
   musicTrack: VoiceoverTrack | null;
   soundEffectsTrack: VoiceoverTrack | null;
+  /** The video's own sound after it was extracted to its own track. */
+  extractedAudioTrack: VoiceoverTrack | null;
+  mergingAudio: boolean;
+  onExtractedAudioVolumeChange: (volume: number) => void;
+  onExtractedAudioMuteToggle: () => void;
+  onDownloadExtractedAudio: () => void;
+  onMergeExtractedAudio: () => void;
   onMusicUpload: (file: File) => void;
   onSoundEffectsUpload: (file: File) => void;
   onGenerateSoundEffect: (preset: SoundEffectPreset, duration: number) => void;
@@ -79,13 +90,14 @@ type Props = {
   onAudioDuckingChange: (enabled: boolean) => void;
   masterVolume: number;
   onMasterVolumeChange: (value: number) => void;
-  voiceoverRecording: boolean;
+  voiceRecording: boolean;
   voiceoverError: string;
   originalVolume: number;
   videoDisabled: boolean;
   clipAudioMuted: boolean;
   voiceoverMuted: boolean;
   canExtractAudio: boolean;
+  extractLabel: string;
   extractingAudio: boolean;
   canCleanAudio: boolean;
   cleaningAudioProgress: number | null;
@@ -115,8 +127,6 @@ type Props = {
   onCaptionCustomizationChange: (value: CaptionCustomization) => void;
   onVideoFilterChange: (value: VideoFilter) => void;
   onVoiceTrackPlaybackToggle: () => void;
-  onVoiceoverRecord: () => void;
-  onVoiceoverStop: () => void;
   onVoiceoverUpload: (file: File) => void;
   onVoiceoverDelete: () => void;
   onVoiceoverErrorDismiss: () => void;
@@ -136,6 +146,16 @@ type Props = {
   onDeleteOverlay: (id: string) => void;
   onOverlayEditStart: () => void;
   onAttachAiMedia: (file: File, task: AiMediaTask) => Promise<boolean>;
+  videoEffects: VideoEffectId[];
+  effectsUnavailableReason: string | null;
+  onVideoEffectsChange: (value: VideoEffectId[]) => void;
+  /** Goes up each time the preview's Effects button is pressed. */
+  effectsRequest: number;
+  canImportMedia: boolean;
+  onUploadVideo: (file: File) => void;
+  onAddClips: (files: File[]) => void;
+  outputFormat: string;
+  onToolAction: (action: ToolAction) => void;
 };
 
 const styleOptions: { id: CaptionStyle; name: string; className: string }[] = [
@@ -151,21 +171,21 @@ const filterOptions: { id: VideoFilter; name: string; className: string }[] = [
   { id: "cool", name: "Cool", className: "filter-chip-cool" },
 ];
 
-const EDITOR_TABS = [
-  { id: "captions", label: "Captions" },
-  { id: "overlays", label: "Overlays" },
-  { id: "motion", label: "Motion & crop" },
-  { id: "color", label: "Color" },
-  { id: "style", label: "Style & Effects" },
-  { id: "voice", label: "AI Voice" },
-  { id: "ai-media", label: "AI Media" },
-  { id: "ai-edit", label: "AI Edit" },
-  { id: "ai-insights", label: "AI Insights" },
-  { id: "settings", label: "Settings" },
-] as const;
+const BACKGROUND_CATEGORIES = ["AI & Background"] as const;
+const GALLERY_CATEGORIES = VIDEO_EFFECT_CATEGORIES.filter((category) => category !== "AI & Background");
 
-type EditorTab = (typeof EDITOR_TABS)[number]["id"];
-type CaptionSubtab = "live" | "library";
+type GroupedTab = "captions" | "effects" | "audio" | "overlays" | "media" | "ai";
+
+function GroupNav({ tab, value, onChange }: { tab: GroupedTab; value: string; onChange: (group: string) => void }) {
+  const { label, groups } = EDITOR_TABS.find((item) => item.id === tab)!;
+  return (
+    <div className="editor-subtabs" role="group" aria-label={`${label} groups`}>
+      {groups.map((group) => (
+        <button type="button" key={group.id} className={value === group.id ? "active" : ""} aria-pressed={value === group.id} onClick={() => onChange(group.id)}>{group.label}</button>
+      ))}
+    </div>
+  );
+}
 
 export function EditorPanel(props: Props) {
   const {
@@ -173,15 +193,16 @@ export function EditorPanel(props: Props) {
     voiceCapture, voiceCaptureDisabled, onVoiceCaptureUse, onVoiceCaptureDownload,
     overlays, overlayAssetUrls, durationSeconds, sourceLanguage, liveCaptionsEnabled, liveCaptionsSupported, targetLanguage, translationEnabled, bilingualCaptions, translationLoading, translationError,
     captionStyle, captionCustomization, videoFilter, voiceTrackPlaying, voiceTrackPlaybackEnabled, voicePreviewPlaying, canPreviewVoiceover, playhead, onPreviewVoiceover, onVoicePlaybackHandlerChange, onVoiceSelectionChange, onSourceLanguageChange, onTargetLanguageChange,
-    voiceoverTrack, voiceoverRecording, voiceoverError,
+    voiceoverTrack, voiceRecording, voiceoverError,
+    extractedAudioTrack, mergingAudio, onExtractedAudioVolumeChange, onExtractedAudioMuteToggle, onDownloadExtractedAudio, onMergeExtractedAudio,
     musicTrack, soundEffectsTrack, onMusicUpload, onSoundEffectsUpload, onGenerateSoundEffect,
     onMusicVolumeChange, onSoundEffectsVolumeChange, onMusicMuteToggle, onSoundEffectsMuteToggle,
     audioDucking, onAudioDuckingChange, masterVolume, onMasterVolumeChange,
     onTranslationToggle, onBilingualCaptionsToggle, onCaptionStyleChange, onCaptionCustomizationChange, onVideoFilterChange, onCaptionChange,
-    onCaptionDelete, onCaptionBulkDelete, onAddCaption, onVoiceoverRecord, onVoiceoverStop, onVoiceoverUpload,
+    onCaptionDelete, onCaptionBulkDelete, onAddCaption, onVoiceoverUpload,
     onVoiceoverDelete, onVoiceoverErrorDismiss, originalVolume, selectedCaptionId, activeCaptionId,
     onOriginalVolumeChange, onVideoDisableToggle, onClipAudioMuteToggle, onVoiceoverVolumeChange, onVoiceoverMuteToggle, onExtractAudio,
-    videoDisabled, clipAudioMuted, voiceoverMuted, canExtractAudio, extractingAudio, onSelectCaption,
+    videoDisabled, clipAudioMuted, voiceoverMuted, canExtractAudio, extractLabel, extractingAudio, onSelectCaption,
     canCleanAudio, cleaningAudioProgress, isCleaningAudio, cleanAudioError, hasCleanedAudio,
     onCleanAudio, onClearCleanedAudio,
     onLiveCaptionsToggle,
@@ -191,6 +212,7 @@ export function EditorPanel(props: Props) {
     colorGrade, videoRef, onColorGradeChange, onColorGradeEditStart,
     editorAgentContext, editorAgentDisabledReason, onApplyEditorAgentActions,
     transcriptText, onExportTranscript, onExportSubtitles,
+    videoEffects, effectsUnavailableReason, onVideoEffectsChange, effectsRequest, canImportMedia, onUploadVideo, onAddClips, outputFormat, onToolAction,
   } = props;
   const voiceoverFileRef = useRef<HTMLInputElement>(null);
   const musicFileRef = useRef<HTMLInputElement>(null);
@@ -203,7 +225,12 @@ export function EditorPanel(props: Props) {
   const selectAllCaptionRef = useRef<HTMLInputElement>(null);
   const [selectedCaptionIds, setSelectedCaptionIds] = useState<Set<number>>(() => new Set());
   const [activeTab, setActiveTab] = useState<EditorTab>("captions");
-  const [captionSubtab, setCaptionSubtab] = useState<CaptionSubtab>("live");
+  const [openGroups, setOpenGroups] = useState<Record<GroupedTab, string>>({
+    captions: "create", effects: "filters", audio: "record", overlays: "all", media: "library", ai: "edit",
+  });
+  const panelRef = useRef<HTMLElement>(null);
+  const videoFileRef = useRef<HTMLInputElement>(null);
+  const clipFileRef = useRef<HTMLInputElement>(null);
   const [overlayCaptionId, setOverlayCaptionId] = useState<number | null>(null);
   const [selectedWordIndexes, setSelectedWordIndexes] = useState<number[]>([]);
   const [overlayTextDraft, setOverlayTextDraft] = useState("");
@@ -250,9 +277,37 @@ export function EditorPanel(props: Props) {
     setOverlayTextDraft(overlayCaption?.text ?? "");
   }, [overlayCaption?.id]);
 
+  function openGroup(tab: GroupedTab, group: string) {
+    setOpenGroups((current) => (current[tab] === group ? current : { ...current, [tab]: group }));
+  }
+
+  /** Goes to a tool: another part of the app, or a tab and group here. */
+  function openTool(target: ToolTarget) {
+    if ("action" in target) {
+      onToolAction(target.action);
+      return;
+    }
+    setActiveTab(target.tab);
+    if (target.group) openGroup(target.tab as GroupedTab, target.group);
+    // Wait for the group to become visible before scrolling to it.
+    requestAnimationFrame(() => {
+      const element = target.anchor ? document.getElementById(target.anchor) : null;
+      (element ?? panelRef.current)?.scrollIntoView({ block: element ? "center" : "nearest" });
+      if (!element) return;
+      element.classList.add("tool-found");
+      window.setTimeout(() => element.classList.remove("tool-found"), 1600);
+    });
+  }
+
+  useEffect(() => {
+    if (effectsRequest > 0) openTool({ tab: "effects", group: "gallery" });
+  }, [effectsRequest]);
+
   // Selecting an overlay on the video or timeline opens its controls here.
   useEffect(() => {
-    if (selectedOverlayId) setActiveTab("overlays");
+    if (!selectedOverlayId) return;
+    setActiveTab("overlays");
+    openGroup("overlays", "all");
   }, [selectedOverlayId, overlaySelectRequest]);
 
   useEffect(() => {
@@ -261,11 +316,12 @@ export function EditorPanel(props: Props) {
     const list = overlayListRef.current;
     const item = list?.querySelector<HTMLElement>(`[data-overlay-id="${CSS.escape(selectedOverlayId)}"]`);
     if (list && item) list.scrollTop += item.getBoundingClientRect().top - list.getBoundingClientRect().top;
-  }, [activeTab, selectedOverlayId]);
+  }, [activeTab, openGroups.overlays, selectedOverlayId]);
 
   useEffect(() => {
     if (!overlayEditRequest || !selectedOverlayId) return;
     setActiveTab("overlays");
+    openGroup("overlays", "all");
     // Wait for the tab to become visible, because hidden fields cannot take focus.
     const frameId = requestAnimationFrame(() => {
       const input = overlayListRef.current?.querySelector<HTMLInputElement>(`[data-overlay-id="${CSS.escape(selectedOverlayId)}"] input[type="text"]`);
@@ -296,7 +352,7 @@ export function EditorPanel(props: Props) {
     if (selectAllCaptionRef.current) {
       selectAllCaptionRef.current.indeterminate = selectedIdsInList.length > 0 && !allCaptionsSelected;
     }
-  }, [allCaptionsSelected, captionSubtab, selectedIdsInList.length]);
+  }, [allCaptionsSelected, openGroups.captions, selectedIdsInList.length]);
 
   // Keep the selected (or currently playing) caption scrolled into view in the list.
   const highlightedId = selectedCaptionId ?? activeCaptionId;
@@ -310,7 +366,7 @@ export function EditorPanel(props: Props) {
     else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight) {
       list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
     }
-  }, [captionSubtab, highlightedId]);
+  }, [openGroups.captions, highlightedId]);
   const spokenTranslationCode = getTranslationLanguageCode(sourceLanguage);
   const availableTargetLanguages = TRANSLATION_LANGUAGES.filter((language) => language.code !== spokenTranslationCode);
 
@@ -354,10 +410,9 @@ export function EditorPanel(props: Props) {
   }
 
   /** Brings one of the overlay tools into view and puts the cursor in it. */
-  function showOverlayTool(id: string) {
-    const input = document.getElementById(id);
-    input?.closest("section")?.scrollIntoView({ block: "start", behavior: "smooth" });
-    input?.focus({ preventScroll: true });
+  function showOverlayTool(group: string, id: string) {
+    openGroup("overlays", group);
+    requestAnimationFrame(() => document.getElementById(id)?.focus());
   }
 
   function getOverlayTiming() {
@@ -377,7 +432,7 @@ export function EditorPanel(props: Props) {
   }
 
   return (
-    <aside className="editor-panel" aria-label="Video editing controls">
+    <aside ref={panelRef} className="editor-panel" aria-label="Video editing controls">
       <div className="panel-title-row">
         <div><span className="eyebrow">YOUR EDITOR</span><h2>Edit your video</h2></div>
       </div>
@@ -416,142 +471,14 @@ export function EditorPanel(props: Props) {
         ))}
       </div>
 
-      <div className="editor-tab-content" id="editor-panel-settings" role="tabpanel" aria-labelledby="editor-tab-settings" tabIndex={0} hidden={activeTab !== "settings"}>
-      <BackgroundReplacement value={colorGrade} onChange={onColorGradeChange} onEditStart={onColorGradeEditStart} />
-      <section className="editor-section voice-track-section">
-        <div className="section-heading"><span className="section-icon blue"><FileAudio size={15} /></span><div><h3>Track controls</h3><p>Record, add, or extract audio for your edit.</p></div></div>
-        <div className="voice-track-actions">
-          <button type="button" className={`voice-track-button${voiceoverRecording ? " recording" : ""}`} onClick={voiceoverRecording ? onVoiceoverStop : onVoiceoverRecord}>
-            {voiceoverRecording ? <CircleStop size={13} /> : <Mic2 size={13} />}
-            {voiceoverRecording ? "Stop take" : "Record at playhead"}
-          </button>
-          <button type="button" className="voice-track-button secondary" onClick={() => voiceoverFileRef.current?.click()} disabled={voiceoverRecording}>
-            <Upload size={13} /> Add audio
-          </button>
-          <button type="button" className="voice-track-button secondary" onClick={onExtractAudio} disabled={!canExtractAudio || extractingAudio || voiceoverRecording}>
-            <FileAudio size={13} /> {extractingAudio ? "Extracting audio…" : "Extract video audio"}
-          </button>
-          <input
-            ref={voiceoverFileRef}
-            className="visually-hidden"
-            type="file"
-            accept="audio/*"
-            aria-label="Choose voiceover audio file"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (file) onVoiceoverUpload(file);
-              event.target.value = "";
-            }}
-          />
-        </div>
-        {voiceoverTrack && (
-          <div className="voice-track-card">
-            <div className="voice-track-wave" aria-hidden="true"><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /></div>
-            <div className="voice-track-copy"><strong>{voiceoverTrack.name}</strong><small>{firstVoiceClip ? `Starts at ${formatTimecode(firstVoiceClip.start, 1)} · ${voiceClipTotal.toFixed(1)} sec · ${voiceoverTrack.clips.length} ${voiceoverTrack.clips.length === 1 ? "clip" : "clips"}` : "No clips on the timeline"}</small></div>
-            <button
-              type="button"
-              className="voice-track-play"
-              onClick={onVoiceTrackPlaybackToggle}
-              disabled={!voiceoverTrack.clips.length || !voiceTrackPlaybackEnabled}
-              aria-pressed={voiceTrackPlaying}
-              aria-label={voiceTrackPlaying ? "Pause voiceover track" : "Play voiceover track"}
-              title={voiceTrackPlaying ? "Pause voiceover track" : "Play voiceover track"}
-            >
-              {voiceTrackPlaying ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
-            </button>
-            <button type="button" className="voice-track-delete" onClick={onVoiceoverDelete} aria-label="Delete voiceover track"><Trash2 size={13} /></button>
-          </div>
-        )}
-        <div className="editor-settings-list">
-          <div className="editor-setting-row">
-            <div className="editor-setting-copy"><strong id="video-picture-title">Video picture</strong><small>Show or hide the video in your edit.</small></div>
-            <button type="button" className="setting-switch" role="switch" aria-labelledby="video-picture-title" aria-checked={!videoDisabled} onClick={onVideoDisableToggle} />
-          </div>
-          <div className="editor-setting-row">
-            <div className="editor-setting-copy"><strong id="source-audio-title">Source audio</strong><small>Audio recorded with the video clip.</small></div>
-            <button type="button" className="setting-switch" role="switch" aria-labelledby="source-audio-title" aria-checked={!clipAudioMuted} onClick={onClipAudioMuteToggle} />
-          </div>
-          <div className="editor-setting-row editor-setting-row-stacked">
-            <div className="editor-setting-copy"><strong id="source-volume-title">Source volume</strong><small>Adjust the original video audio level.</small></div>
-            <input type="range" min={0} max={1} step={0.01} value={originalVolume} onChange={(event) => onOriginalVolumeChange(Number(event.target.value))} aria-labelledby="source-volume-title" />
-          </div>
-          <div className="editor-setting-row">
-            <div className="editor-setting-copy"><strong id="voiceover-track-title">Voiceover track</strong><small>{voiceoverTrack ? "Control voiceover playback in your edit." : "Add or record a voiceover to enable this."}</small></div>
-            <button type="button" className="setting-switch" role="switch" aria-labelledby="voiceover-track-title" aria-checked={Boolean(voiceoverTrack) && !voiceoverMuted} onClick={onVoiceoverMuteToggle} disabled={!voiceoverTrack} />
-          </div>
-          {voiceoverTrack && (
-            <div className="editor-setting-row editor-setting-row-stacked">
-              <div className="editor-setting-copy"><strong id="voiceover-volume-title">Voiceover volume</strong><small>Adjust the voiceover level in your edit.</small></div>
-              <input type="range" min={0} max={1} step={0.01} value={voiceoverTrack.volume} onChange={(event) => onVoiceoverVolumeChange(Number(event.target.value))} aria-labelledby="voiceover-volume-title" />
-            </div>
-          )}
-        </div>
-        {voiceoverError && <p className="inline-error voice-track-error" role="alert">{voiceoverError}<button type="button" onClick={onVoiceoverErrorDismiss} aria-label="Dismiss voiceover error">×</button></p>}
-      </section>
-      <section className="editor-section audio-mixer-section">
-        <div className="section-heading"><span className="section-icon amber"><FileAudio size={15} /></span><div><h3>Music & sound effects</h3><p>Layer audio independently from voiceover and source sound.</p></div></div>
-        <input ref={musicFileRef} className="visually-hidden" type="file" accept="audio/*" aria-label="Choose background music" onChange={(event) => {
-          const file = event.target.files?.[0];
-          if (file) onMusicUpload(file);
-          event.target.value = "";
-        }} />
-        <button type="button" className="voice-track-button secondary" onClick={() => musicFileRef.current?.click()} disabled={voiceoverRecording}><Upload size={13} /> Add background music</button>
-        {musicTrack && (
-          <div className="audio-mix-track">
-            <div><strong>{musicTrack.name}</strong><small>Music · {musicTrack.clips.length} clip{musicTrack.clips.length === 1 ? "" : "s"}</small></div>
-            <button type="button" className="setting-switch" role="switch" aria-label="Background music enabled" aria-checked={!musicTrack.muted} onClick={onMusicMuteToggle} />
-            <input type="range" min={0} max={1} step={0.01} value={musicTrack.volume} onChange={(event) => onMusicVolumeChange(Number(event.target.value))} aria-label="Background music volume" />
-          </div>
-        )}
-        <label className="editor-setting-row audio-ducking-toggle">
-          <span className="editor-setting-copy"><strong>Duck music under dialogue</strong><small>Lower the music to 25% while captions or voiceover are active.</small></span>
-          <input type="checkbox" checked={audioDucking} onChange={(event) => onAudioDuckingChange(event.target.checked)} />
-        </label>
-
-        <input ref={soundEffectsFileRef} className="visually-hidden" type="file" accept="audio/*" aria-label="Choose sound effects audio" onChange={(event) => {
-          const file = event.target.files?.[0];
-          if (file) onSoundEffectsUpload(file);
-          event.target.value = "";
-        }} />
-        <button type="button" className="voice-track-button secondary" onClick={() => soundEffectsFileRef.current?.click()} disabled={voiceoverRecording}><Upload size={13} /> Add sound effects track</button>
-        {soundEffectsTrack && (
-          <div className="audio-mix-track">
-            <div><strong>{soundEffectsTrack.name}</strong><small>Effects · {soundEffectsTrack.clips.length} clip{soundEffectsTrack.clips.length === 1 ? "" : "s"}</small></div>
-            <button type="button" className="setting-switch" role="switch" aria-label="Sound effects enabled" aria-checked={!soundEffectsTrack.muted} onClick={onSoundEffectsMuteToggle} />
-            <input type="range" min={0} max={1} step={0.01} value={soundEffectsTrack.volume} onChange={(event) => onSoundEffectsVolumeChange(Number(event.target.value))} aria-label="Sound effects volume" />
-          </div>
-        )}
-        <div className="sound-effect-generator">
-          <label>Generate offline effect
-            <select value={soundEffectPreset} onChange={(event) => setSoundEffectPreset(event.target.value as SoundEffectPreset)}>
-              <option value="whoosh">Whoosh</option>
-              <option value="chime">Chime</option>
-              <option value="click">Click</option>
-              <option value="impact">Impact</option>
-              <option value="ambient">Ambient tone</option>
-            </select>
-          </label>
-          <label>Duration
-            <select value={soundEffectDuration} onChange={(event) => setSoundEffectDuration(Number(event.target.value))}>
-              {[0.25, 0.5, 1, 2, 3].map((duration) => <option value={duration} key={duration}>{duration}s</option>)}
-            </select>
-          </label>
-          <button type="button" className="overlay-add-button secondary" onClick={() => onGenerateSoundEffect(soundEffectPreset, soundEffectDuration)}><Sparkles size={12} /> Generate at playhead</button>
-          <small>Effects are synthesized locally; no sound-generation AI service is configured.</small>
-        </div>
-        <label className="editor-setting-row editor-setting-row-stacked">
-          <span className="editor-setting-copy"><strong>Master output</strong><small>Final mix level · exported through a soft limiter.</small></span>
-          <input type="range" min={0} max={1} step={0.01} value={masterVolume} onChange={(event) => onMasterVolumeChange(Number(event.target.value))} aria-label="Master audio volume" />
-        </label>
-      </section>
+      <div className="editor-tab-content" id="editor-panel-tools" role="tabpanel" aria-labelledby="editor-tab-tools" tabIndex={0} hidden={activeTab !== "tools"}>
+        <ToolDirectory onOpen={openTool} />
       </div>
 
       <div className="editor-tab-content" id="editor-panel-captions" role="tabpanel" aria-labelledby="editor-tab-captions" tabIndex={0} hidden={activeTab !== "captions"}>
-          <div className="editor-subtabs" role="group" aria-label="Caption views">
-            <button type="button" className={captionSubtab === "live" ? "active" : ""} aria-pressed={captionSubtab === "live"} onClick={() => setCaptionSubtab("live")}>Live captions</button>
-            <button type="button" className={captionSubtab === "library" ? "active" : ""} aria-pressed={captionSubtab === "library"} onClick={() => setCaptionSubtab("library")}>Your captions / translations</button>
-          </div>
-      <section className="editor-section video-transcription-section">
+        <GroupNav tab="captions" value={openGroups.captions} onChange={(group) => openGroup("captions", group)} />
+        <div className="editor-group" hidden={openGroups.captions !== "create"}>
+          <section id="tool-transcribe" className="editor-section video-transcription-section">
         <div className="section-heading"><span className="section-icon mint"><Captions size={15} /></span><div><h3>Transcribe video</h3><p>Generate editable, time-aligned captions from the loaded video's speech.</p></div></div>
         <button type="button" className="voice-track-button video-transcription-button" onClick={onTranscribeVideo} disabled={!canTranscribeVideo}>
           <WandSparkles size={13} />
@@ -561,17 +488,7 @@ export function EditorPanel(props: Props) {
           Speech is transcribed locally with Whisper. The first run downloads the model; existing captions are replaced only after confirmation.
         </p>
       </section>
-      <VoiceRecorder
-        capture={voiceCapture}
-        disabled={voiceCaptureDisabled}
-        playhead={playhead}
-        language={sourceLanguage}
-        onLanguageChange={onSourceLanguageChange}
-        onUse={onVoiceCaptureUse}
-        onDownload={onVoiceCaptureDownload}
-      />
-          {captionSubtab === "live" && (
-      <section className="editor-section language-section">
+          <section id="tool-live-captions" className="editor-section language-section">
         <div className="section-heading">
           <span className="section-icon purple"><Captions size={15} /></span>
           <div><h3>Live captions</h3><p>Words, as you say them.</p></div>
@@ -591,11 +508,9 @@ export function EditorPanel(props: Props) {
         <label className="field-label" htmlFor="source-language">Spoken language</label>
         <div className="select-wrap"><select id="source-language" value={sourceLanguage} onChange={(event) => onSourceLanguageChange(event.target.value)}>{LANGUAGES.map((language) => <option value={language.code} key={language.code}>{language.name}</option>)}</select></div>
       </section>
-          )}
-
-          {captionSubtab === "library" && (
-      <>
-      <section className="editor-section translation-section">
+        </div>
+        <div className="editor-group" hidden={openGroups.captions !== "edit"}>
+          <section id="tool-translate" className="editor-section translation-section">
         <div className="section-heading"><span className="section-icon mint"><Globe2 size={15} /></span><div><h3>Instant translation</h3><p>Share your words worldwide.</p></div></div>
         <label className="toggle-row">
           <span className="toggle-copy"><strong>Translate captions</strong><small>Show translated captions on video · online</small></span>
@@ -617,7 +532,7 @@ export function EditorPanel(props: Props) {
           </div>
         )}
       </section>
-      <section className="caption-list-section">
+          <section id="tool-caption-list" className="caption-list-section">
         <div className="caption-list-heading"><div><h3>Your captions</h3><span>{captions.length} {captions.length === 1 ? "line" : "lines"}</span></div><button type="button" onClick={onAddCaption}>+ Add</button></div>
         {captions.length > 0 && (
           <div className="caption-downloads" role="group" aria-label="Download captions">
@@ -678,17 +593,313 @@ export function EditorPanel(props: Props) {
           </>
         )}
       </section>
-      </>
-          )}
         </div>
+        <div className="editor-group" hidden={openGroups.captions !== "style"}>
+          <section className="editor-section style-section">
+        <div className="section-heading"><span className="section-icon coral"><WandSparkles size={15} /></span><div><h3>Caption style</h3><p>Make every word stand out.</p></div></div>
+        <div className="style-options" role="group" aria-label="Caption appearance">
+          {styleOptions.map((option) => (
+            <button type="button" className={`style-option${captionStyle === option.id ? " selected" : ""}`} key={option.id} onClick={() => onCaptionStyleChange(option.id)} aria-pressed={captionStyle === option.id}>
+              <span className={`style-demo ${option.className}`}><span>Make it</span><b>matter</b></span>
+              <span className="style-name">{option.name}{captionStyle === option.id && <Check size={11} />}</span>
+            </button>
+          ))}
+        </div>
+        <CaptionCustomizer
+          captions={captions}
+          selectedCaptionId={selectedCaptionId}
+          activeCaptionId={activeCaptionId}
+          value={captionCustomization}
+          onChange={onCaptionCustomizationChange}
+        />
+      </section>
+        </div>
+      </div>
 
-        <div className="editor-tab-content" id="editor-panel-overlays" role="tabpanel" aria-labelledby="editor-tab-overlays" tabIndex={0} hidden={activeTab !== "overlays"}>
-          <section className="editor-section overlay-quick-section">
+      <div className="editor-tab-content" id="editor-panel-effects" role="tabpanel" aria-labelledby="editor-tab-effects" tabIndex={0} hidden={activeTab !== "effects"}>
+        <GroupNav tab="effects" value={openGroups.effects} onChange={(group) => openGroup("effects", group)} />
+        <div className="editor-group" hidden={openGroups.effects !== "filters"}>
+          <section className="editor-section filter-section">
+        <div className="section-heading"><span className="section-icon amber"><Sparkles size={15} /></span><div><h3>Quick filters</h3><p>A little mood goes a long way.</p></div></div>
+        <div className="filter-options" role="group" aria-label="Video color filter">
+          {filterOptions.map((option) => <button key={option.id} type="button" className={`filter-option${videoFilter === option.id ? " selected" : ""}`} onClick={() => onVideoFilterChange(option.id)} aria-pressed={videoFilter === option.id}><span className={`filter-chip ${option.className}`} /><span>{option.name}</span></button>)}
+        </div>
+      </section>
+        </div>
+        <div className="editor-group" hidden={openGroups.effects !== "gallery"}>
+          <section className="editor-section"><div className="section-heading"><span className="section-icon amber"><Sparkles size={15} /></span><div><h3>Visual effects</h3><p>Combine as many as you like.</p></div></div><EffectsLibrary categories={GALLERY_CATEGORIES} value={videoEffects} unavailableReason={effectsUnavailableReason} onChange={onVideoEffectsChange} /></section>
+        </div>
+        <div className="editor-group" hidden={openGroups.effects !== "color"}>
+          <ColorGradePanel value={colorGrade} videoRef={videoRef} onChange={onColorGradeChange} onEditStart={onColorGradeEditStart} />
+        </div>
+        <div className="editor-group" hidden={openGroups.effects !== "motion"}>
+          <section id="tool-crop" className="editor-section video-transform-section">
+          <div className="section-heading"><span className="section-icon coral"><Crop size={15} /></span><div><h3>Crop</h3><p>Zoom in and position the shot. The output shape is in Settings.</p></div></div>
+                    <label className="motion-range">
+            <span><b>Crop zoom</b><output>{videoTransform.cropZoom.toFixed(2)}×</output></span>
+            <input type="range" min="1" max="2" step="0.01" value={videoTransform.cropZoom} onPointerDown={onTransformEditStart} onKeyDown={(event) => { if (event.key.startsWith("Arrow")) onTransformEditStart(); }} onChange={(event) => onVideoTransformChange({ ...videoTransform, cropZoom: Number(event.target.value) })} />
+          </label>
+          <div className="motion-range-grid">
+            <label className="motion-range"><span><b>Crop left / right</b><output>{videoTransform.cropX.toFixed(1)}</output></span><input type="range" min="-1" max="1" step="0.01" value={videoTransform.cropX} onPointerDown={onTransformEditStart} onKeyDown={(event) => { if (event.key.startsWith("Arrow")) onTransformEditStart(); }} onChange={(event) => onVideoTransformChange({ ...videoTransform, cropX: Number(event.target.value) })} /></label>
+            <label className="motion-range"><span><b>Crop up / down</b><output>{videoTransform.cropY.toFixed(1)}</output></span><input type="range" min="-1" max="1" step="0.01" value={videoTransform.cropY} onPointerDown={onTransformEditStart} onKeyDown={(event) => { if (event.key.startsWith("Arrow")) onTransformEditStart(); }} onChange={(event) => onVideoTransformChange({ ...videoTransform, cropY: Number(event.target.value) })} /></label>
+          </div>
+        </section>
+          <section id="tool-speed" className="editor-section video-transform-section">
+          <div className="section-heading"><span className="section-icon amber"><Gauge size={15} /></span><div><h3>Whole video speed</h3><p>Changes everything, including music. For slow motion on one clip, click it on the timeline and use Clip speed.</p></div></div>
+          <label className="field-label" htmlFor="video-speed">Speed</label>
+          <div className="select-wrap">
+            <select id="video-speed" value={videoTransform.speed} onFocus={onTransformEditStart} onChange={(event) => onVideoTransformChange({ ...videoTransform, speed: Number(event.target.value) })}>
+              {[0.25, 0.5, 0.75, 1, 1.25, 1.5, 2].map((speed) => <option value={speed} key={speed}>{speed}×{speed === 1 ? " · Normal" : speed < 1 ? " · Slow motion" : " · Fast"}</option>)}
+            </select>
+          </div>
+        </section>
+          <section id="tool-motion" className="editor-section video-transform-section">
+          <div className="section-heading"><span className="section-icon mint"><Move3d size={15} /></span><div><h3>3D motion keyframes</h3><p>Animate framing and perspective from the first to last frame.</p></div></div>
+          <div className="motion-keyframe-grid">
+            {(["motionStart", "motionEnd"] as const).map((frame) => (
+              <div className="motion-keyframe-column" key={frame}>
+                <strong>{frame === "motionStart" ? "Start keyframe" : "End keyframe"}</strong>
+                {motionProperties.map((property) => (
+                  <label className="motion-range" key={property.id}>
+                    <span><b>{property.label}</b><output>{videoTransform[frame][property.id]}{property.suffix}</output></span>
+                    <input
+                      type="range"
+                      min={property.min}
+                      max={property.max}
+                      step={property.step}
+                      value={videoTransform[frame][property.id]}
+                      onPointerDown={onTransformEditStart}
+                      onKeyDown={(event) => { if (event.key.startsWith("Arrow")) onTransformEditStart(); }}
+                      onChange={(event) => updateMotion(frame, property.id, Number(event.target.value))}
+                    />
+                  </label>
+                ))}
+              </div>
+            ))}
+          </div>
+          <label className="editor-setting-row stabilization-toggle">
+            <span className="editor-setting-copy"><strong>Stabilization crop</strong><small>Apply a small safety crop to reduce edge exposure during motion.</small></span>
+            <input
+              type="checkbox"
+              checked={videoTransform.stabilization}
+              onFocus={onTransformEditStart}
+              onChange={(event) => onVideoTransformChange({ ...videoTransform, stabilization: event.target.checked })}
+            />
+          </label>
+          <p className="caption-list-hint">The editor interpolates each property across the clip. Set matching start and end values for a static crop.</p>
+        </section>
+        </div>
+        <div className="editor-group" hidden={openGroups.effects !== "background"}>
+          <section className="editor-section"><div className="section-heading"><span className="section-icon purple"><WandSparkles size={15} /></span><div><h3>Background removal</h3><p>Cuts you out from what is behind you.</p></div></div><EffectsLibrary categories={BACKGROUND_CATEGORIES} value={videoEffects} unavailableReason={effectsUnavailableReason} onChange={onVideoEffectsChange} /></section>
+          <BackgroundReplacement value={colorGrade} onChange={onColorGradeChange} onEditStart={onColorGradeEditStart} />
+        </div>
+        <div className="editor-group" hidden={openGroups.effects !== "more"}>
+          <section className="editor-section"><div className="section-heading"><span className="section-icon coral"><Film size={15} /></span><div><h3>Transitions</h3><p>Applied where two clips meet on the timeline.</p></div></div><button type="button" className="tool-link" onClick={() => onToolAction("transitions")}>Open the transition library <ChevronRight size={11} /></button></section>
+          <section className="editor-section"><div className="section-heading"><span className="section-icon blue"><FileAudio size={15} /></span><div><h3>Audio effects</h3><p>These live with the rest of the sound controls.</p></div></div><button type="button" className="tool-link" onClick={() => openTool({ tab: "audio", group: "processing", anchor: "tool-noise" })}>Noise reduction <ChevronRight size={11} /></button><button type="button" className="tool-link" onClick={() => openTool({ tab: "audio", group: "processing", anchor: "tool-ducking" })}>Audio ducking <ChevronRight size={11} /></button><button type="button" className="tool-link" onClick={() => openTool({ tab: "audio", group: "mixer" })}>Volume mixer <ChevronRight size={11} /></button><button type="button" className="tool-link" onClick={() => openTool({ tab: "audio", group: "voice" })}>AI voices <ChevronRight size={11} /></button></section>
+        </div>
+      </div>
+
+      <div className="editor-tab-content" id="editor-panel-audio" role="tabpanel" aria-labelledby="editor-tab-audio" tabIndex={0} hidden={activeTab !== "audio"}>
+        <GroupNav tab="audio" value={openGroups.audio} onChange={(group) => openGroup("audio", group)} />
+        <div className="editor-group" hidden={openGroups.audio !== "record"}>
+          <div id="tool-voice-recorder"><VoiceRecorder
+        capture={voiceCapture}
+        disabled={voiceCaptureDisabled}
+        playhead={playhead}
+        language={sourceLanguage}
+        onLanguageChange={onSourceLanguageChange}
+        onUse={onVoiceCaptureUse}
+        onDownload={onVoiceCaptureDownload}
+      /></div>
+          <section id="tool-add-voiceover" className="editor-section voice-track-section">
+            <div className="section-heading"><span className="section-icon mint"><Upload size={15} /></span><div><h3>Voiceover</h3><p>One voiceover track, placed at the playhead.</p></div></div>
+            <button type="button" className="voice-track-button secondary" onClick={() => voiceoverFileRef.current?.click()} disabled={voiceRecording}>
+            <Upload size={13} /> Add voiceover
+          </button>
+            <input
+            ref={voiceoverFileRef}
+            className="visually-hidden"
+            type="file"
+            accept="audio/*"
+            aria-label="Choose voiceover audio file"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) onVoiceoverUpload(file);
+              event.target.value = "";
+            }}
+          />
+            {voiceoverTrack && (
+          <div className="voice-track-card">
+            <div className="voice-track-wave" aria-hidden="true"><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /></div>
+            <div className="voice-track-copy"><strong>{voiceoverTrack.name}</strong><small>{firstVoiceClip ? `Starts at ${formatTimecode(firstVoiceClip.start, 1)} · ${voiceClipTotal.toFixed(1)} sec · ${voiceoverTrack.clips.length} ${voiceoverTrack.clips.length === 1 ? "clip" : "clips"}` : "No clips on the timeline"}</small></div>
+            <button
+              type="button"
+              className="voice-track-play"
+              onClick={onVoiceTrackPlaybackToggle}
+              disabled={!voiceoverTrack.clips.length || !voiceTrackPlaybackEnabled}
+              aria-pressed={voiceTrackPlaying}
+              aria-label={voiceTrackPlaying ? "Pause voiceover track" : "Play voiceover track"}
+              title={voiceTrackPlaying ? "Pause voiceover track" : "Play voiceover track"}
+            >
+              {voiceTrackPlaying ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
+            </button>
+            <button type="button" className="voice-track-delete" onClick={onVoiceoverDelete} aria-label="Delete voiceover track"><Trash2 size={13} /></button>
+          </div>
+        )}
+            {voiceoverError && <p className="inline-error voice-track-error" role="alert">{voiceoverError}<button type="button" onClick={onVoiceoverErrorDismiss} aria-label="Dismiss voiceover error">×</button></p>}
+          </section>
+          <section id="tool-extract-audio" className="editor-section voice-track-section">
+            <div className="section-heading"><span className="section-icon blue"><FileAudio size={15} /></span><div><h3>Video audio</h3><p>Moves the selected clip's sound to its own track, or every clip's if none is selected.</p></div></div>
+            <button type="button" className="voice-track-button secondary" onClick={onExtractAudio} disabled={!canExtractAudio} title={canExtractAudio || !extractedAudioTrack ? "Moves the sound to its own track and leaves the clip silent" : "This audio is already on its own track"}>
+            <FileAudio size={13} /> {extractingAudio ? "Extracting audio…" : extractLabel}
+          </button>
+            {extractedAudioTrack && (
+              <div className="voice-track-actions">
+                <button type="button" className="voice-track-button secondary" onClick={onDownloadExtractedAudio}><Download size={13} /> Download audio</button>
+                <button type="button" className="voice-track-button secondary" onClick={onMergeExtractedAudio} disabled={mergingAudio}><Combine size={13} /> {mergingAudio ? "Merging…" : "Merge into video"}</button>
+              </div>
+            )}
+          </section>
+        </div>
+        <div className="editor-group" hidden={openGroups.audio !== "sounds"}>
+          <section id="tool-music" className="editor-section audio-mixer-section"><div className="section-heading"><span className="section-icon amber"><FileAudio size={15} /></span><div><h3>Background music</h3><p>Plays under the whole edit.</p></div></div>
+            <input ref={musicFileRef} className="visually-hidden" type="file" accept="audio/*" aria-label="Choose background music" onChange={(event) => {
+          const file = event.target.files?.[0];
+          if (file) onMusicUpload(file);
+          event.target.value = "";
+        }} />
+            <button type="button" className="voice-track-button secondary" onClick={() => musicFileRef.current?.click()} disabled={voiceRecording}><Upload size={13} /> Add background music</button>
+            {musicTrack && <p className="caption-list-hint">Added: {musicTrack.name}. Its volume is in Mixer.</p>}
+          </section>
+          <section id="tool-sound-effects" className="editor-section audio-mixer-section"><div className="section-heading"><span className="section-icon coral"><Sparkles size={15} /></span><div><h3>Sound effects</h3><p>Upload one, or generate one here.</p></div></div>
+            <input ref={soundEffectsFileRef} className="visually-hidden" type="file" accept="audio/*" aria-label="Choose sound effects audio" onChange={(event) => {
+          const file = event.target.files?.[0];
+          if (file) onSoundEffectsUpload(file);
+          event.target.value = "";
+        }} />
+            <button type="button" className="voice-track-button secondary" onClick={() => soundEffectsFileRef.current?.click()} disabled={voiceRecording}><Upload size={13} /> Add sound effects track</button>
+            {soundEffectsTrack && <p className="caption-list-hint">Added: {soundEffectsTrack.name}. Its volume is in Mixer.</p>}
+            <div className="sound-effect-generator">
+          <label>Generate offline effect
+            <select value={soundEffectPreset} onChange={(event) => setSoundEffectPreset(event.target.value as SoundEffectPreset)}>
+              <option value="whoosh">Whoosh</option>
+              <option value="chime">Chime</option>
+              <option value="click">Click</option>
+              <option value="impact">Impact</option>
+              <option value="ambient">Ambient tone</option>
+            </select>
+          </label>
+          <label>Duration
+            <select value={soundEffectDuration} onChange={(event) => setSoundEffectDuration(Number(event.target.value))}>
+              {[0.25, 0.5, 1, 2, 3].map((duration) => <option value={duration} key={duration}>{duration}s</option>)}
+            </select>
+          </label>
+          <button type="button" className="overlay-add-button secondary" onClick={() => onGenerateSoundEffect(soundEffectPreset, soundEffectDuration)}><Sparkles size={12} /> Generate at playhead</button>
+          <small>Effects are synthesized locally; no sound-generation AI service is configured.</small>
+        </div>
+          </section>
+        </div>
+        <div className="editor-group" hidden={openGroups.audio !== "mixer"}>
+          <section className="editor-section audio-mixer-section"><div className="section-heading"><span className="section-icon blue"><Volume2 size={15} /></span><div><h3>Mixer</h3><p>Turn each track on or off and set its level.</p></div></div>
+            <div className="editor-settings-list">
+          <div className="editor-setting-row">
+            <div className="editor-setting-copy"><strong id="source-audio-title">Source audio</strong><small>{extractedAudioTrack ? "Sound of clips you haven't extracted." : "Audio recorded with the video clip."}</small></div>
+            <button type="button" className="setting-switch" role="switch" aria-labelledby="source-audio-title" aria-checked={!clipAudioMuted} onClick={onClipAudioMuteToggle} />
+          </div>
+          <div className="editor-setting-row editor-setting-row-stacked">
+            <div className="editor-setting-copy"><strong id="source-volume-title">Source volume</strong><small>Adjust the original video audio level.</small></div>
+            <input type="range" min={0} max={1} step={0.01} value={originalVolume} onChange={(event) => onOriginalVolumeChange(Number(event.target.value))} aria-labelledby="source-volume-title" />
+          </div>
+          <div className="editor-setting-row">
+            <div className="editor-setting-copy"><strong id="voiceover-track-title">Voiceover track</strong><small>{voiceoverTrack ? "Control voiceover playback in your edit." : "Record or add a voiceover in Record & add to enable this."}</small></div>
+            <button type="button" className="setting-switch" role="switch" aria-labelledby="voiceover-track-title" aria-checked={Boolean(voiceoverTrack) && !voiceoverMuted} onClick={onVoiceoverMuteToggle} disabled={!voiceoverTrack} />
+          </div>
+          {voiceoverTrack && (
+            <div className="editor-setting-row editor-setting-row-stacked">
+              <div className="editor-setting-copy"><strong id="voiceover-volume-title">Voiceover volume</strong><small>Adjust the voiceover level in your edit.</small></div>
+              <input type="range" min={0} max={1} step={0.01} value={voiceoverTrack.volume} onChange={(event) => onVoiceoverVolumeChange(Number(event.target.value))} aria-labelledby="voiceover-volume-title" />
+            </div>
+          )}
+            </div>
+            {extractedAudioTrack && (
+              <div className="audio-mix-track">
+                <div><strong>{extractedAudioTrack.name}</strong><small>Extracted video audio</small></div>
+                <button type="button" className="setting-switch" role="switch" aria-label="Extracted audio enabled" aria-checked={!extractedAudioTrack.muted} onClick={onExtractedAudioMuteToggle} />
+                <input type="range" min={0} max={1} step={0.01} value={extractedAudioTrack.volume} onChange={(event) => onExtractedAudioVolumeChange(Number(event.target.value))} aria-label="Extracted audio volume" />
+              </div>
+            )}
+            {musicTrack && (
+          <div className="audio-mix-track">
+            <div><strong>{musicTrack.name}</strong><small>Music · {musicTrack.clips.length} clip{musicTrack.clips.length === 1 ? "" : "s"}</small></div>
+            <button type="button" className="setting-switch" role="switch" aria-label="Background music enabled" aria-checked={!musicTrack.muted} onClick={onMusicMuteToggle} />
+            <input type="range" min={0} max={1} step={0.01} value={musicTrack.volume} onChange={(event) => onMusicVolumeChange(Number(event.target.value))} aria-label="Background music volume" />
+          </div>
+        )}
+            {soundEffectsTrack && (
+          <div className="audio-mix-track">
+            <div><strong>{soundEffectsTrack.name}</strong><small>Effects · {soundEffectsTrack.clips.length} clip{soundEffectsTrack.clips.length === 1 ? "" : "s"}</small></div>
+            <button type="button" className="setting-switch" role="switch" aria-label="Sound effects enabled" aria-checked={!soundEffectsTrack.muted} onClick={onSoundEffectsMuteToggle} />
+            <input type="range" min={0} max={1} step={0.01} value={soundEffectsTrack.volume} onChange={(event) => onSoundEffectsVolumeChange(Number(event.target.value))} aria-label="Sound effects volume" />
+          </div>
+        )}
+            {!musicTrack && !soundEffectsTrack && <p className="caption-list-hint">Music and sound effects appear here once you add them.</p>}
+            <label className="editor-setting-row editor-setting-row-stacked">
+          <span className="editor-setting-copy"><strong>Master output</strong><small>Final mix level · exported through a soft limiter.</small></span>
+          <input type="range" min={0} max={1} step={0.01} value={masterVolume} onChange={(event) => onMasterVolumeChange(Number(event.target.value))} aria-label="Master audio volume" />
+        </label>
+          </section>
+        </div>
+        <div className="editor-group" hidden={openGroups.audio !== "processing"}>
+          <p className="caption-list-hint">Applied in this order: noise reduction, then ducking, then a limiter on the exported mix.</p>
+          <section id="tool-noise" className="editor-section audio-cleanup-section">
+            <div className="editor-setting-row">
+              <div className="editor-setting-copy">
+                <strong>Noise reduction</strong>
+                <small>{extractedAudioTrack ? "Merge the extracted audio back into the video to clean it." : "Clean background noise on this device. Your original audio stays available."}</small>
+              </div>
+              <div className="editor-setting-actions">
+                {hasCleanedAudio && <button type="button" className="setting-action-button secondary" onClick={onClearCleanedAudio} disabled={isCleaningAudio}><Volume2 size={12} /> Use original</button>}
+                <button type="button" className="setting-action-button" onClick={onCleanAudio} disabled={!canCleanAudio || isCleaningAudio || voiceRecording}>
+                  <WandSparkles size={12} /> {isCleaningAudio ? cleanAudioPercent === null ? "Preparing…" : `Cleaning · ${cleanAudioPercent}%` : hasCleanedAudio ? "Clean again" : "Clean audio"}
+                </button>
+              </div>
+            </div>
+            {cleanAudioError && <p className="inline-error voice-track-error" role="alert">{cleanAudioError}</p>}
+          </section>
+          <section id="tool-ducking" className="editor-section"><label className="editor-setting-row audio-ducking-toggle">
+          <span className="editor-setting-copy"><strong>Duck music under dialogue</strong><small>Lower the music to 25% while captions or voiceover are active.</small></span>
+          <input type="checkbox" checked={audioDucking} onChange={(event) => onAudioDuckingChange(event.target.checked)} />
+        </label></section>
+        </div>
+        <div className="editor-group" hidden={openGroups.audio !== "voice"}>
+          <VoiceoverStudio
+        captions={captions}
+        sourceLanguage={sourceLanguage}
+        targetLanguage={targetLanguage}
+        translationEnabled={translationEnabled}
+        projectId={projectId}
+        canGenerate={voiceGenerationEnabled}
+        separatingAudio={voiceSeparationInProgress}
+        playhead={playhead}
+        canPreviewVoiceover={canPreviewVoiceover}
+        voicePreviewPlaying={voicePreviewPlaying}
+        onPreviewVoiceover={onPreviewVoiceover}
+        onPlaybackHandlerChange={onVoicePlaybackHandlerChange}
+        onVoiceSelectionChange={onVoiceSelectionChange}
+        onGenerated={onAiVoiceoverGenerated}
+      />
+        </div>
+      </div>
+
+      <div className="editor-tab-content" id="editor-panel-overlays" role="tabpanel" aria-labelledby="editor-tab-overlays" tabIndex={0} hidden={activeTab !== "overlays"}>
+        <GroupNav tab="overlays" value={openGroups.overlays} onChange={(group) => openGroup("overlays", group)} />
+        <div className="editor-group" hidden={openGroups.overlays !== "all"}>
+          <section id="tool-add-overlay" className="editor-section overlay-quick-section">
             <div className="overlay-quick-add" role="group" aria-label="Add an overlay">
-              <button type="button" onClick={() => showOverlayTool("overlay-text")}><Type size={15} /> Text</button>
+              <button type="button" onClick={() => showOverlayTool("text", "overlay-text")}><Type size={15} /> Text</button>
               <button type="button" disabled={durationSeconds <= 0} onClick={() => quickImageFileRef.current?.click()}><ImagePlus size={15} /> Image</button>
               <button type="button" disabled={durationSeconds <= 0} onClick={() => quickVideoFileRef.current?.click()}><PictureInPicture2 size={15} /> Video</button>
-              <button type="button" onClick={() => showOverlayTool("scene-title")}><Sparkles size={15} /> Intro/outro</button>
+              <button type="button" onClick={() => showOverlayTool("scenes", "scene-title")}><Sparkles size={15} /> Intro/outro</button>
             </div>
             <p className="caption-list-hint">{durationSeconds > 0 ? "Images and videos are added on top of your video at the playhead." : "Load or record a video first, then add images and videos on top of it."}</p>
             <input ref={quickImageFileRef} className="visually-hidden" type="file" accept="image/*" tabIndex={-1} aria-label="Choose an image to add at the playhead" onChange={(event) => {
@@ -703,8 +914,7 @@ export function EditorPanel(props: Props) {
               event.target.value = "";
             }} />
           </section>
-
-          <section className="editor-section overlay-list-section">
+          <section id="tool-overlay-list" className="editor-section overlay-list-section">
             <div className="caption-list-heading"><div><h3>Your overlays</h3><span>{overlays.length}</span></div></div>
             {overlays.length === 0 ? <p className="caption-list-hint">Everything you add appears here, where you can edit or delete it. You can also click it on the video.</p> : (
               <div className="visual-overlay-list" ref={overlayListRef}>
@@ -837,26 +1047,8 @@ export function EditorPanel(props: Props) {
               </div>
             )}
           </section>
-
-          <section className="editor-section overlay-tools-section">
-            <div className="section-heading"><span className="section-icon amber"><Sparkles size={15} /></span><div><h3>Intro &amp; outro</h3><p>Animated title scenes for the start, the end, or anywhere between.</p></div></div>
-            <label className="field-label" htmlFor="scene-title">Title</label>
-            <input id="scene-title" className="overlay-text-input scene-title-input" type="text" value={sceneTitle} onChange={(event) => setSceneTitle(event.target.value)} placeholder="Worship with me" />
-            <div className="scene-grid" role="group" aria-label="Scene looks">
-              {SCENES.map((scene) => (
-                <button type="button" key={scene.id} className={sceneChoice === scene.id ? "selected" : ""} aria-pressed={sceneChoice === scene.id} title={scene.description} onClick={() => setSceneChoice(scene.id)}>
-                  <LookPreview scene={scene.id} />
-                  <span>{scene.name}</span>
-                </button>
-              ))}
-            </div>
-            <div className="scene-actions">
-              <button type="button" className="overlay-add-button" disabled={durationSeconds <= 0} onClick={() => onAddScene(sceneChoice, "intro", sceneTitle)}>Add as intro</button>
-              <button type="button" className="overlay-add-button" disabled={durationSeconds <= 0} onClick={() => onAddScene(sceneChoice, "outro", sceneTitle)}>Add as outro</button>
-              <button type="button" className="overlay-add-button secondary" disabled={durationSeconds <= 0} onClick={() => onAddScene(sceneChoice, "between", sceneTitle)}>Add at playhead</button>
-            </div>
-          </section>
-
+        </div>
+        <div className="editor-group" hidden={openGroups.overlays !== "text"}>
           <section className="editor-section overlay-tools-section">
             <div className="section-heading"><span className="section-icon coral"><Type size={15} /></span><div><h3>Text emphasis</h3><p>Select words from your transcript to create a timed callout.</p></div></div>
             <label className="field-label" htmlFor="overlay-transcript">Transcript phrase</label>
@@ -934,9 +1126,10 @@ export function EditorPanel(props: Props) {
               }}
             ><Type size={12} /> Add text overlay</button>
           </section>
-
+        </div>
+        <div className="editor-group" hidden={openGroups.overlays !== "pictures"}>
           <section className="editor-section overlay-tools-section">
-            <div className="section-heading"><span className="section-icon mint"><ImagePlus size={15} /></span><div><h3>Image timed to words</h3><p>Shows an image while the transcript phrase chosen above is spoken.</p></div></div>
+            <div className="section-heading"><span className="section-icon mint"><ImagePlus size={15} /></span><div><h3>Image timed to words</h3><p>Shows an image while the transcript phrase chosen under Text is spoken.</p></div></div>
             <input
               ref={overlayImageFileRef}
               className="visually-hidden"
@@ -959,12 +1152,70 @@ export function EditorPanel(props: Props) {
               disabled={durationSeconds <= 0}
             ><ImagePlus size={12} /> Choose image</button>
           </section>
-
         </div>
+        <div className="editor-group" hidden={openGroups.overlays !== "scenes"}>
+          <section className="editor-section overlay-tools-section">
+            <div className="section-heading"><span className="section-icon amber"><Sparkles size={15} /></span><div><h3>Intro &amp; outro</h3><p>Animated title scenes for the start, the end, or anywhere between.</p></div></div>
+            <label className="field-label" htmlFor="scene-title">Title</label>
+            <input id="scene-title" className="overlay-text-input scene-title-input" type="text" value={sceneTitle} onChange={(event) => setSceneTitle(event.target.value)} placeholder="Worship with me" />
+            <div className="scene-grid" role="group" aria-label="Scene looks">
+              {SCENES.map((scene) => (
+                <button type="button" key={scene.id} className={sceneChoice === scene.id ? "selected" : ""} aria-pressed={sceneChoice === scene.id} title={scene.description} onClick={() => setSceneChoice(scene.id)}>
+                  <LookPreview scene={scene.id} />
+                  <span>{scene.name}</span>
+                </button>
+              ))}
+            </div>
+            <div className="scene-actions">
+              <button type="button" className="overlay-add-button" disabled={durationSeconds <= 0} onClick={() => onAddScene(sceneChoice, "intro", sceneTitle)}>Add as intro</button>
+              <button type="button" className="overlay-add-button" disabled={durationSeconds <= 0} onClick={() => onAddScene(sceneChoice, "outro", sceneTitle)}>Add as outro</button>
+              <button type="button" className="overlay-add-button secondary" disabled={durationSeconds <= 0} onClick={() => onAddScene(sceneChoice, "between", sceneTitle)}>Add at playhead</button>
+            </div>
+          </section>
+        </div>
+      </div>
 
-      <div className="editor-tab-content" id="editor-panel-motion" role="tabpanel" aria-labelledby="editor-tab-motion" tabIndex={0} hidden={activeTab !== "motion"}>
-        <section className="editor-section video-transform-section">
-          <div className="section-heading"><span className="section-icon coral"><Crop size={15} /></span><div><h3>Crop & resize</h3><p>Choose an output frame and position the shot.</p></div></div>
+      <div className="editor-tab-content" id="editor-panel-media" role="tabpanel" aria-labelledby="editor-tab-media" tabIndex={0} hidden={activeTab !== "media"}>
+        <GroupNav tab="media" value={openGroups.media} onChange={(group) => openGroup("media", group)} />
+        <div className="editor-group" hidden={openGroups.media !== "library"}>
+          <section className="editor-section">
+            <div className="section-heading"><span className="section-icon mint"><Upload size={15} /></span><div><h3>Import</h3><p>Files stay on this device.</p></div></div>
+            <div className="voice-track-actions">
+              <button type="button" className="voice-track-button secondary" onClick={() => videoFileRef.current?.click()} disabled={!canImportMedia}><Upload size={13} /> Upload video</button>
+              <button type="button" className="voice-track-button secondary" onClick={() => clipFileRef.current?.click()} disabled={!canImportMedia || durationSeconds <= 0} title="Adds videos after the last clip"><Film size={13} /> Add clips</button>
+            </div>
+            <input ref={videoFileRef} className="visually-hidden" type="file" accept="video/*" tabIndex={-1} aria-label="Choose a video to open" onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (file) onUploadVideo(file);
+            }} />
+            <input ref={clipFileRef} className="visually-hidden" type="file" accept="video/*" multiple tabIndex={-1} aria-label="Choose clips to add at the end" onChange={(event) => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = "";
+              if (files.length) onAddClips(files);
+            }} />
+          </section>
+          <section className="editor-section">
+            <div className="section-heading"><span className="section-icon purple"><Film size={15} /></span><div><h3>Your library</h3><p>Saved work and ready-made looks.</p></div></div><button type="button" className="tool-link" onClick={() => onToolAction("my-videos")}>My videos <ChevronRight size={11} /></button><button type="button" className="tool-link" onClick={() => onToolAction("templates")}>Templates <ChevronRight size={11} /></button><button type="button" className="tool-link" onClick={() => onToolAction("transitions")}>Transitions <ChevronRight size={11} /></button><button type="button" className="tool-link" onClick={() => openTool({ tab: "effects", group: "gallery" })}>Visual effects <ChevronRight size={11} /></button><button type="button" className="tool-link" onClick={() => openTool({ tab: "effects", group: "filters" })}>Filters <ChevronRight size={11} /></button></section>
+        </div>
+        <div className="editor-group" hidden={openGroups.media !== "ai"}>
+          <AiMediaStudio onAttach={onAttachAiMedia} />
+        </div>
+      </div>
+
+      <div className="editor-tab-content" id="editor-panel-ai" role="tabpanel" aria-labelledby="editor-tab-ai" tabIndex={0} hidden={activeTab !== "ai"}>
+        <GroupNav tab="ai" value={openGroups.ai} onChange={(group) => openGroup("ai", group)} />
+        <div className="editor-group" hidden={openGroups.ai !== "edit"}>
+          <EditorAgent context={editorAgentContext} disabledReason={editorAgentDisabledReason} onApply={onApplyEditorAgentActions} />
+        </div>
+        <div className="editor-group" hidden={openGroups.ai !== "insights"}>
+          <TranscriptAnalysisPanel transcriptText={transcriptText} />
+        </div>
+      </div>
+
+      <div className="editor-tab-content" id="editor-panel-settings" role="tabpanel" aria-labelledby="editor-tab-settings" tabIndex={0} hidden={activeTab !== "settings"}>
+        <section id="tool-project" className="editor-section">
+          <div className="section-heading"><span className="section-icon coral"><Crop size={15} /></span><div><h3>Project & video</h3><p>The shape and picture of your finished video.</p></div></div>
           <label className="field-label" htmlFor="video-aspect-ratio">Output aspect ratio</label>
           <div className="select-wrap">
             <select id="video-aspect-ratio" value={videoTransform.aspectRatio} onFocus={onTransformEditStart} onChange={(event) => onVideoTransformChange({ ...videoTransform, aspectRatio: event.target.value as VideoTransform["aspectRatio"] })}>
@@ -975,139 +1226,21 @@ export function EditorPanel(props: Props) {
               <option value="4:5">4:5 · Portrait feed</option>
             </select>
           </div>
-          <label className="motion-range">
-            <span><b>Crop zoom</b><output>{videoTransform.cropZoom.toFixed(2)}×</output></span>
-            <input type="range" min="1" max="2" step="0.01" value={videoTransform.cropZoom} onPointerDown={onTransformEditStart} onKeyDown={(event) => { if (event.key.startsWith("Arrow")) onTransformEditStart(); }} onChange={(event) => onVideoTransformChange({ ...videoTransform, cropZoom: Number(event.target.value) })} />
-          </label>
-          <div className="motion-range-grid">
-            <label className="motion-range"><span><b>Crop left / right</b><output>{videoTransform.cropX.toFixed(1)}</output></span><input type="range" min="-1" max="1" step="0.01" value={videoTransform.cropX} onPointerDown={onTransformEditStart} onKeyDown={(event) => { if (event.key.startsWith("Arrow")) onTransformEditStart(); }} onChange={(event) => onVideoTransformChange({ ...videoTransform, cropX: Number(event.target.value) })} /></label>
-            <label className="motion-range"><span><b>Crop up / down</b><output>{videoTransform.cropY.toFixed(1)}</output></span><input type="range" min="-1" max="1" step="0.01" value={videoTransform.cropY} onPointerDown={onTransformEditStart} onKeyDown={(event) => { if (event.key.startsWith("Arrow")) onTransformEditStart(); }} onChange={(event) => onVideoTransformChange({ ...videoTransform, cropY: Number(event.target.value) })} /></label>
+          <div className="editor-settings-list">
+          <div className="editor-setting-row">
+            <div className="editor-setting-copy"><strong id="video-picture-title">Video picture</strong><small>Show or hide the video in your edit.</small></div>
+            <button type="button" className="setting-switch" role="switch" aria-labelledby="video-picture-title" aria-checked={!videoDisabled} onClick={onVideoDisableToggle} />
+          </div>
           </div>
         </section>
-
-        <section className="editor-section video-transform-section">
-          <div className="section-heading"><span className="section-icon amber"><Gauge size={15} /></span><div><h3>Whole video speed</h3><p>Changes everything, including music. For slow motion on one clip, click it on the timeline and use Clip speed.</p></div></div>
-          <label className="field-label" htmlFor="video-speed">Speed</label>
-          <div className="select-wrap">
-            <select id="video-speed" value={videoTransform.speed} onFocus={onTransformEditStart} onChange={(event) => onVideoTransformChange({ ...videoTransform, speed: Number(event.target.value) })}>
-              {[0.25, 0.5, 0.75, 1, 1.25, 1.5, 2].map((speed) => <option value={speed} key={speed}>{speed}×{speed === 1 ? " · Normal" : speed < 1 ? " · Slow motion" : " · Fast"}</option>)}
-            </select>
-          </div>
+        <section className="editor-section">
+          <div className="section-heading"><span className="section-icon mint"><Download size={15} /></span><div><h3>Output & export</h3><p>Recordings and edited exports use the same file type.</p></div></div>
+          <p className="caption-list-hint">Current format: {outputFormat.toUpperCase()}</p>
+          <button type="button" className="tool-link" onClick={() => onToolAction("recorder")}>Change format in the recorder <ChevronRight size={11} /></button><button type="button" className="tool-link" onClick={() => onToolAction("export")}>Export <ChevronRight size={11} /></button>
         </section>
-
-        <section className="editor-section video-transform-section">
-          <div className="section-heading"><span className="section-icon mint"><Move3d size={15} /></span><div><h3>3D motion keyframes</h3><p>Animate framing and perspective from the first to last frame.</p></div></div>
-          <div className="motion-keyframe-grid">
-            {(["motionStart", "motionEnd"] as const).map((frame) => (
-              <div className="motion-keyframe-column" key={frame}>
-                <strong>{frame === "motionStart" ? "Start keyframe" : "End keyframe"}</strong>
-                {motionProperties.map((property) => (
-                  <label className="motion-range" key={property.id}>
-                    <span><b>{property.label}</b><output>{videoTransform[frame][property.id]}{property.suffix}</output></span>
-                    <input
-                      type="range"
-                      min={property.min}
-                      max={property.max}
-                      step={property.step}
-                      value={videoTransform[frame][property.id]}
-                      onPointerDown={onTransformEditStart}
-                      onKeyDown={(event) => { if (event.key.startsWith("Arrow")) onTransformEditStart(); }}
-                      onChange={(event) => updateMotion(frame, property.id, Number(event.target.value))}
-                    />
-                  </label>
-                ))}
-              </div>
-            ))}
-          </div>
-          <label className="editor-setting-row stabilization-toggle">
-            <span className="editor-setting-copy"><strong>Stabilization crop</strong><small>Apply a small safety crop to reduce edge exposure during motion.</small></span>
-            <input
-              type="checkbox"
-              checked={videoTransform.stabilization}
-              onFocus={onTransformEditStart}
-              onChange={(event) => onVideoTransformChange({ ...videoTransform, stabilization: event.target.checked })}
-            />
-          </label>
-          <p className="caption-list-hint">The editor interpolates each property across the clip. Set matching start and end values for a static crop.</p>
+        <section className="editor-section">
+          <div className="section-heading"><span className="section-icon amber"><CircleHelp size={15} /></span><div><h3>App</h3><p>Languages are under Captions.</p></div></div><button type="button" className="tool-link" onClick={() => onToolAction("help")}>Help center <ChevronRight size={11} /></button>
         </section>
-      </div>
-
-      <div className="editor-tab-content" id="editor-panel-color" role="tabpanel" aria-labelledby="editor-tab-color" tabIndex={0} hidden={activeTab !== "color"}>
-        <ColorGradePanel value={colorGrade} videoRef={videoRef} onChange={onColorGradeChange} onEditStart={onColorGradeEditStart} />
-      </div>
-
-      <div className="editor-tab-content" id="editor-panel-style" role="tabpanel" aria-labelledby="editor-tab-style" tabIndex={0} hidden={activeTab !== "style"}>
-      <section className="editor-section style-section">
-        <div className="section-heading"><span className="section-icon coral"><WandSparkles size={15} /></span><div><h3>Caption style</h3><p>Make every word stand out.</p></div></div>
-        <div className="style-options" role="group" aria-label="Caption appearance">
-          {styleOptions.map((option) => (
-            <button type="button" className={`style-option${captionStyle === option.id ? " selected" : ""}`} key={option.id} onClick={() => onCaptionStyleChange(option.id)} aria-pressed={captionStyle === option.id}>
-              <span className={`style-demo ${option.className}`}><span>Make it</span><b>matter</b></span>
-              <span className="style-name">{option.name}{captionStyle === option.id && <Check size={11} />}</span>
-            </button>
-          ))}
-        </div>
-        <CaptionCustomizer
-          captions={captions}
-          selectedCaptionId={selectedCaptionId}
-          activeCaptionId={activeCaptionId}
-          value={captionCustomization}
-          onChange={onCaptionCustomizationChange}
-        />
-      </section>
-
-      <section className="editor-section filter-section">
-        <div className="section-heading"><span className="section-icon amber"><Sparkles size={15} /></span><div><h3>Quick filters</h3><p>A little mood goes a long way.</p></div></div>
-        <div className="filter-options" role="group" aria-label="Video color filter">
-          {filterOptions.map((option) => <button key={option.id} type="button" className={`filter-option${videoFilter === option.id ? " selected" : ""}`} onClick={() => onVideoFilterChange(option.id)} aria-pressed={videoFilter === option.id}><span className={`filter-chip ${option.className}`} /><span>{option.name}</span></button>)}
-        </div>
-      </section>
-          <section className="editor-section audio-cleanup-section">
-            <div className="editor-setting-row">
-              <div className="editor-setting-copy">
-                <strong>Noise reduction</strong>
-                <small>Clean background noise on this device. Your original audio stays available.</small>
-              </div>
-              <div className="editor-setting-actions">
-                {hasCleanedAudio && <button type="button" className="setting-action-button secondary" onClick={onClearCleanedAudio} disabled={isCleaningAudio}><Volume2 size={12} /> Use original</button>}
-                <button type="button" className="setting-action-button" onClick={onCleanAudio} disabled={!canCleanAudio || isCleaningAudio || voiceoverRecording}>
-                  <WandSparkles size={12} /> {isCleaningAudio ? cleanAudioPercent === null ? "Preparing…" : `Cleaning · ${cleanAudioPercent}%` : hasCleanedAudio ? "Clean again" : "Clean audio"}
-                </button>
-              </div>
-            </div>
-            {cleanAudioError && <p className="inline-error voice-track-error" role="alert">{cleanAudioError}</p>}
-          </section>
-      </div>
-
-      <div className="editor-tab-content" id="editor-panel-voice" role="tabpanel" aria-labelledby="editor-tab-voice" tabIndex={0} hidden={activeTab !== "voice"}>
-      <VoiceoverStudio
-        captions={captions}
-        sourceLanguage={sourceLanguage}
-        targetLanguage={targetLanguage}
-        translationEnabled={translationEnabled}
-        projectId={projectId}
-        canGenerate={voiceGenerationEnabled}
-        separatingAudio={voiceSeparationInProgress}
-        playhead={playhead}
-        canPreviewVoiceover={canPreviewVoiceover}
-        voicePreviewPlaying={voicePreviewPlaying}
-        onPreviewVoiceover={onPreviewVoiceover}
-        onPlaybackHandlerChange={onVoicePlaybackHandlerChange}
-        onVoiceSelectionChange={onVoiceSelectionChange}
-        onGenerated={onAiVoiceoverGenerated}
-      />
-      </div>
-
-      <div className="editor-tab-content" id="editor-panel-ai-media" role="tabpanel" aria-labelledby="editor-tab-ai-media" tabIndex={0} hidden={activeTab !== "ai-media"}>
-        <AiMediaStudio onAttach={onAttachAiMedia} />
-      </div>
-
-      <div className="editor-tab-content" id="editor-panel-ai-edit" role="tabpanel" aria-labelledby="editor-tab-ai-edit" tabIndex={0} hidden={activeTab !== "ai-edit"}>
-        <EditorAgent context={editorAgentContext} disabledReason={editorAgentDisabledReason} onApply={onApplyEditorAgentActions} />
-      </div>
-
-      <div className="editor-tab-content" id="editor-panel-ai-insights" role="tabpanel" aria-labelledby="editor-tab-ai-insights" tabIndex={0} hidden={activeTab !== "ai-insights"}>
-        <TranscriptAnalysisPanel transcriptText={transcriptText} />
       </div>
 
     </aside>
