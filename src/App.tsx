@@ -37,7 +37,8 @@ import { revokeHostedVideo, uploadRecordingForSharing, type HostedVideoLink } fr
 import {
   createId, findCaptionAt, findVoiceClipAt, MIN_SEGMENT_DURATION, resolvePlayableTime, sortCaptions,
 } from "./lib/timeline";
-import { DEFAULT_VIDEO_COLOR_GRADE, DEFAULT_VIDEO_TRANSFORM, type AudioTimelineTrack, type Caption, type RecordedVideo, type RecordedVideoEdits, type VideoColorGrade, type VideoEffectId, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverClip, type VoiceoverSelection } from "./types";
+import { SCENE_DEFAULT_DURATION } from "./lib/visualOverlays";
+import { DEFAULT_VIDEO_COLOR_GRADE, DEFAULT_VIDEO_TRANSFORM, type AudioTimelineTrack, type Caption, type RecordedVideo, type RecordedVideoEdits, type SceneId, type ScenePlacement, type VideoColorGrade, type VideoEffectId, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverClip, type VoiceoverSelection } from "./types";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { supabase } from "./lib/supabase";
 import type { User } from "@supabase/supabase-js";
@@ -159,6 +160,10 @@ function App() {
   const [segments, setSegments] = useState<VideoSegment[]>([]);
   const [transitions, setTransitions] = useState<VideoTransition[]>([]);
   const [visualOverlays, setVisualOverlays] = useState<VisualOverlay[]>([]);
+  /** Increases on every overlay click, so the editor panel opens even when that overlay was already selected. */
+  const [overlaySelectRequest, setOverlaySelectRequest] = useState(0);
+  /** Increases whenever the user asks to edit an overlay's text, so the editor panel can focus it. */
+  const [overlayEditRequest, setOverlayEditRequest] = useState(0);
   const [overlayAssetUrls, setOverlayAssetUrls] = useState<Record<string, string>>({});
   const [originalVolume, setOriginalVolume] = useState(1);
   const [masterVolume, setMasterVolume] = useState(1);
@@ -196,6 +201,8 @@ function App() {
   const [authInitializationError, setAuthInitializationError] = useState("");
   const [signingOut, setSigningOut] = useState(false);
   const [toast, setToast] = useState("");
+  const [toastUndo, setToastUndo] = useState<EditSnapshot | null>(null);
+  const [toastConfirmation, setToastConfirmation] = useState<{ id: string; message: string; confirmLabel: string } | null>(null);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState(false);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
@@ -210,6 +217,7 @@ function App() {
   /** Newest live speech text plus the language pair it should be translated with. */
   const liveTranslationTarget = useRef({ text: "", source: "", target: "" });
   const toastTimer = useRef<number | null>(null);
+  const toastConfirmationResolver = useRef<((confirmed: boolean) => void) | null>(null);
   const exportButtonRef = useRef<HTMLButtonElement>(null);
   const voiceoverAudioRef = useRef<HTMLAudioElement>(null);
   const additionalAudioRefs = useRef(new Map<string, HTMLAudioElement>());
@@ -270,13 +278,16 @@ function App() {
     navigate(APP_PATHS[view]);
   }, [navigate]);
 
-  const notify = useCallback((message: string) => {
+  /** Pass the snapshot saved just before an edit to offer an Undo button for that edit. */
+  const notify = useCallback((message: string, undoSnapshot: EditSnapshot | null = null) => {
     setToast(message);
+    setToastUndo(undoSnapshot);
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => {
       toastTimer.current = null;
       setToast("");
-    }, 3800);
+      setToastUndo(null);
+    }, undoSnapshot ? 8000 : 3800);
   }, []);
 
   const dismissToast = useCallback(() => {
@@ -285,7 +296,32 @@ function App() {
       toastTimer.current = null;
     }
     setToast("");
+    setToastUndo(null);
   }, []);
+
+  const settleToastConfirmation = useCallback((confirmed: boolean) => {
+    const resolve = toastConfirmationResolver.current;
+    if (!resolve) return;
+    toastConfirmationResolver.current = null;
+    setToastConfirmation(null);
+    resolve(confirmed);
+  }, []);
+
+  /** Asks a yes/no question in a toast that stays open until it is answered. A newer question cancels the older one. */
+  const confirmWithToast = useCallback((message: string, confirmLabel: string) => {
+    settleToastConfirmation(false);
+    return new Promise<boolean>((resolve) => {
+      toastConfirmationResolver.current = resolve;
+      setToastConfirmation({ id: createId(), message, confirmLabel });
+    });
+  }, [settleToastConfirmation]);
+
+  // Unlike window.confirm, a toast doesn't block the app, so cancel the question if what it refers to changes.
+  const isExportingEdit = editedExportProgress !== null;
+  useEffect(() => () => settleToastConfirmation(false), [
+    activeMediaUrl, activeView, extractingAudio, isExportingEdit, selectedRecordingId, settleToastConfirmation,
+    studio.captureState, studio.isTranscribing, videoTranscriptionStage, voiceover.isRecording,
+  ]);
 
   const openFloatingRecordingOverlay = useCallback(async () => {
     if (recordingOverlayRef.current) return;
@@ -1419,8 +1455,10 @@ function App() {
     if (!text.trim() || safeEnd <= safeStart) return;
     checkpoint();
     const style = options.style ?? "standard";
+    const id = createId();
+    setSelection({ kind: "overlay", id });
     setVisualOverlays((current) => [...current, {
-      id: createId(),
+      id,
       kind: "text",
       start: safeStart,
       end: safeEnd,
@@ -1432,6 +1470,31 @@ function App() {
       positionY: style === "lower-third" ? 78 : style === "title" ? 32 : 20,
     }]);
   }, [checkpoint, mediaDurationSeconds]);
+
+  const addScene = useCallback((scene: SceneId, placement: ScenePlacement, title: string) => {
+    if (mediaDurationSeconds <= 0) return;
+    const ordered = [...segments].sort((first, second) => first.start - second.start);
+    const first = ordered[0]?.start ?? 0;
+    const last = ordered[ordered.length - 1]?.end ?? mediaDurationSeconds;
+    const start = placement === "intro" ? first
+      : placement === "outro" ? Math.max(first, last - SCENE_DEFAULT_DURATION)
+        : Math.max(first, Math.min(timelineTime, last - 1));
+    const end = Math.min(last, start + SCENE_DEFAULT_DURATION);
+    if (end - start < 0.5) {
+      notify("This video is too short for an intro or outro scene.");
+      return;
+    }
+    checkpoint();
+    const id = createId();
+    setVisualOverlays((current) => [
+      // One intro and one outro at a time: adding another replaces it.
+      ...current.filter((item) => item.kind !== "scene" || placement === "between" || item.placement !== placement),
+      { id, kind: "scene", scene, placement, start, end, text: title.trim(), color: "#ffffff", fontSize: 9, font: "impact", positionX: 50, positionY: 74 },
+    ]);
+    setSelection({ kind: "overlay", id });
+    notify(placement === "intro" ? "Intro added at the start. Press play to see it."
+      : placement === "outro" ? "Outro added at the end." : "Scene added at the playhead.");
+  }, [checkpoint, mediaDurationSeconds, notify, segments, timelineTime]);
 
   const applyEditorAgentActions = useCallback((actions: EditorAgentAction[]) => {
     if (!actions.length) return;
@@ -1485,8 +1548,10 @@ function App() {
     const safeEnd = Math.max(safeStart + 0.1, Math.min(end, mediaDurationSeconds));
     if (safeEnd <= safeStart) return;
     checkpoint();
+    const id = createId();
+    setSelection({ kind: "overlay", id });
     setVisualOverlays((current) => [...current, {
-      id: createId(),
+      id,
       kind: "image",
       start: safeStart,
       end: safeEnd,
@@ -1497,13 +1562,13 @@ function App() {
 
   const attachAiMedia = useCallback(async (file: File, task: AiMediaTask) => {
     if (task === "music-generation") {
-      if (musicTrack.track && !window.confirm("Adding generated music will replace the current background-music track. Continue?")) return false;
+      if (musicTrack.track && !await confirmWithToast("Replace the current background-music track with this generated music?", "Replace")) return false;
       if (!await musicTrack.uploadAudio(file, timelineTime)) throw new Error("Could not add the generated music to the timeline.");
       notify("AI-generated music added to the background-music track.");
       return true;
     }
     if (task === "sound-effects") {
-      if (soundEffectsTrack.track && !window.confirm("Adding a generated sound effect will replace the current sound-effects track. Continue?")) return false;
+      if (soundEffectsTrack.track && !await confirmWithToast("Replace the current sound-effects track with this generated sound effect?", "Replace")) return false;
       if (!await soundEffectsTrack.uploadAudio(file, timelineTime)) throw new Error("Could not add the generated sound effect to the timeline.");
       notify("AI-generated sound effect added to the timeline.");
       return true;
@@ -1516,7 +1581,7 @@ function App() {
       return true;
     }
     return false;
-  }, [addImageOverlay, mediaDurationSeconds, musicTrack.track, musicTrack.uploadAudio, notify, soundEffectsTrack.track, soundEffectsTrack.uploadAudio, timelineTime]);
+  }, [addImageOverlay, confirmWithToast, mediaDurationSeconds, musicTrack.track, musicTrack.uploadAudio, notify, soundEffectsTrack.track, soundEffectsTrack.uploadAudio, timelineTime]);
 
   const handleTimelineAssetDrop = useCallback(async (files: File[], time: number) => {
     const videoFiles = files.filter((file) => file.type.startsWith("video/"));
@@ -1607,7 +1672,9 @@ function App() {
       studio.removeCaption(id);
     });
     if (selection?.kind === "caption" && uniqueIds.includes(selection.id)) setSelection(null);
-  }, [abortCaptionTranslation, checkpoint, selection, studio.removeCaption]);
+    const { past } = historyRef.current;
+    notify(`${uniqueIds.length} ${uniqueIds.length === 1 ? "caption" : "captions"} deleted.`, past[past.length - 1]);
+  }, [abortCaptionTranslation, checkpoint, notify, selection, studio.removeCaption]);
 
   const splitCaptionAt = useCallback((id: number, at: number) => {
     checkpoint();
@@ -1653,7 +1720,7 @@ function App() {
   const transcribeLoadedVideo = useCallback(async () => {
     if (!activeMediaUrl || studio.captureState !== "idle" || studio.isTranscribing || voiceover.isRecording
       || editedExportProgress !== null || extractingAudio || videoTranscriptionStage) return;
-    if (studio.captions.length > 0 && !window.confirm("Replace the current captions with a new transcript of this video?")) return;
+    if (studio.captions.length > 0 && !await confirmWithToast("Replace the current captions with a new transcript of this video?", "Replace")) return;
     const sourceUrl = activeMediaUrl;
     const recordingId = selectedRecording?.id ?? null;
     const requestIsCurrent = () => activeMediaUrlRef.current === sourceUrl && selectedRecordingIdRef.current === recordingId;
@@ -1679,7 +1746,7 @@ function App() {
       setVideoTranscriptionStage(null);
     }
   }, [
-    activeMediaUrl, checkpoint, notify, studio.captureState, studio.captions.length, studio.isTranscribing,
+    activeMediaUrl, checkpoint, confirmWithToast, notify, studio.captureState, studio.captions.length, studio.isTranscribing,
     selectedRecording?.id, studio.loadCaptions, studio.setMediaError, studio.sourceLanguage, voiceover.isRecording,
     editedExportProgress, extractingAudio, videoTranscriptionStage,
   ]);
@@ -2186,6 +2253,16 @@ function App() {
                 selectedOverlayId={selection?.kind === "overlay" ? selection.id : null}
                 onOverlayPositionChange={(id, positionX, positionY) => updateOverlay(id, { positionX, positionY })}
                 onOverlayEditStart={checkpoint}
+                onOverlaySelect={(id) => {
+                  setSelection({ kind: "overlay", id });
+                  setOverlaySelectRequest((current) => current + 1);
+                }}
+                onOverlayEdit={(id) => {
+                  setSelection({ kind: "overlay", id });
+                  setOverlayEditRequest((current) => current + 1);
+                }}
+                onOverlayDelete={deleteOverlay}
+                onOverlayFontSizeChange={(id, fontSize) => updateOverlay(id, { fontSize })}
                 effectsUnavailableReason={effectsUnavailableReason}
                 volume={clipAudioMuted || aiVoicePreviewPlaying ? 0 : originalVolume * masterVolume}
                 videoDisabled={videoDisabled}
@@ -2392,7 +2469,10 @@ function App() {
                 onRedo={redo}
                 onCheckpoint={checkpoint}
                 onNotify={notify}
-                onSelectionChange={changeSelection}
+                onSelectionChange={(next) => {
+                  changeSelection(next);
+                  if (next?.kind === "overlay") setOverlaySelectRequest((current) => current + 1);
+                }}
                 onAddCaption={addManualCaption}
                 onSeek={seekTimeline}
                 onTogglePlayback={() => void toggleTimelinePlayback()}
@@ -2408,6 +2488,7 @@ function App() {
                 onCaptionTimingChange={studio.updateCaptionTiming}
                 onSplitCaption={splitCaptionAt}
                 onDeleteCaption={deleteCaption}
+                onDeleteAllCaptions={() => deleteCaptions(studio.captions.map((item) => item.id))}
                 onAssetDrop={handleTimelineAssetDrop}
                 onOverlayTimingChange={(id, start, end) => updateOverlay(id, { start, end })}
                 onOverlayDelete={deleteOverlay}
@@ -2559,6 +2640,10 @@ function App() {
               onCaptionBulkDelete={deleteCaptions}
               onAddCaption={addManualCaption}
               onAddTextOverlay={addTextOverlay}
+              onAddScene={addScene}
+              selectedOverlayId={selection?.kind === "overlay" ? selection.id : null}
+              overlayEditRequest={overlayEditRequest}
+              overlaySelectRequest={overlaySelectRequest}
               onAddImageOverlay={addImageOverlay}
               onUpdateOverlay={updateOverlay}
               onDeleteOverlay={deleteOverlay}
@@ -2599,15 +2684,36 @@ function App() {
         onClose={() => setActiveShare(null)}
         onRevoke={() => void revokeShareLink()}
       />}
-      {toast && (
-        <div className="toast-message" role="status">
-          <span className="toast-check">✓</span>
-          <span className="toast-text">{toast}</span>
-          <button type="button" className="toast-close" onClick={dismissToast} aria-label="Dismiss notification" title="Dismiss">
-            <X size={13} />
-          </button>
-        </div>
-      )}
+      <div className="toast-stack">
+        {toast && (
+          <div className="toast-message" role="status">
+            <span className="toast-check">✓</span>
+            <span className="toast-text">{toast}</span>
+            {/* Hidden once another edit is made, so it can only undo the edit it was shown for. */}
+            {toastUndo && historyRef.current.past[historyRef.current.past.length - 1] === toastUndo && (
+              <button type="button" className="toast-action primary" onClick={() => { undo(); dismissToast(); }}>Undo</button>
+            )}
+            <button type="button" className="toast-close" onClick={dismissToast} aria-label="Dismiss notification" title="Dismiss">
+              <X size={13} />
+            </button>
+          </div>
+        )}
+        {toastConfirmation && (
+          <div
+            key={toastConfirmation.id}
+            className="toast-message"
+            role="alertdialog"
+            aria-labelledby="toast-confirmation-text"
+            onKeyDown={(event) => {
+              if (event.key === "Escape") settleToastConfirmation(false);
+            }}
+          >
+            <span className="toast-text" id="toast-confirmation-text">{toastConfirmation.message}</span>
+            <button type="button" className="toast-action" autoFocus onClick={() => settleToastConfirmation(false)}>Cancel</button>
+            <button type="button" className="toast-action primary" onClick={() => settleToastConfirmation(true)}>{toastConfirmation.confirmLabel}</button>
+          </div>
+        )}
+      </div>
       <audio ref={voiceoverAudioRef} className="visually-hidden" preload="auto" aria-hidden="true" />
       {additionalAudioTracks.map((track) => (
         <audio

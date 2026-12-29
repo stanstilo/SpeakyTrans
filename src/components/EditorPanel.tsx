@@ -1,9 +1,14 @@
-import { Captions, Check, CircleStop, FileAudio, Globe2, ImagePlus, Mic2, Pause, Play, Sparkles, Trash2, Type, Upload, Volume2, WandSparkles, X, Crop, Gauge, Move3d } from "lucide-react";
+import { Captions, Check, CircleStop, FileAudio, Globe2, ImagePlus, Mic2, Pause, Play, Sparkles, Trash2, Type, Upload, Volume2, WandSparkles, Crop, Gauge, Move3d } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatTimecode, sortCaptions } from "../lib/timeline";
 import { getTranslationLanguageCode, LANGUAGES, TRANSLATION_LANGUAGES } from "../lib/languages";
-import { CAPTION_FONT_OPTIONS } from "../lib/captionText";
-import type { Caption, CaptionCustomization, CaptionStyle, VideoColorGrade, VideoFilter, VideoMotionKeyframe, VideoTransform, VisualOverlay, VisualTextAnimation, VisualTextStyle, VoiceoverSelection, VoiceoverTrack } from "../types";
+import { getCaptionFont } from "../lib/captionText";
+import { FontSelect } from "./FontSelect";
+import { SCENES } from "../lib/cinematicLooks";
+import { OVERLAY_FONT_SIZE_MAX, OVERLAY_FONT_SIZE_MIN, OVERLAY_FONT_SIZE_STEP } from "../lib/visualOverlays";
+import { LookPreview } from "./LookPreview";
+import type { SceneId, ScenePlacement, Caption, CaptionCustomization, CaptionStyle, VideoColorGrade, VideoFilter, VideoMotionKeyframe, VideoTransform, VisualOverlay, VisualTextAnimation, VisualTextStyle, VoiceoverSelection, VoiceoverTrack } from "../types";
+import { BackgroundReplacement } from "./BackgroundReplacement";
 import { CaptionCustomizer } from "./CaptionCustomizer";
 import { ColorGradePanel } from "./ColorGradePanel";
 import { VoiceoverStudio } from "./VoiceoverStudio";
@@ -111,6 +116,10 @@ type Props = {
   onCaptionBulkDelete: (ids: number[]) => void;
   onAddCaption: () => void;
   onAddTextOverlay: (text: string, start: number, end: number, color: string, fontSize: number, options: Pick<VisualOverlay, "font" | "style" | "animation" | "alignment">) => void;
+  onAddScene: (scene: SceneId, placement: ScenePlacement, title: string) => void;
+  selectedOverlayId: string | null;
+  overlayEditRequest: number;
+  overlaySelectRequest: number;
   onAddImageOverlay: (file: File, start: number, end: number) => void;
   onUpdateOverlay: (id: string, update: Partial<VisualOverlay>) => void;
   onDeleteOverlay: (id: string) => void;
@@ -165,7 +174,7 @@ export function EditorPanel(props: Props) {
     onCleanAudio, onClearCleanedAudio,
     onLiveCaptionsToggle,
     voiceGenerationEnabled, voiceSeparationInProgress, projectId, onAiVoiceoverGenerated, onVoiceTrackPlaybackToggle,
-    onAddTextOverlay, onAddImageOverlay, onUpdateOverlay, onDeleteOverlay, onOverlayEditStart, onAttachAiMedia,
+    onAddTextOverlay, onAddScene, selectedOverlayId, overlayEditRequest, overlaySelectRequest, onAddImageOverlay, onUpdateOverlay, onDeleteOverlay, onOverlayEditStart, onAttachAiMedia,
     videoTransform, onVideoTransformChange, onTransformEditStart,
     colorGrade, videoRef, onColorGradeChange, onColorGradeEditStart,
     editorAgentContext, editorAgentDisabledReason, onApplyEditorAgentActions,
@@ -175,6 +184,7 @@ export function EditorPanel(props: Props) {
   const musicFileRef = useRef<HTMLInputElement>(null);
   const soundEffectsFileRef = useRef<HTMLInputElement>(null);
   const overlayImageFileRef = useRef<HTMLInputElement>(null);
+  const overlayListRef = useRef<HTMLDivElement>(null);
   const captionListRef = useRef<HTMLDivElement>(null);
   const selectAllCaptionRef = useRef<HTMLInputElement>(null);
   const [selectedCaptionIds, setSelectedCaptionIds] = useState<Set<number>>(() => new Set());
@@ -190,6 +200,8 @@ export function EditorPanel(props: Props) {
   const [overlayAnimation, setOverlayAnimation] = useState<VisualTextAnimation>("fade");
   const [overlayAlignment, setOverlayAlignment] = useState<NonNullable<VisualOverlay["alignment"]>>("center");
   const [overlayTextDrafts, setOverlayTextDrafts] = useState<Record<string, string>>({});
+  const [sceneChoice, setSceneChoice] = useState<SceneId>("glass-panels");
+  const [sceneTitle, setSceneTitle] = useState("");
   const [soundEffectPreset, setSoundEffectPreset] = useState<SoundEffectPreset>("whoosh");
   const [soundEffectDuration, setSoundEffectDuration] = useState(1);
   const orderedCaptions = sortCaptions(captions);
@@ -223,6 +235,31 @@ export function EditorPanel(props: Props) {
     setSelectedWordIndexes([]);
     setOverlayTextDraft(overlayCaption?.text ?? "");
   }, [overlayCaption?.id]);
+
+  // Selecting an overlay on the video or timeline opens its controls here.
+  useEffect(() => {
+    if (selectedOverlayId) setActiveTab("overlays");
+  }, [selectedOverlayId, overlaySelectRequest]);
+
+  useEffect(() => {
+    if (!selectedOverlayId || activeTab !== "overlays") return;
+    // Scroll only the list, not the page, so the video stays in view.
+    const list = overlayListRef.current;
+    const item = list?.querySelector<HTMLElement>(`[data-overlay-id="${CSS.escape(selectedOverlayId)}"]`);
+    if (list && item) list.scrollTop += item.getBoundingClientRect().top - list.getBoundingClientRect().top;
+  }, [activeTab, selectedOverlayId]);
+
+  useEffect(() => {
+    if (!overlayEditRequest || !selectedOverlayId) return;
+    setActiveTab("overlays");
+    // Wait for the tab to become visible, because hidden fields cannot take focus.
+    const frameId = requestAnimationFrame(() => {
+      const input = overlayListRef.current?.querySelector<HTMLInputElement>(`[data-overlay-id="${CSS.escape(selectedOverlayId)}"] input[type="text"]`);
+      input?.focus();
+      input?.select();
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [overlayEditRequest]);
 
   useEffect(() => {
     setOverlayTextDrafts((current) => Object.fromEntries(
@@ -359,6 +396,7 @@ export function EditorPanel(props: Props) {
       </div>
 
       <div className="editor-tab-content" id="editor-panel-settings" role="tabpanel" aria-labelledby="editor-tab-settings" tabIndex={0} hidden={activeTab !== "settings"}>
+      <BackgroundReplacement value={colorGrade} onChange={onColorGradeChange} onEditStart={onColorGradeEditStart} />
       <section className="editor-section voice-track-section">
         <div className="section-heading"><span className="section-icon blue"><FileAudio size={15} /></span><div><h3>Track controls</h3><p>Record, add, or extract audio for your edit.</p></div></div>
         <div className="voice-track-actions">
@@ -558,7 +596,7 @@ export function EditorPanel(props: Props) {
               </label>
               {selectedIdsInList.length > 0 && (
                 <button type="button" className="caption-bulk-delete" onClick={deleteSelectedCaptions}>
-                  <Trash2 size={11} /> Delete {selectedIdsInList.length} selected
+                  <Trash2 size={11} /> {allCaptionsSelected ? "Delete all" : `Delete ${selectedIdsInList.length} selected`}
                 </button>
               )}
             </div>
@@ -592,7 +630,7 @@ export function EditorPanel(props: Props) {
                     />
                     {item.translation && item.translationLanguage === targetLanguage && <small>{item.translation}</small>}
                   </div>
-                  <button type="button" className="caption-delete" onClick={() => onCaptionDelete(item.id)} aria-label="Delete caption">×</button>
+                  <button type="button" className="caption-delete" onClick={() => onCaptionDelete(item.id)} aria-label={`Delete caption at ${formatTimecode(item.start)}`} title="Delete caption"><Trash2 size={13} /></button>
                 </div>
               ))}
             </div>
@@ -604,6 +642,138 @@ export function EditorPanel(props: Props) {
         </div>
 
         <div className="editor-tab-content" id="editor-panel-overlays" role="tabpanel" aria-labelledby="editor-tab-overlays" tabIndex={0} hidden={activeTab !== "overlays"}>
+          <section className="editor-section overlay-list-section">
+            <div className="caption-list-heading"><div><h3>Your overlays</h3><span>{overlays.length}</span></div></div>
+            {overlays.length === 0 ? <p className="caption-list-hint">Text, images and intro scenes you add appear here, where you can edit or delete them. You can also click text and images on the video.</p> : (
+              <div className="visual-overlay-list" ref={overlayListRef}>
+                {overlays.map((overlay) => (
+                  <div className={`visual-overlay-item${overlay.id === selectedOverlayId ? " selected" : ""}`} key={overlay.id} data-overlay-id={overlay.id}>
+                    <div className="visual-overlay-preview">
+                      {overlay.kind === "image" && overlayAssetUrls[overlay.id]
+                        ? <img src={overlayAssetUrls[overlay.id]} alt="" />
+                        : <span style={{ color: overlay.color ?? "#fff" }}>{overlay.text || (overlay.kind === "scene" ? "Scene" : "Text overlay")}</span>}
+                    </div>
+                    <div className="visual-overlay-fields">
+                      {overlay.kind === "text" ? (
+                        <>
+                          <input
+                            type="text"
+                            aria-label="Edit overlay text"
+                            value={overlayTextDrafts[overlay.id] ?? overlay.text ?? ""}
+                            onFocus={onOverlayEditStart}
+                            onChange={(event) => {
+                              const text = event.target.value;
+                              setOverlayTextDrafts((current) => ({ ...current, [overlay.id]: text }));
+                              if (text.trim()) onUpdateOverlay(overlay.id, { text });
+                            }}
+                            onBlur={(event) => {
+                              if (event.target.value !== overlay.text) onUpdateOverlay(overlay.id, { text: event.target.value });
+                            }}
+                          />
+                          <div className="visual-overlay-layout-fields">
+                            <label>Preset
+                              <select value={overlay.style ?? "standard"} onFocus={onOverlayEditStart} onChange={(event) => {
+                                const style = event.target.value as VisualTextStyle;
+                                onUpdateOverlay(overlay.id, {
+                                  style,
+                                  positionX: style === "lower-third" ? 22 : 50,
+                                  positionY: style === "lower-third" ? 78 : style === "title" ? 32 : 20,
+                                });
+                              }}>
+                                <option value="standard">Standard</option><option value="title">Title</option><option value="lower-third">Lower third</option>
+                              </select>
+                            </label>
+                            <label>Font
+                              <FontSelect value={overlay.font ?? "manrope"} onFocus={onOverlayEditStart} onChange={(font) => onUpdateOverlay(overlay.id, { font })} />
+                            </label>
+                            <label>Align
+                              <select value={overlay.alignment ?? "center"} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { alignment: event.target.value as NonNullable<VisualOverlay["alignment"]> })}>
+                                <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
+                              </select>
+                            </label>
+                            <label>Animate
+                              <select value={overlay.animation ?? "none"} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { animation: event.target.value as VisualTextAnimation })}>
+                                <option value="none">None</option><option value="fade">Fade</option><option value="slide-up">Slide up</option><option value="pop">Pop</option><option value="typewriter">Typewriter</option>
+                              </select>
+                            </label>
+                            <label>Color
+                              <input type="color" value={overlay.color ?? "#ffffff"} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { color: event.target.value })} />
+                            </label>
+                            <label>Size <span>{overlay.fontSize ?? 7}%</span>
+                              <input type="range" min={OVERLAY_FONT_SIZE_MIN} max={OVERLAY_FONT_SIZE_MAX} step={OVERLAY_FONT_SIZE_STEP} value={overlay.fontSize ?? 7} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { fontSize: Number(event.target.value) })} />
+                            </label>
+                            <label className="visual-overlay-position">Horizontal <span>{Math.round(overlay.positionX ?? (overlay.style === "lower-third" ? 22 : 50))}%</span>
+                              <input type="range" min="0" max="100" value={overlay.positionX ?? (overlay.style === "lower-third" ? 22 : 50)} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { positionX: Number(event.target.value) })} />
+                            </label>
+                            <label className="visual-overlay-position">Vertical <span>{Math.round(overlay.positionY ?? (overlay.style === "lower-third" ? 78 : overlay.style === "title" ? 32 : 20))}%</span>
+                              <input type="range" min="0" max="100" value={overlay.positionY ?? (overlay.style === "lower-third" ? 78 : overlay.style === "title" ? 32 : 20)} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { positionY: Number(event.target.value) })} />
+                            </label>
+                          </div>
+                        </>
+                      ) : overlay.kind === "scene" ? (
+                        <>
+                          <input
+                            type="text"
+                            aria-label="Edit scene title"
+                            placeholder="Title (optional)"
+                            value={overlay.text ?? ""}
+                            onFocus={onOverlayEditStart}
+                            onChange={(event) => onUpdateOverlay(overlay.id, { text: event.target.value })}
+                          />
+                          <div className="visual-overlay-layout-fields">
+                            <label>Look
+                              <select value={overlay.scene} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { scene: event.target.value as SceneId })}>
+                                {SCENES.map((scene) => <option value={scene.id} key={scene.id}>{scene.name}</option>)}
+                              </select>
+                            </label>
+                            <label>Font
+                              <FontSelect value={overlay.font ?? "impact"} onFocus={onOverlayEditStart} onChange={(font) => onUpdateOverlay(overlay.id, { font })} />
+                            </label>
+                            <label>Color
+                              <input type="color" value={overlay.color ?? "#ffffff"} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { color: event.target.value })} />
+                            </label>
+                            <label>Size <span>{overlay.fontSize ?? 9}%</span>
+                              <input type="range" min={OVERLAY_FONT_SIZE_MIN} max={20} step={OVERLAY_FONT_SIZE_STEP} value={overlay.fontSize ?? 9} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { fontSize: Number(event.target.value) })} />
+                            </label>
+                            {([["positionX", "Horizontal", 50], ["positionY", "Vertical", 74]] as const).map(([field, label, fallback]) => (
+                              <label className="visual-overlay-position" key={field}>{label} <span>{Math.round(overlay[field] ?? fallback)}%</span>
+                                <input type="range" min="0" max="100" value={overlay[field] ?? fallback} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { [field]: Number(event.target.value) })} />
+                              </label>
+                            ))}
+                          </div>
+                        </>
+                      ) : <strong title={overlay.name}>{overlay.name || "Image"}</strong>}
+                      <div className="visual-overlay-timing">
+                        <label>In <input type="number" min="0" max={durationSeconds} step="0.1" value={overlay.start.toFixed(1)} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { start: Number(event.target.value) })} /></label>
+                        <label>Out <input type="number" min={overlay.start + 0.1} max={durationSeconds} step="0.1" value={overlay.end.toFixed(1)} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { end: Number(event.target.value) })} /></label>
+                      </div>
+                    </div>
+                    <button type="button" className="visual-overlay-delete" onClick={() => onDeleteOverlay(overlay.id)} aria-label="Delete overlay"><Trash2 size={11} /> Delete</button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="editor-section overlay-tools-section">
+            <div className="section-heading"><span className="section-icon amber"><Sparkles size={15} /></span><div><h3>Intro &amp; outro</h3><p>Animated title scenes for the start, the end, or anywhere between.</p></div></div>
+            <label className="field-label" htmlFor="scene-title">Title</label>
+            <input id="scene-title" className="overlay-text-input scene-title-input" type="text" value={sceneTitle} onChange={(event) => setSceneTitle(event.target.value)} placeholder="Worship with me" />
+            <div className="scene-grid" role="group" aria-label="Scene looks">
+              {SCENES.map((scene) => (
+                <button type="button" key={scene.id} className={sceneChoice === scene.id ? "selected" : ""} aria-pressed={sceneChoice === scene.id} title={scene.description} onClick={() => setSceneChoice(scene.id)}>
+                  <LookPreview scene={scene.id} />
+                  <span>{scene.name}</span>
+                </button>
+              ))}
+            </div>
+            <div className="scene-actions">
+              <button type="button" className="overlay-add-button" disabled={durationSeconds <= 0} onClick={() => onAddScene(sceneChoice, "intro", sceneTitle)}>Add as intro</button>
+              <button type="button" className="overlay-add-button" disabled={durationSeconds <= 0} onClick={() => onAddScene(sceneChoice, "outro", sceneTitle)}>Add as outro</button>
+              <button type="button" className="overlay-add-button secondary" disabled={durationSeconds <= 0} onClick={() => onAddScene(sceneChoice, "between", sceneTitle)}>Add at playhead</button>
+            </div>
+          </section>
+
           <section className="editor-section overlay-tools-section">
             <div className="section-heading"><span className="section-icon coral"><Type size={15} /></span><div><h3>Text emphasis</h3><p>Select words from your transcript to create a timed callout.</p></div></div>
             <label className="field-label" htmlFor="overlay-transcript">Transcript phrase</label>
@@ -638,10 +808,11 @@ export function EditorPanel(props: Props) {
               value={overlayTextDraft}
               onChange={(event) => setOverlayTextDraft(event.target.value)}
               placeholder="Type a short phrase"
+              style={{ fontFamily: getCaptionFont(overlayFont).family, fontWeight: getCaptionFont(overlayFont).weight, fontSize: 15 }}
             />
             <div className="overlay-style-row">
               <label>Text color <input type="color" value={overlayColor} onChange={(event) => setOverlayColor(event.target.value)} /></label>
-              <label>Size <span>{overlayFontSize}%</span><input type="range" min="4" max="12" step="1" value={overlayFontSize} onChange={(event) => setOverlayFontSize(Number(event.target.value))} /></label>
+              <label>Size <span>{overlayFontSize}%</span><input type="range" min={OVERLAY_FONT_SIZE_MIN} max={OVERLAY_FONT_SIZE_MAX} step={OVERLAY_FONT_SIZE_STEP} value={overlayFontSize} onChange={(event) => setOverlayFontSize(Number(event.target.value))} /></label>
             </div>
             <div className="overlay-layout-controls">
               <label>Preset
@@ -652,9 +823,7 @@ export function EditorPanel(props: Props) {
                 </select>
               </label>
               <label>Font
-                <select value={overlayFont} onChange={(event) => setOverlayFont(event.target.value as NonNullable<VisualOverlay["font"]>)}>
-                  {CAPTION_FONT_OPTIONS.map((font) => <option value={font.id} key={font.id}>{font.label}</option>)}
-                </select>
+                <FontSelect value={overlayFont} onChange={(font) => setOverlayFont(font)} />
               </label>
               <label>Alignment
                 <select value={overlayAlignment} onChange={(event) => setOverlayAlignment(event.target.value as NonNullable<VisualOverlay["alignment"]>)}>
@@ -708,87 +877,6 @@ export function EditorPanel(props: Props) {
             ><ImagePlus size={12} /> Choose image</button>
           </section>
 
-          <section className="editor-section overlay-list-section">
-            <div className="caption-list-heading"><div><h3>Your overlays</h3><span>{overlays.length}</span></div></div>
-            {overlays.length === 0 ? <p className="caption-list-hint">Overlays appear only during their selected time range. Add a transcript callout or image to get started.</p> : (
-              <div className="visual-overlay-list">
-                {overlays.map((overlay) => (
-                  <div className="visual-overlay-item" key={overlay.id}>
-                    <div className="visual-overlay-preview">
-                      {overlay.kind === "image" && overlayAssetUrls[overlay.id]
-                        ? <img src={overlayAssetUrls[overlay.id]} alt="" />
-                        : <span style={{ color: overlay.color ?? "#fff" }}>{overlay.text || "Text overlay"}</span>}
-                    </div>
-                    <div className="visual-overlay-fields">
-                      {overlay.kind === "text" ? (
-                        <>
-                          <input
-                            type="text"
-                            aria-label="Edit overlay text"
-                            value={overlayTextDrafts[overlay.id] ?? overlay.text ?? ""}
-                            onFocus={onOverlayEditStart}
-                            onChange={(event) => {
-                              const text = event.target.value;
-                              setOverlayTextDrafts((current) => ({ ...current, [overlay.id]: text }));
-                            }}
-                            onBlur={(event) => {
-                              if (event.target.value !== overlay.text) onUpdateOverlay(overlay.id, { text: event.target.value });
-                            }}
-                          />
-                          <div className="visual-overlay-layout-fields">
-                            <label>Preset
-                              <select value={overlay.style ?? "standard"} onFocus={onOverlayEditStart} onChange={(event) => {
-                                const style = event.target.value as VisualTextStyle;
-                                onUpdateOverlay(overlay.id, {
-                                  style,
-                                  positionX: style === "lower-third" ? 22 : 50,
-                                  positionY: style === "lower-third" ? 78 : style === "title" ? 32 : 20,
-                                });
-                              }}>
-                                <option value="standard">Standard</option><option value="title">Title</option><option value="lower-third">Lower third</option>
-                              </select>
-                            </label>
-                            <label>Font
-                              <select value={overlay.font ?? "manrope"} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { font: event.target.value as NonNullable<VisualOverlay["font"]> })}>
-                                {CAPTION_FONT_OPTIONS.map((font) => <option value={font.id} key={font.id}>{font.label}</option>)}
-                              </select>
-                            </label>
-                            <label>Align
-                              <select value={overlay.alignment ?? "center"} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { alignment: event.target.value as NonNullable<VisualOverlay["alignment"]> })}>
-                                <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
-                              </select>
-                            </label>
-                            <label>Animate
-                              <select value={overlay.animation ?? "none"} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { animation: event.target.value as VisualTextAnimation })}>
-                                <option value="none">None</option><option value="fade">Fade</option><option value="slide-up">Slide up</option><option value="pop">Pop</option><option value="typewriter">Typewriter</option>
-                              </select>
-                            </label>
-                            <label>Color
-                              <input type="color" value={overlay.color ?? "#ffffff"} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { color: event.target.value })} />
-                            </label>
-                            <label>Size <span>{overlay.fontSize ?? 7}%</span>
-                              <input type="range" min="4" max="12" step="1" value={overlay.fontSize ?? 7} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { fontSize: Number(event.target.value) })} />
-                            </label>
-                            <label className="visual-overlay-position">Horizontal <span>{Math.round(overlay.positionX ?? (overlay.style === "lower-third" ? 22 : 50))}%</span>
-                              <input type="range" min="0" max="100" value={overlay.positionX ?? (overlay.style === "lower-third" ? 22 : 50)} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { positionX: Number(event.target.value) })} />
-                            </label>
-                            <label className="visual-overlay-position">Vertical <span>{Math.round(overlay.positionY ?? (overlay.style === "lower-third" ? 78 : overlay.style === "title" ? 32 : 20))}%</span>
-                              <input type="range" min="0" max="100" value={overlay.positionY ?? (overlay.style === "lower-third" ? 78 : overlay.style === "title" ? 32 : 20)} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { positionY: Number(event.target.value) })} />
-                            </label>
-                          </div>
-                        </>
-                      ) : <strong title={overlay.name}>{overlay.name || "Image"}</strong>}
-                      <div className="visual-overlay-timing">
-                        <label>In <input type="number" min="0" max={durationSeconds} step="0.1" value={overlay.start.toFixed(1)} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { start: Number(event.target.value) })} /></label>
-                        <label>Out <input type="number" min={overlay.start + 0.1} max={durationSeconds} step="0.1" value={overlay.end.toFixed(1)} onFocus={onOverlayEditStart} onChange={(event) => onUpdateOverlay(overlay.id, { end: Number(event.target.value) })} /></label>
-                      </div>
-                    </div>
-                    <button type="button" className="visual-overlay-delete" onClick={() => onDeleteOverlay(overlay.id)} aria-label="Delete overlay"><X size={12} /></button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
         </div>
 
       <div className="editor-tab-content" id="editor-panel-motion" role="tabpanel" aria-labelledby="editor-tab-motion" tabIndex={0} hidden={activeTab !== "motion"}>

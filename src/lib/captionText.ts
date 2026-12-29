@@ -35,12 +35,47 @@ export function createDefaultCaptionCustomization(): CaptionCustomization {
   };
 }
 
-export const CAPTION_FONT_OPTIONS: { id: CaptionFont; label: string; family: string; weight: number }[] = [
-  { id: "dm-sans", label: "DM Sans · Clean", family: '"DM Sans", "Noto Sans", Arial, sans-serif', weight: 700 },
-  { id: "manrope", label: "Manrope · Modern", family: '"Manrope", "DM Sans", sans-serif', weight: 800 },
-  { id: "noto-sans", label: "Noto Sans · Subtitle", family: '"Noto Sans", "Noto Sans Arabic", "Noto Sans Bengali", "Noto Sans Devanagari", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans Telugu", "Noto Sans Thai", sans-serif', weight: 700 },
-  { id: "arial", label: "Arial · Classic", family: 'Arial, "Segoe UI", sans-serif', weight: 700 },
-  { id: "impact", label: "Impact · Display", family: 'Impact, "Arial Black", sans-serif', weight: 800 },
+export const CAPTION_FONT_GROUPS = ["Standard", "Bold", "Elegant", "Script & handwriting", "Fun & themed"] as const;
+export type CaptionFontGroup = typeof CAPTION_FONT_GROUPS[number];
+
+export const CAPTION_FONT_OPTIONS: {
+  id: CaptionFont;
+  label: string;
+  group: CaptionFontGroup;
+  family: string;
+  weight: number;
+  /** Heavier weight for titles. Leave out for fonts that only come in one weight, or the browser smears them. */
+  titleWeight?: number;
+}[] = [
+  { id: "dm-sans", label: "DM Sans · Clean", group: "Standard", family: '"DM Sans", "Noto Sans", Arial, sans-serif', weight: 700, titleWeight: 900 },
+  { id: "manrope", label: "Manrope · Modern", group: "Standard", family: '"Manrope", "DM Sans", sans-serif', weight: 800, titleWeight: 900 },
+  { id: "noto-sans", label: "Noto Sans · Subtitle", group: "Standard", family: '"Noto Sans", "Noto Sans Arabic", "Noto Sans Bengali", "Noto Sans Devanagari", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans Telugu", "Noto Sans Thai", sans-serif', weight: 700, titleWeight: 900 },
+  { id: "arial", label: "Arial · Classic", group: "Standard", family: 'Arial, "Segoe UI", sans-serif', weight: 700, titleWeight: 900 },
+  { id: "impact", label: "Impact · Display", group: "Standard", family: 'Impact, "Arial Black", sans-serif', weight: 400 },
+  { id: "anton", label: "Anton", group: "Bold", family: '"Anton", "Noto Sans", sans-serif', weight: 400 },
+  { id: "bebas-neue", label: "Bebas Neue", group: "Bold", family: '"Bebas Neue", "Noto Sans", sans-serif', weight: 400 },
+  { id: "oswald", label: "Oswald", group: "Bold", family: '"Oswald", "Noto Sans", sans-serif', weight: 700 },
+  { id: "montserrat", label: "Montserrat", group: "Bold", family: '"Montserrat", "Noto Sans", sans-serif', weight: 800 },
+  { id: "poppins", label: "Poppins", group: "Bold", family: '"Poppins", "Noto Sans", sans-serif', weight: 800 },
+  { id: "archivo-black", label: "Archivo Black", group: "Bold", family: '"Archivo Black", "Noto Sans", sans-serif', weight: 400 },
+  { id: "league-spartan", label: "League Spartan", group: "Bold", family: '"League Spartan", "Noto Sans", sans-serif', weight: 800 },
+  { id: "playfair-display", label: "Playfair Display", group: "Elegant", family: '"Playfair Display", "Noto Sans", serif', weight: 800 },
+  { id: "cinzel", label: "Cinzel", group: "Elegant", family: '"Cinzel", "Noto Sans", serif', weight: 700 },
+  { id: "cormorant-garamond", label: "Cormorant Garamond", group: "Elegant", family: '"Cormorant Garamond", "Noto Sans", serif', weight: 700 },
+  { id: "dm-serif-display", label: "DM Serif Display", group: "Elegant", family: '"DM Serif Display", "Noto Sans", serif', weight: 400 },
+  { id: "abril-fatface", label: "Abril Fatface", group: "Elegant", family: '"Abril Fatface", "Noto Sans", serif', weight: 400 },
+  { id: "great-vibes", label: "Great Vibes", group: "Script & handwriting", family: '"Great Vibes", "Noto Sans", cursive', weight: 400 },
+  { id: "dancing-script", label: "Dancing Script", group: "Script & handwriting", family: '"Dancing Script", "Noto Sans", cursive', weight: 700 },
+  { id: "pacifico", label: "Pacifico", group: "Script & handwriting", family: '"Pacifico", "Noto Sans", cursive', weight: 400 },
+  { id: "lobster", label: "Lobster", group: "Script & handwriting", family: '"Lobster", "Noto Sans", cursive', weight: 400 },
+  { id: "satisfy", label: "Satisfy", group: "Script & handwriting", family: '"Satisfy", "Noto Sans", cursive', weight: 400 },
+  { id: "caveat", label: "Caveat", group: "Script & handwriting", family: '"Caveat", "Noto Sans", cursive', weight: 700 },
+  { id: "permanent-marker", label: "Permanent Marker", group: "Script & handwriting", family: '"Permanent Marker", "Noto Sans", cursive', weight: 400 },
+  { id: "bangers", label: "Bangers", group: "Fun & themed", family: '"Bangers", "Noto Sans", sans-serif', weight: 400 },
+  { id: "fredoka", label: "Fredoka", group: "Fun & themed", family: '"Fredoka", "Noto Sans", sans-serif', weight: 600 },
+  { id: "righteous", label: "Righteous", group: "Fun & themed", family: '"Righteous", "Noto Sans", sans-serif', weight: 400 },
+  { id: "orbitron", label: "Orbitron", group: "Fun & themed", family: '"Orbitron", "Noto Sans", sans-serif', weight: 800 },
+  { id: "special-elite", label: "Special Elite", group: "Fun & themed", family: '"Special Elite", "Noto Sans", sans-serif', weight: 400 },
 ];
 
 export function getCaptionFont(font: CaptionFont) {

@@ -10,7 +10,10 @@ import {
   getCaptionWordTiming,
   isCaptionWordEmphasized,
 } from "../lib/captionText";
-import { createBackgroundMaskCanvas, drawBackgroundRemovedFrame, segmentVideoFrame } from "../lib/backgroundRemoval";
+import { SceneLayer } from "./SceneLayer";
+import { OVERLAY_FONT_SIZE_MAX, OVERLAY_FONT_SIZE_MIN, OVERLAY_FONT_SIZE_STEP } from "../lib/visualOverlays";
+import { setAudioDelay } from "../lib/audioDelay";
+import { drawForegroundFrame, ForegroundTracker, getPlaybackDelay, settlePlaybackDelay } from "../lib/backgroundRemoval";
 import { resolveMediaDuration } from "../lib/renderEditedVideo";
 import { applyVideoPixelEffects, getCombinedVideoFilter, getVideoEffectTransform, getVideoOverlayEffects, hasCanvasVideoEffects, hasVideoEffect, VIDEO_EFFECTS, VIDEO_EFFECT_CATEGORIES, type VideoEffectCategory } from "../lib/videoEffects";
 import { drawVideoTransition, findActiveTransition, getTransitionDurationForJoin } from "../lib/videoTransitions";
@@ -35,6 +38,19 @@ type CaptionResizeSession = {
 function getPreviewVideoFilter(videoFilter: VideoFilter, effects: VideoEffectId[], colorGrade: VideoColorGrade) {
   const base = getCombinedVideoFilter(videoFilter, effects);
   return [base === "none" ? "" : base, getColorGradeFilter(colorGrade)].filter(Boolean).join(" ") || "none";
+}
+
+/**
+ * Canvas pixels per CSS pixel, so the preview stays sharp on high-density screens. Pixel-by-pixel edits are
+ * too slow for the extra detail.
+ */
+function getPreviewPixelRatio(readsPixels: boolean) {
+  return readsPixels ? 1 : Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+}
+
+/** Canvas filters measure blur in canvas pixels, so scale it to look the same at any pixel ratio. */
+function scaleFilterLengths(filter: string, ratio: number) {
+  return ratio === 1 ? filter : filter.replace(/([\d.]+)px/g, (_, length: string) => `${Number(length) * ratio}px`);
 }
 
 type Props = {
@@ -62,6 +78,10 @@ type Props = {
   selectedOverlayId: string | null;
   onOverlayPositionChange: (id: string, positionX: number, positionY: number) => void;
   onOverlayEditStart: () => void;
+  onOverlaySelect: (id: string) => void;
+  onOverlayEdit: (id: string) => void;
+  onOverlayDelete: (id: string) => void;
+  onOverlayFontSizeChange: (id: string, fontSize: number) => void;
   effectsUnavailableReason: string | null;
   volume: number;
   videoDisabled: boolean;
@@ -85,6 +105,19 @@ type Props = {
   onError: (message: string) => void;
   onUnsupportedMedia: (sourceUrl: string) => boolean;
 };
+
+/** Keeps one tracker per loaded video so re-renders never drop its current cutout. */
+function getForegroundTracker(
+  ref: { current: { mediaUrl: string; tracker: ForegroundTracker } | null },
+  mediaUrl: string,
+  video: HTMLVideoElement,
+) {
+  if (ref.current?.mediaUrl !== mediaUrl) {
+    ref.current?.tracker.reset();
+    ref.current = { mediaUrl, tracker: new ForegroundTracker(video, 1280) };
+  }
+  return ref.current.tracker;
+}
 
 export function VideoCanvas({
   videoRef,
@@ -111,6 +144,10 @@ export function VideoCanvas({
   selectedOverlayId,
   onOverlayPositionChange,
   onOverlayEditStart,
+  onOverlaySelect,
+  onOverlayEdit,
+  onOverlayDelete,
+  onOverlayFontSizeChange,
   effectsUnavailableReason,
   volume,
   videoDisabled,
@@ -136,6 +173,7 @@ export function VideoCanvas({
 }: Props) {
   const [playing, setPlaying] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fullscreenExitVisible, setFullscreenExitVisible] = useState(false);
   const [replacementBackground, setReplacementBackground] = useState<HTMLImageElement | null>(null);
   const [effectsGalleryOpen, setEffectsGalleryOpen] = useState(false);
   const [backgroundRemovalLoading, setBackgroundRemovalLoading] = useState(false);
@@ -144,11 +182,15 @@ export function VideoCanvas({
   const [captionBounds, setCaptionBounds] = useState<CaptionBounds | null>(null);
   const [captionZoom, setCaptionZoom] = useState(1);
   const [frameSize, setFrameSize] = useState({ width: 0, height: 0 });
-  const overlayDragRef = useRef<{ id: string; pointerId: number } | null>(null);
+  const overlayDragRef = useRef<{ id: string; pointerId: number; startX: number; startY: number; moved: boolean } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
+  const fullscreenExitRef = useRef<HTMLButtonElement>(null);
   const transitionCanvasRef = useRef<HTMLCanvasElement>(null);
   const backgroundRemovalCanvasRef = useRef<HTMLCanvasElement>(null);
+  /** Outlives preview re-renders so play, pause, or a settings change never drops the current cutout. */
+  const foregroundTrackerRef = useRef<{ mediaUrl: string; tracker: ForegroundTracker } | null>(null);
+  const incomingTrackerRef = useRef<{ mediaUrl: string; tracker: ForegroundTracker } | null>(null);
   const transitionVideoRef = useRef<HTMLVideoElement>(null);
   const transitionTailVideoRef = useRef<HTMLVideoElement>(null);
   const cameraPreviewRef = useRef<HTMLVideoElement>(null);
@@ -184,8 +226,13 @@ export function VideoCanvas({
   const resolvingDuration = useRef(false);
   const removeBackground = hasVideoEffect(videoEffects, "remove-background");
   const advancedColorGrade = hasAdvancedColorGrade(colorGrade);
-  const replaceBackground = Boolean(colorGrade.backgroundImage && replacementBackground);
-  const processedCanvasActive = removeBackground || replaceBackground || advancedColorGrade || hasCanvasVideoEffects(videoEffects)
+  // Choosing a replacement always removes the original first, even while the new image is still loading.
+  const usesCutout = removeBackground || Boolean(colorGrade.backgroundImage);
+  // Pixel-level edits read every frame back, which needs a CPU canvas. A canvas can't switch modes after its
+  // first use, so this is also the React key that swaps in a new element.
+  const readsPixels = advancedColorGrade || hasCanvasVideoEffects(videoEffects);
+  const canvasMode = readsPixels ? "cpu" : "gpu";
+  const processedCanvasActive = usesCutout || readsPixels
     || hasVideoEffect(videoEffects, "stop-motion");
   const motion = getVideoMotionAtTime(videoTransform, currentTime, videoRef.current?.duration ?? 0);
 
@@ -219,6 +266,29 @@ export function VideoCanvas({
     document.addEventListener("fullscreenchange", updateFullscreen);
     return () => document.removeEventListener("fullscreenchange", updateFullscreen);
   }, []);
+
+  // Show the exit control only around user activity so it never lingers over the captions.
+  useEffect(() => {
+    if (!isFullscreen) return;
+    let hideTimer = 0;
+    const reveal = () => {
+      setFullscreenExitVisible(true);
+      window.clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(() => {
+        if (!fullscreenExitRef.current?.matches(":hover")) setFullscreenExitVisible(false);
+      }, 2500);
+    };
+    reveal();
+    document.addEventListener("pointermove", reveal);
+    document.addEventListener("pointerdown", reveal);
+    document.addEventListener("keydown", reveal);
+    return () => {
+      window.clearTimeout(hideTimer);
+      document.removeEventListener("pointermove", reveal);
+      document.removeEventListener("pointerdown", reveal);
+      document.removeEventListener("keydown", reveal);
+    };
+  }, [isFullscreen]);
 
   useLayoutEffect(() => {
     const frame = frameRef.current;
@@ -512,18 +582,22 @@ export function VideoCanvas({
       return;
     }
 
-    const context = canvas.getContext("2d");
+    const context = canvas.getContext("2d", { willReadFrequently: readsPixels });
     if (!context) {
       onError("Could not create the background-removal preview.");
       return;
     }
     let active = true;
     let frameId = 0;
-    let pending = false;
     let failed = false;
-    let lastRequestedTime = -1;
+    let segmentationFailed = false;
     let lastStopMotionTime = -1;
-    let maskCanvas: HTMLCanvasElement | null = null;
+    const tracker = usesCutout ? getForegroundTracker(foregroundTrackerRef, mediaUrl, video) : null;
+    const renderPaused = () => {
+      if (playing) return;
+      lastStopMotionTime = -1;
+      renderFrame();
+    };
     const renderFrame = () => {
       if (!active) return;
       if (hasVideoEffect(videoEffects, "stop-motion") && video.currentTime >= lastStopMotionTime
@@ -532,13 +606,17 @@ export function VideoCanvas({
         return;
       }
       lastStopMotionTime = video.currentTime;
-      const width = Math.max(1, Math.round(frameSize.width));
-      const height = Math.max(1, Math.round(frameSize.height));
-      drawBackgroundRemovedFrame(canvas, video, maskCanvas, {
+      const pixelRatio = getPreviewPixelRatio(readsPixels);
+      const width = Math.max(1, Math.round(frameSize.width * pixelRatio));
+      const height = Math.max(1, Math.round(frameSize.height * pixelRatio));
+      tracker?.present(playing ? getPlaybackDelay() : 0);
+      // Without a finished cutout, show only the new background, never the original one.
+      drawForegroundFrame(canvas, tracker ? tracker.cutout : video, {
         width,
         height,
         contain: orientation === "landscape",
-        filter: getPreviewVideoFilter(videoFilter, videoEffects, colorGrade),
+        filter: scaleFilterLengths(getPreviewVideoFilter(videoFilter, videoEffects, colorGrade), pixelRatio),
+        correction: tracker?.correction,
         background: replacementBackground,
       });
       if (!failed) {
@@ -553,46 +631,66 @@ export function VideoCanvas({
         }
       }
 
-      if ((removeBackground || replaceBackground) && !failed && !pending && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
-        && Math.abs(video.currentTime - lastRequestedTime) >= 0.12) {
-        pending = true;
-        lastRequestedTime = video.currentTime;
-        if (!maskCanvas) setBackgroundRemovalLoading(true);
-        void segmentVideoFrame(video).then((mask) => {
-          if (!active) return;
-          maskCanvas = createBackgroundMaskCanvas(mask);
-          setBackgroundRemovalLoading(false);
-          renderFrame();
-        }).catch((error: unknown) => {
-          if (!active) return;
-          failed = true;
-          setBackgroundRemovalLoading(false);
-          onError(error instanceof Error
-            ? `Could not segment the foreground for background replacement: ${error.message}`
-            : "Could not segment the foreground for background replacement.");
-        }).finally(() => {
-          pending = false;
-        });
+      if (tracker && !segmentationFailed) {
+        if (!tracker.ready) setBackgroundRemovalLoading(true);
+        // While playing, the tracker picks its own frames.
+        if (!playing) void tracker.request(0.001)?.catch(() => undefined); // Reported to the subscription below.
       }
 
       if (playing) frameId = requestAnimationFrame(renderFrame);
     };
 
-    const renderOnSeek = () => renderFrame();
+    const unsubscribe = tracker?.subscribe((error) => {
+      if (error) segmentationFailed = true;
+      if (error || tracker.ready) setBackgroundRemovalLoading(false);
+      renderPaused();
+      if (error) onError(`Could not separate you from the background: ${error.message}`);
+    });
+    const renderOnSeek = () => {
+      cancelAnimationFrame(frameId);
+      tracker?.invalidate();
+      lastStopMotionTime = -1;
+      renderFrame();
+    };
+    const renderOnLoad = () => {
+      cancelAnimationFrame(frameId);
+      tracker?.reset();
+      renderFrame();
+    };
     video.addEventListener("seeked", renderOnSeek);
-    video.addEventListener("loadeddata", renderOnSeek);
+    video.addEventListener("loadeddata", renderOnLoad);
     renderFrame();
     return () => {
       active = false;
       cancelAnimationFrame(frameId);
+      unsubscribe?.();
       video.removeEventListener("seeked", renderOnSeek);
-      video.removeEventListener("loadeddata", renderOnSeek);
+      video.removeEventListener("loadeddata", renderOnLoad);
       setBackgroundRemovalLoading(false);
     };
   }, [
-    frameSize, isCapturing, mediaUrl, onError, orientation, playing, processedCanvasActive, removeBackground,
-    replaceBackground, replacementBackground, videoDisabled, videoEffects, videoFilter, colorGrade, videoRef,
+    frameSize, isCapturing, mediaUrl, onError, orientation, playing, processedCanvasActive, readsPixels, usesCutout,
+    replacementBackground, videoDisabled, videoEffects, videoFilter, colorGrade, videoRef,
   ]);
+
+  // Cutouts are shown slightly late, so hold the sound back to match and keep speech in sync with the lips.
+  useEffect(() => {
+    if (!mediaUrl || isCapturing) return;
+    const getElements = () => [
+      videoRef.current, transitionVideoRef.current, transitionTailVideoRef.current,
+      cleanedAudioRef.current, cleanedIncomingAudioRef.current, cleanedTailAudioRef.current,
+    ];
+    if (!usesCutout || videoDisabled) {
+      setAudioDelay(getElements(), 0);
+      return;
+    }
+    if (playing) settlePlaybackDelay();
+    const update = () => setAudioDelay(getElements(), getPlaybackDelay());
+    update();
+    if (!playing) return;
+    const timer = window.setInterval(update, 100);
+    return () => window.clearInterval(timer);
+  }, [cleanedAudioUrl, isCapturing, mediaUrl, playing, usesCutout, videoDisabled, videoRef]);
 
   useEffect(() => {
     const video = transitionVideoRef.current;
@@ -636,6 +734,54 @@ export function VideoCanvas({
     const canvas = transitionCanvasRef.current;
     const frame = frameRef.current;
     if (!mainVideo || !incomingVideo || !tailVideo || !canvas || !frame || !mediaUrl || transitions.length === 0 || isCapturing || videoDisabled) return;
+    const mainTracker = usesCutout ? getForegroundTracker(foregroundTrackerRef, mediaUrl, mainVideo) : null;
+    const incomingTracker = usesCutout ? getForegroundTracker(incomingTrackerRef, mediaUrl, incomingVideo) : null;
+    const outgoingLayer = document.createElement("canvas");
+    const incomingLayer = document.createElement("canvas");
+    type ShownTransition = { type: VideoTransition["type"]; progress: number };
+    /** What the picture should show at each moment, because cutouts are shown later than the video plays. */
+    let timeline: Array<{ at: number; transition: ShownTransition | null }> = [];
+    let shownTransition: ShownTransition | null = null;
+    const drawTransition = (transition: ShownTransition | null) => {
+      const context = canvas.getContext("2d", { willReadFrequently: readsPixels });
+      if (!transition || !context || incomingVideo.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+        canvas.style.opacity = "0";
+        return;
+      }
+      const pixelRatio = getPreviewPixelRatio(readsPixels);
+      const width = Math.round(frame.clientWidth * pixelRatio);
+      const height = Math.round(frame.clientHeight * pixelRatio);
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      const filter = scaleFilterLengths(getPreviewVideoFilter(videoFilter, videoEffects, colorGrade), pixelRatio);
+      if (mainTracker && incomingTracker) {
+        const layerOptions = { width, height, filter, contain: orientation === "landscape", background: replacementBackground };
+        for (const tracker of [mainTracker, incomingTracker]) {
+          tracker.present(playing ? getPlaybackDelay() : 0);
+          if (!playing) void tracker.request(0.001)?.catch(() => undefined); // The main preview reports errors.
+        }
+        drawForegroundFrame(outgoingLayer, mainTracker.cutout, { ...layerOptions, correction: mainTracker.correction });
+        drawForegroundFrame(incomingLayer, incomingTracker.cutout, { ...layerOptions, correction: incomingTracker.correction });
+        // Stay on the current clip until the next one has a cutout, so the person never disappears.
+        const progress = incomingTracker.cutout ? transition.progress : 0;
+        drawVideoTransition(context, outgoingLayer, incomingLayer, transition.type, progress, width, height);
+      } else {
+        context.filter = filter;
+        drawVideoTransition(context, mainVideo, incomingVideo, transition.type, transition.progress, width, height);
+        context.filter = "none";
+      }
+      try {
+        applyVideoColorGrade(context, canvas, colorGrade);
+        applyVideoPixelEffects(context, canvas, videoEffects, mainVideo.currentTime);
+      } catch (error) {
+        onError(error instanceof Error
+          ? `Could not render the color grade and video effects in preview: ${error.message}`
+          : "Could not render the color grade and video effects in preview.");
+      }
+      canvas.style.opacity = "1";
+    };
     let frameId = 0;
     let incomingPlayPending = false;
     let incomingPlayRejected = false;
@@ -659,8 +805,10 @@ export function VideoCanvas({
         const progress = (mainVideo.currentTime - start) / duration;
         return duration > 0 && progress >= 0 && progress < 1 ? { from, to, duration, progress } : null;
       }).find(Boolean);
-      const context = canvas.getContext("2d");
-      if (active && context && frame.clientWidth > 0 && frame.clientHeight > 0) {
+      const transitionVisible = active && frame.clientWidth > 0 && frame.clientHeight > 0
+        ? { type: active.transition.type, progress: active.progress }
+        : null;
+      if (active && frame.clientWidth > 0 && frame.clientHeight > 0) {
         const duration = getTransitionDurationForJoin(transitions, active.from, active.to);
         const incomingTime = duration > 0 ? active.to.start + active.progress * duration : active.to.start;
         if (incomingVideo.readyState >= HTMLMediaElement.HAVE_METADATA
@@ -710,28 +858,7 @@ export function VideoCanvas({
           cleanedTailAudio.volume = 0;
           if (!cleanedTailAudio.paused) cleanedTailAudio.pause();
         }
-        if (incomingVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-          const width = frame.clientWidth;
-          const height = frame.clientHeight;
-          if (canvas.width !== width || canvas.height !== height) {
-            canvas.width = width;
-            canvas.height = height;
-          }
-          context.filter = getPreviewVideoFilter(videoFilter, videoEffects, colorGrade);
-          drawVideoTransition(context, mainVideo, incomingVideo, active.transition.type, active.progress, width, height);
-          context.filter = "none";
-          try {
-            applyVideoColorGrade(context, canvas, colorGrade);
-            applyVideoPixelEffects(context, canvas, videoEffects, mainVideo.currentTime);
-          } catch (error) {
-            onError(error instanceof Error
-              ? `Could not render the color grade and video effects in preview: ${error.message}`
-              : "Could not render the color grade and video effects in preview.");
-          }
-          canvas.style.opacity = "1";
-        } else canvas.style.opacity = "0";
       } else if (audioTail) {
-        canvas.style.opacity = "0";
         const tailProgress = audioTail.progress;
         mainVideo.volume = Math.max(0, Math.min(1, previewVolume * tailProgress));
         cleanedAudioMixRef.current = tailProgress;
@@ -773,9 +900,7 @@ export function VideoCanvas({
             onError(error instanceof Error ? `Could not preview the L-cut audio tail: ${error.message}` : "Could not preview the L-cut audio tail.");
           });
         } else if (!playing && !tailVideo.paused) tailVideo.pause();
-        if (tailVideo.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) canvas.style.opacity = "0";
       } else {
-        canvas.style.opacity = "0";
         cleanedAudioMixRef.current = 1;
         if (cleanedAudio) cleanedAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume));
         mainVideo.volume = Math.max(0, Math.min(1, volume));
@@ -794,15 +919,44 @@ export function VideoCanvas({
           if (!cleanedTailAudio.paused) cleanedTailAudio.pause();
         }
       }
+      if (playing && mainTracker) {
+        const now = performance.now();
+        // Keep the transition up until the main video has jumped to the next clip, or the old clip would flash back.
+        if (transitionVisible || !mainVideo.seeking) timeline.push({ at: now, transition: transitionVisible });
+        // Queue the incoming clip's frames from the start of the transition, before they are due on screen.
+        if (transitionVisible) incomingTracker?.present(getPlaybackDelay());
+        while (timeline.length && timeline[0].at <= now - getPlaybackDelay() * 1000) shownTransition = timeline.shift()!.transition;
+      } else {
+        timeline = [];
+        shownTransition = transitionVisible;
+      }
+      drawTransition(shownTransition);
       if (playing || (active && incomingVideo.readyState < HTMLMediaElement.HAVE_CURRENT_DATA)) {
         frameId = requestAnimationFrame(paint);
       }
     };
+    const repaint = () => {
+      cancelAnimationFrame(frameId);
+      paint();
+    };
+    const repaintPaused = (error: Error | null) => {
+      if (!playing && !error) repaint();
+    };
+    const handleIncomingSeek = () => {
+      incomingTracker?.invalidate();
+      if (!playing) repaint();
+    };
+    const unsubscribeMain = mainTracker?.subscribe(repaintPaused);
+    const unsubscribeIncoming = incomingTracker?.subscribe(repaintPaused);
     paint();
-    mainVideo.addEventListener("seeked", paint);
+    mainVideo.addEventListener("seeked", repaint);
+    incomingVideo.addEventListener("seeked", handleIncomingSeek);
     return () => {
       cancelAnimationFrame(frameId);
-      mainVideo.removeEventListener("seeked", paint);
+      unsubscribeMain?.();
+      unsubscribeIncoming?.();
+      mainVideo.removeEventListener("seeked", repaint);
+      incomingVideo.removeEventListener("seeked", handleIncomingSeek);
       incomingVideo.pause();
       tailVideo.pause();
       mainVideo.volume = Math.max(0, Math.min(1, volume));
@@ -822,7 +976,7 @@ export function VideoCanvas({
       }
       canvas.style.opacity = "0";
     };
-  }, [mediaUrl, playing, segments, transitions, isCapturing, videoDisabled, videoEffects, videoFilter, colorGrade, audioMuted, cleanedAudioUrl, volume, onError, videoRef, frameSize]);
+  }, [mediaUrl, playing, segments, transitions, isCapturing, videoDisabled, videoEffects, videoFilter, colorGrade, audioMuted, cleanedAudioUrl, volume, onError, videoRef, frameSize, orientation, readsPixels, usesCutout, replacementBackground]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1014,7 +1168,7 @@ export function VideoCanvas({
     let frameId = 0;
     const updateFrame = () => {
       if (video.paused || video.ended) return;
-      captionPositionUpdater.current(video.currentTime);
+      captionPositionUpdater.current(video.currentTime - (usesCutout ? getPlaybackDelay() : 0));
       frameId = requestAnimationFrame(updateFrame);
     };
     frameId = requestAnimationFrame(updateFrame);
@@ -1022,7 +1176,7 @@ export function VideoCanvas({
       cancelAnimationFrame(frameId);
       if (video.paused || video.ended) captionPositionUpdater.current(video.currentTime);
     };
-  }, [captionEnd, captionStart, hasCaptionTiming, mediaUrl, playing, previewText, videoRef]);
+  }, [captionEnd, captionStart, hasCaptionTiming, mediaUrl, playing, previewText, usesCutout, videoRef]);
 
   useLayoutEffect(() => {
     const viewport = captionViewportRef.current;
@@ -1050,22 +1204,59 @@ export function VideoCanvas({
   }, [captionCustomization, captionEnd, captionStart, hasCaptionTiming, isFullscreen, isLiveCapture, captionStyle, captionBounds, captionZoom, orientation, previewText, showCaptionOverlay, visibleWordIndex]);
 
   function startOverlayDrag(event: React.PointerEvent<HTMLDivElement>, id: string) {
-    if (selectedOverlayId !== id || !frameRef.current) return;
+    if (event.button !== 0 || isCapturing || !frameRef.current) return;
     event.preventDefault();
     event.stopPropagation();
-    overlayDragRef.current = { id, pointerId: event.pointerId };
+    onOverlaySelect(id);
+    overlayDragRef.current = { id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, moved: false };
     event.currentTarget.setPointerCapture(event.pointerId);
-    onOverlayEditStart();
   }
 
   function moveOverlayDrag(event: React.PointerEvent<HTMLDivElement>) {
     const drag = overlayDragRef.current;
     const frame = frameRef.current;
     if (!drag || drag.pointerId !== event.pointerId || !frame) return;
+    if (!drag.moved) {
+      // A click only selects; dragging starts after a small movement.
+      if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) return;
+      drag.moved = true;
+      onOverlayEditStart();
+    }
     const bounds = frame.getBoundingClientRect();
     const positionX = Math.max(0, Math.min(100, ((event.clientX - bounds.left) / bounds.width) * 100));
     const positionY = Math.max(0, Math.min(100, ((event.clientY - bounds.top) / bounds.height) * 100));
     onOverlayPositionChange(drag.id, positionX, positionY);
+  }
+
+  function renderOverlayToolbar(overlay: VisualOverlay, positionY: number) {
+    if (selectedOverlayId !== overlay.id || isCapturing) return null;
+    const size = overlay.fontSize ?? 7;
+    // Keep the whole toolbar inside the frame when the overlay is near a side.
+    const center = frameSize.width * (overlay.positionX ?? (overlay.style === "lower-third" ? 22 : 50)) / 100;
+    const halfWidth = Math.min(frameSize.width / 2, overlay.kind === "text" ? 104 : 38);
+    const shift = Math.max(halfWidth, Math.min(frameSize.width - halfWidth, center)) - center;
+    const resize = (change: number) => {
+      onOverlayEditStart();
+      onOverlayFontSizeChange(overlay.id, Math.min(OVERLAY_FONT_SIZE_MAX, Math.max(OVERLAY_FONT_SIZE_MIN, size + change)));
+    };
+    return (
+      <div
+        className={`visual-overlay-toolbar${positionY > 60 ? " above" : ""}`}
+        role="toolbar"
+        aria-label="Selected overlay"
+        style={{ marginLeft: shift }}
+        onPointerDown={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
+      >
+        {overlay.kind === "text" && <>
+          <button type="button" onClick={() => onOverlayEdit(overlay.id)}>Edit</button>
+          <button type="button" onClick={() => resize(-OVERLAY_FONT_SIZE_STEP)} disabled={size <= OVERLAY_FONT_SIZE_MIN} aria-label="Smaller text">A−</button>
+          <span>{size}%</span>
+          <button type="button" onClick={() => resize(OVERLAY_FONT_SIZE_STEP)} disabled={size >= OVERLAY_FONT_SIZE_MAX} aria-label="Larger text">A+</button>
+        </>}
+        <button type="button" className="danger" onClick={() => onOverlayDelete(overlay.id)}>Delete</button>
+      </div>
+    );
   }
 
   function stopOverlayDrag(event: React.PointerEvent<HTMLDivElement>) {
@@ -1240,6 +1431,7 @@ export function VideoCanvas({
               }}
             />
             <canvas
+              key={canvasMode}
               ref={backgroundRemovalCanvasRef}
               className={`background-removal-preview${processedCanvasActive && mediaUrl && !isCapturing && !videoDisabled ? " active" : ""}`}
               style={{
@@ -1251,7 +1443,7 @@ export function VideoCanvas({
               aria-hidden="true"
             />
           </div>
-          <canvas ref={transitionCanvasRef} className="transition-preview-canvas" aria-hidden="true" />
+          <canvas key={canvasMode} ref={transitionCanvasRef} className="transition-preview-canvas" aria-hidden="true" />
           <video ref={transitionVideoRef} className="transition-source-video" playsInline aria-hidden="true" />
           <video ref={transitionTailVideoRef} className="transition-source-video" playsInline aria-hidden="true" />
           <audio
@@ -1281,6 +1473,24 @@ export function VideoCanvas({
             />
           )}
           {!videoDisabled && getVideoOverlayEffects(videoEffects).map((effect) => <div key={effect} className={`video-effect-overlay overlay-${effect}`} aria-hidden="true" />)}
+          {backgroundRemovalLoading && <div className="background-removal-status" role="status">Preparing background…</div>}
+          {!isCapturing && mediaUrl && overlays.some((overlay) => overlay.kind === "scene") && (
+            <SceneLayer
+              scenes={overlays.filter((overlay) => overlay.kind === "scene")}
+              videoRef={videoRef}
+              processedCanvasRef={backgroundRemovalCanvasRef}
+              transitionCanvasRef={transitionCanvasRef}
+              processed={processedCanvasActive}
+              playing={playing}
+              videoDisabled={videoDisabled}
+              contain={orientation === "landscape"}
+              filter={scaleFilterLengths(getPreviewVideoFilter(videoFilter, videoEffects, colorGrade), getPreviewPixelRatio(false))}
+              width={frameSize.width}
+              height={frameSize.height}
+              pixelRatio={getPreviewPixelRatio(false)}
+              getDelay={() => (usesCutout ? getPlaybackDelay() : 0)}
+            />
+          )}
           {isFullscreen && isCapturing && recordingSource !== "camera" && (
             <div className="screen-capture-preview-cover" role="status">
               Live screen preview hidden in fullscreen to prevent screen-recording flicker.
@@ -1288,7 +1498,8 @@ export function VideoCanvas({
           )}
           {isFullscreen && (
             <button
-              className="fullscreen-exit"
+              ref={fullscreenExitRef}
+              className={`fullscreen-exit${fullscreenExitVisible ? " is-visible" : ""}`}
               type="button"
               onClick={() => void toggleFullscreen()}
               aria-label="Exit fullscreen preview"
@@ -1335,12 +1546,16 @@ export function VideoCanvas({
                   style={placementStyle}
                   {...interactionProps}
                 >
+                  {renderOverlayToolbar(overlay, positionY)}
                   <img className="visual-overlay-image" src={overlayAssetUrls[overlay.id]} alt={overlay.name || "Visual emphasis"} />
                 </div>
               );
             }
             if (overlay.kind !== "text" || !overlay.text) return null;
-            const progress = Math.max(0, Math.min(1, (currentTime - overlay.start) / Math.max(0.01, overlay.end - overlay.start)));
+            // Text being edited is shown in full, because its entrance animation starts out invisible.
+            const progress = selected && !playing
+              ? 1
+              : Math.max(0, Math.min(1, (currentTime - overlay.start) / Math.max(0.01, overlay.end - overlay.start)));
             const text = animation === "typewriter"
               ? Array.from(overlay.text).slice(0, Math.ceil(Array.from(overlay.text).length * progress)).join("")
               : overlay.text;
@@ -1358,12 +1573,14 @@ export function VideoCanvas({
                   opacity: animation === "fade" ? Math.min(1, progress / 0.25) : 1,
                   color: overlay.color ?? "#ffffff",
                   fontFamily: font.family,
-                  fontSize: `${Math.min(frameSize.height * (overlay.fontSize ?? 7) / 100 * (style === "title" ? 1.35 : 1), 88)}px`,
-                  fontWeight: style === "title" ? 900 : font.weight,
+                  fontSize: `${frameSize.height * (overlay.fontSize ?? 7) / 100 * (style === "title" ? 1.35 : 1)}px`,
+                  fontWeight: style === "title" ? font.titleWeight ?? font.weight : font.weight,
                   textAlign: overlay.alignment ?? (style === "lower-third" ? "left" : "center"),
                 }}
                 {...interactionProps}
-              >{text}</div>
+                onDoubleClick={() => onOverlayEdit(overlay.id)}
+                title="Click to select, drag to move, double-click to edit"
+              >{text}{renderOverlayToolbar(overlay, positionY)}</div>
             );
           })}
           {isRecording && <span className="camera-indicator"><span /> Recording</span>}

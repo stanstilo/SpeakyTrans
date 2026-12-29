@@ -2,9 +2,12 @@ import { DEFAULT_VIDEO_COLOR_GRADE, type AudioTimelineTrack, type Caption, type 
 import { findCaptionAt, findVoiceClipAt, outputDuration } from "./timeline";
 import { getSupportedRecordingFormats, type VideoFormat } from "./videoFormats";
 import { drawStyledCaption, getCaptionFont, getCaptionWordTiming } from "./captionText";
-import { createBackgroundMaskCanvas, drawBackgroundRemovedFrame, segmentVideoFrame } from "./backgroundRemoval";
-import { applyVideoColorGrade, getColorGradeFilter } from "./colorGrading";
-import { applyVideoPixelEffects, createVideoEffectPatterns, drawVideoEffectOverlays, getCombinedVideoFilter, hasVideoEffect } from "./videoEffects";
+import { drawForegroundFrame, ForegroundTracker } from "./backgroundRemoval";
+import { applyVideoColorGrade, getColorGradeFilter, hasAdvancedColorGrade } from "./colorGrading";
+import { applyVideoPixelEffects, createVideoEffectPatterns, drawVideoEffectOverlays, getCombinedVideoFilter, hasCanvasVideoEffects, hasVideoEffect } from "./videoEffects";
+import { drawScene } from "./cinematicLooks";
+import { loadFonts } from "./fonts";
+import { getSceneOptions } from "./visualOverlays";
 import { drawVideoTransition, getTransitionDurationForJoin } from "./videoTransitions";
 import { getVideoMotionAtTime, getVideoOutputSize, normalizeVideoTransform } from "./videoTransform";
 
@@ -183,8 +186,26 @@ function drawVisualOverlays(
   alpha = 1,
 ) {
   if (alpha <= 0) return;
+  const scene = overlays.filter((item) => item.kind === "scene" && time >= item.start && time < item.end).pop();
+  if (scene) {
+    // The scene redraws the picture beneath it in tinted pieces, so work from a copy.
+    const frame = document.createElement("canvas");
+    frame.width = width;
+    frame.height = height;
+    frame.getContext("2d")?.drawImage(context.canvas, 0, 0);
+    const layer = document.createElement("canvas");
+    layer.width = width;
+    layer.height = height;
+    const layerContext = layer.getContext("2d");
+    if (!layerContext) throw new Error("Could not draw the intro or outro scene.");
+    drawScene(layerContext, (target) => target.drawImage(frame, 0, 0), getSceneOptions(scene, time, width, height));
+    context.save();
+    context.globalAlpha *= alpha;
+    context.drawImage(layer, 0, 0);
+    context.restore();
+  }
   for (const overlay of overlays) {
-    if (time < overlay.start || time >= overlay.end) continue;
+    if (overlay.kind === "scene" || time < overlay.start || time >= overlay.end) continue;
     context.save();
     context.globalAlpha *= alpha;
     const style = overlay.style ?? "standard";
@@ -220,8 +241,8 @@ function drawVisualOverlays(
         continue;
       }
       const font = getCaptionFont(overlay.font ?? "manrope");
-      const fontSize = Math.max(12, Math.min(height * (overlay.fontSize ?? 7) / 100 * (style === "title" ? 1.35 : 1), 120));
-      context.font = `${style === "title" ? 900 : font.weight} ${fontSize}px ${font.family}`;
+      const fontSize = height * (overlay.fontSize ?? 7) / 100 * (style === "title" ? 1.35 : 1);
+      context.font = `${style === "title" ? font.titleWeight ?? font.weight : font.weight} ${fontSize}px ${font.family}`;
       const alignment = overlay.alignment ?? (style === "lower-third" ? "left" : "center");
       context.textAlign = alignment;
       context.textBaseline = "middle";
@@ -338,6 +359,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   canvas.height = size.height;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("This browser could not create the video rendering canvas.");
+  const readsPixels = hasAdvancedColorGrade(colorGrade) || hasCanvasVideoEffects(options.videoEffects ?? []);
   const incomingFrame = document.createElement("canvas");
   incomingFrame.width = canvas.width;
   incomingFrame.height = canvas.height;
@@ -374,7 +396,10 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   masterCompressor.ratio.value = 3;
   masterCompressor.attack.value = 0.003;
   masterCompressor.release.value = 0.25;
-  masterGain.connect(masterCompressor).connect(audioDestination);
+  // Holds the sound back while cutouts are made, so it matches the picture. Set before the first segment plays.
+  const pictureDelayNode = audioContext.createDelay(1);
+  pictureDelayNode.delayTime.value = 0;
+  masterGain.connect(masterCompressor).connect(pictureDelayNode).connect(audioDestination);
   const sourceAudio = audioContext.createMediaElementSource(video);
   const sourceGain = audioContext.createGain();
   sourceGain.gain.value = options.cleanedAudioBlob ? 0 : Math.max(0, Math.min(1, options.originalVolume));
@@ -397,11 +422,13 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     offsetX = 0,
     offsetY = 0,
   ) => {
-    const targetContext = target.getContext("2d");
+    const targetContext = target.getContext("2d", { willReadFrequently: readsPixels });
     if (!targetContext) throw new Error("This browser could not create a video transform canvas.");
     targetContext.clearRect(0, 0, target.width, target.height);
+    // Handheld Shake moves the whole picture, so enlarge it slightly to keep its edges out of view.
+    const shakeZoom = hasVideoEffect(videoEffects, "camera-shake") ? 1.015 : 1;
     if (loadedBackground && backgroundRemovalEnabled && source instanceof HTMLCanvasElement) {
-      const cover = Math.max(target.width / loadedBackground.image.naturalWidth, target.height / loadedBackground.image.naturalHeight);
+      const cover = Math.max(target.width / loadedBackground.image.naturalWidth, target.height / loadedBackground.image.naturalHeight) * shakeZoom;
       const backgroundWidth = loadedBackground.image.naturalWidth * cover;
       const backgroundHeight = loadedBackground.image.naturalHeight * cover;
       const backgroundFilter = getCombinedVideoFilter(videoFilter, videoEffects);
@@ -409,7 +436,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         backgroundFilter === "none" ? "" : backgroundFilter,
         getColorGradeFilter(colorGrade),
       ].filter(Boolean).join(" ") || "none";
-      targetContext.drawImage(loadedBackground.image, (target.width - backgroundWidth) / 2, (target.height - backgroundHeight) / 2, backgroundWidth, backgroundHeight);
+      targetContext.drawImage(loadedBackground.image, (target.width - backgroundWidth) / 2 + offsetX, (target.height - backgroundHeight) / 2 + offsetY, backgroundWidth, backgroundHeight);
       targetContext.filter = "none";
     }
     const sourceWidth = source instanceof HTMLVideoElement ? source.videoWidth : source.width;
@@ -421,14 +448,15 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         ? Math.min(target.width / sourceWidth, target.height / sourceHeight)
         : Math.max(target.width / sourceWidth, target.height / sourceHeight);
     const motion = getVideoMotionAtTime(videoTransform, sourceTime, duration);
-    const zoom = videoTransform.cropZoom * motion.zoom
+    const zoom = videoTransform.cropZoom * motion.zoom * shakeZoom
       * (videoTransform.stabilization ? 1.08 : 1)
       * (hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1);
     const drawWidth = sourceWidth * scale * zoom;
     const drawHeight = sourceHeight * scale * zoom;
     let stabilizeX = 0;
     let stabilizeY = 0;
-    if (videoTransform.stabilization) {
+    // Cutouts are already steadied by their tracker, which can still see the room.
+    if (videoTransform.stabilization && source instanceof HTMLVideoElement) {
       let state = stabilizationStates.get(source);
       if (!state) {
         const thumbnail = document.createElement("canvas");
@@ -629,6 +657,12 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     throw error;
   }
 
+  await loadFonts([
+    ...(options.overlays ?? []).filter((item) => item.text?.trim())
+      .map((item) => ({ font: item.font ?? (item.kind === "scene" ? "impact" as const : "manrope" as const), text: item.text })),
+    { font: captionCustomization.font, text: captions.map((item) => `${item.text} ${item.translation ?? ""}`).join(" ").slice(0, 4000) },
+  ]);
+
   const overlayImages: LoadedImageOverlay[] = [];
   try {
     for (const overlay of options.overlays ?? []) {
@@ -659,43 +693,39 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   let animationId = 0;
   let cancelled = false;
   let segmentationError: Error | null = null;
-  const backgroundMasks = new WeakMap<HTMLVideoElement, HTMLCanvasElement>();
+  /** How many seconds the exported picture and sound run behind the source videos, to leave time for cutouts. */
+  let pictureDelay = 0;
   const foregroundCanvases = new WeakMap<HTMLVideoElement, HTMLCanvasElement>();
-  const maskRequestTimes = new WeakMap<HTMLVideoElement, number>();
-  const maskRequests = new WeakSet<HTMLVideoElement>();
-  const requestBackgroundMask = (source: HTMLVideoElement, time: number) => {
-    if (!backgroundRemovalEnabled || maskRequests.has(source)) return;
-    const previousRequestTime = maskRequestTimes.get(source);
-    if (previousRequestTime !== undefined && Math.abs(time - previousRequestTime) < 0.12) return;
-    maskRequests.add(source);
-    maskRequestTimes.set(source, time);
-    void segmentVideoFrame(source).then((mask) => {
-      if (!cancelled) backgroundMasks.set(source, createBackgroundMaskCanvas(mask));
-    }).catch((error: unknown) => {
-      segmentationError = error instanceof Error ? error : new Error("Could not remove the video background.");
-    }).finally(() => {
-      maskRequests.delete(source);
-    });
+  const foregroundTrackers = new Map<HTMLVideoElement, ForegroundTracker>();
+  const getForegroundTracker = (source: HTMLVideoElement) => {
+    let tracker = foregroundTrackers.get(source);
+    if (!tracker) {
+      tracker = new ForegroundTracker(source);
+      tracker.subscribe((error) => { if (error && !cancelled) segmentationError = error; });
+      foregroundTrackers.set(source, tracker);
+    }
+    return tracker;
   };
-  const getForegroundCanvas = (source: HTMLVideoElement, time: number, offsetX = 0, offsetY = 0) => {
-    requestBackgroundMask(source, time);
+  const getForegroundCanvas = (source: HTMLVideoElement) => {
+    const tracker = getForegroundTracker(source);
+    tracker.present(pictureDelay);
     let foreground = foregroundCanvases.get(source);
     if (!foreground) {
       foreground = document.createElement("canvas");
       foregroundCanvases.set(source, foreground);
     }
-    drawBackgroundRemovedFrame(foreground, source, backgroundMasks.get(source) ?? null, {
+    drawForegroundFrame(foreground, tracker.cutout, {
       width: canvas.width,
       height: canvas.height,
       contain: keepSourceShape,
       filter: getCombinedVideoFilter(videoFilter, videoEffects),
-      offsetX,
-      offsetY,
+      correction: tracker.correction,
     });
     return foreground;
   };
   const cleanup = () => {
     cancelled = true;
+    foregroundTrackers.forEach((tracker) => tracker.reset());
     cancelAnimationFrame(animationId);
     video.pause();
     incomingVideo.pause();
@@ -738,7 +768,11 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   }
 
   let lastStopMotionTime = -1;
-  const drawFrame = (videoTime: number, transition?: { type: VideoTransition["type"]; progress: number }) => {
+  const drawFrame = (
+    videoTime: number,
+    transition?: { type: VideoTransition["type"]; progress: number },
+    incomingTime = incomingVideo.currentTime,
+  ) => {
     if (hasVideoEffect(videoEffects, "stop-motion") && videoTime >= lastStopMotionTime
       && videoTime - lastStopMotionTime < 0.125) return;
     lastStopMotionTime = videoTime;
@@ -747,14 +781,14 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     if (!options.videoDisabled && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
       if (transition) {
         context.save();
-        const shakeX = backgroundRemovalEnabled && hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
-        const shakeY = backgroundRemovalEnabled && hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
-        const outgoingSource = backgroundRemovalEnabled ? getForegroundCanvas(video, videoTime, shakeX, shakeY) : video;
-        const incomingSource = backgroundRemovalEnabled ? getForegroundCanvas(incomingVideo, incomingVideo.currentTime) : incomingVideo;
+        const shakeX = hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
+        const shakeY = hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
+        const outgoingSource = backgroundRemovalEnabled ? getForegroundCanvas(video) : video;
+        const incomingSource = backgroundRemovalEnabled ? getForegroundCanvas(incomingVideo) : incomingVideo;
         drawVideoTransition(
           context,
-          drawTransformedSource(outgoingSource, videoTime, outgoingFrame),
-          drawTransformedSource(incomingSource, incomingVideo.currentTime, incomingFrame),
+          drawTransformedSource(outgoingSource, videoTime, outgoingFrame, shakeX, shakeY),
+          drawTransformedSource(incomingSource, incomingTime, incomingFrame, shakeX, shakeY),
           transition.type,
           transition.progress,
           canvas.width,
@@ -765,17 +799,17 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         const shakeX = hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
         const shakeY = hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
         const source = backgroundRemovalEnabled
-          ? getForegroundCanvas(video, videoTime, shakeX, shakeY)
+          ? getForegroundCanvas(video)
           : video;
-        context.drawImage(drawTransformedSource(source, videoTime, outgoingFrame), 0, 0, canvas.width, canvas.height);
+        context.drawImage(drawTransformedSource(source, videoTime, outgoingFrame, shakeX, shakeY), 0, 0, canvas.width, canvas.height);
       }
       drawVideoEffectOverlays(context, videoEffects, canvas.width, canvas.height, videoTime, effectPatterns);
     }
     if (transition) {
       drawVisualOverlays(context, options.overlays ?? [], overlayImages, videoTime, canvas.width, canvas.height, 1 - transition.progress);
-      drawVisualOverlays(context, options.overlays ?? [], overlayImages, incomingVideo.currentTime, canvas.width, canvas.height, transition.progress);
+      drawVisualOverlays(context, options.overlays ?? [], overlayImages, incomingTime, canvas.width, canvas.height, transition.progress);
       drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, 1 - transition.progress);
-      drawCaption(context, captions, incomingVideo.currentTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, transition.progress);
+      drawCaption(context, captions, incomingTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height, transition.progress);
     } else {
       drawVisualOverlays(context, options.overlays ?? [], overlayImages, videoTime, canvas.width, canvas.height);
       drawCaption(context, captions, videoTime, translationEnabled, targetLanguage, captionStyle, captionCustomization, canvas.width, canvas.height);
@@ -846,8 +880,43 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     transition?: VideoTransition,
     transitionDuration = 0,
     audioTail?: { from: number; duration: number; at: number },
+    startRecording?: () => void,
   ) => new Promise<void>((resolve, reject) => {
     let incomingStarted = false;
+    let playbackStartedAt = 0;
+    const timeline: Array<{ at: number; draw: () => void }> = [];
+    /** Draws now, or once the cutouts for this moment are due. */
+    const show = (videoTime: number, shown?: { type: VideoTransition["type"]; progress: number }) => {
+      if (!pictureDelay) {
+        drawFrame(videoTime, shown);
+        return;
+      }
+      if (shown) getForegroundTracker(incomingVideo).present(pictureDelay);
+      const incomingTime = incomingVideo.currentTime;
+      timeline.push({ at: performance.now(), draw: () => drawFrame(videoTime, shown, incomingTime) });
+      drawDue();
+    };
+    const drawDue = () => {
+      const dueAt = performance.now() - pictureDelay * 1000;
+      let due: (() => void) | null = null;
+      while (timeline.length && timeline[0].at <= dueAt) due = timeline.shift()!.draw;
+      if (due) due();
+      else getForegroundTracker(video).present(pictureDelay); // Keeps queueing frames until the first is due.
+      if (playbackStartedAt <= dueAt) {
+        startRecording?.();
+        startRecording = undefined;
+      }
+    };
+    /** Records the picture and sound that are still held back when the segment ends. */
+    const finishDelayed = (endedAt: number) => {
+      if (cancelled) resolve();
+      else if (segmentationError) reject(segmentationError);
+      else {
+        drawDue();
+        if (performance.now() - endedAt >= pictureDelay * 1000) resolve();
+        else animationId = requestAnimationFrame(() => finishDelayed(endedAt));
+      }
+    };
     const tick = () => {
       if (cancelled) {
         resolve();
@@ -888,7 +957,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
             }
           }
         }
-        drawFrame(videoTime, { type: transition.type, progress });
+        show(videoTime, { type: transition.type, progress });
       } else {
         if (incomingStarted) {
           incomingVideo.pause();
@@ -898,7 +967,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         sourceGain.gain.value = originalSourceVolume;
         cleanedIncomingGain && (cleanedIncomingGain.gain.value = 0);
         if (cleanedIncomingAudio && !cleanedIncomingAudio.paused) cleanedIncomingAudio.pause();
-        drawFrame(videoTime);
+        show(videoTime);
       }
       if (audioTail && videoTime >= audioTail.at && videoTime < audioTail.at + audioTail.duration) {
         const tailProgress = Math.max(0, Math.min(1, (videoTime - audioTail.at) / audioTail.duration));
@@ -954,12 +1023,16 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         sourceGain.gain.value = originalSourceVolume;
         cleanedAudio?.pause();
         voiceAudio?.pause();
-        resolve();
+        if (pictureDelay) {
+          additionalAudio.forEach(({ element }) => element.pause());
+          finishDelayed(performance.now());
+        } else resolve();
         return;
       }
       animationId = requestAnimationFrame(tick);
     };
     video.play().then(() => {
+      playbackStartedAt = performance.now();
       animationId = requestAnimationFrame(tick);
     }, (error: unknown) => reject(error instanceof Error ? error : new Error("Could not play this video for rendering.")));
   });
@@ -1001,18 +1074,37 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
           pendingAudioTail = undefined;
           await waitForSeek(video, sourceStart);
           if (nextSegment && transitionDuration > 0) await waitForSeek(incomingVideo, nextSegment.start);
-          if (backgroundRemovalEnabled && index === 0) {
-            const firstMask = await segmentVideoFrame(video);
-            backgroundMasks.set(video, createBackgroundMaskCanvas(firstMask));
-            maskRequestTimes.set(video, video.currentTime);
+          if (backgroundRemovalEnabled) {
+            // The recorder is idle here, so each segment can start on a cutout of its own first frame.
+            const tracker = getForegroundTracker(video);
+            await tracker.capture();
+            if (index === 0) {
+              // The first cutout includes loading the model, so time a few more before choosing the delay.
+              let slowest = 0;
+              for (let sample = 0; sample < 3; sample += 1) {
+                await tracker.capture();
+                slowest = Math.max(slowest, tracker.lastDuration);
+              }
+              // A frame can wait for two cutouts, and transitions cut out two videos at once.
+              const cutoutsToWaitFor = transitions.length ? 5 : 3;
+              pictureDelay = Math.min(0.7, Math.max(0.2, slowest * cutoutsToWaitFor / 1000 + 0.08));
+              pictureDelayNode.delayTime.value = pictureDelay;
+            }
+            if (nextSegment && transitionDuration > 0) await getForegroundTracker(incomingVideo).capture();
           }
           drawFrame(sourceStart);
           syncVoice(sourceStart, false);
           syncCleanedAudio(sourceStart, false);
           // Record only while a kept segment plays; pausing across cuts joins the segments seamlessly.
-          if (index === 0) recorder.start(250);
-          else if (recorder.state === "paused") recorder.resume();
-          await playSegment(segment, sourceStart, completed, nextSegment, transition, transitionDuration, audioTail);
+          const startRecording = () => {
+            if (index === 0) recorder.start(250);
+            else if (recorder.state === "paused") recorder.resume();
+          };
+          if (!pictureDelay) startRecording();
+          await playSegment(
+            segment, sourceStart, completed, nextSegment, transition, transitionDuration, audioTail,
+            pictureDelay ? startRecording : undefined,
+          );
           if (cancelled) return;
           if (recorder.state === "recording" && index < segments.length - 1) recorder.pause();
           completed += segment.end - sourceStart;

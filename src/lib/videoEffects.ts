@@ -49,6 +49,31 @@ export const VIDEO_EFFECTS: {
   { id: "stop-motion", name: "Stop Motion", category: "Distortion & Motion", description: "Render the picture at a choppy 8 fps cadence." },
 ];
 
+const THERMAL_FILTER_ID = "speaky-thermal-filter";
+
+/**
+ * Adds the heat-map palette (dark blue, purple, red, yellow, white by brightness) to the page. CSS filter
+ * functions can only shift hues, which turned every darker area into the same flat blue.
+ */
+function ensureThermalFilter() {
+  if (typeof document === "undefined" || document.getElementById(THERMAL_FILTER_ID)) return;
+  const holder = document.createElement("div");
+  holder.innerHTML = `<svg width="0" height="0" aria-hidden="true" style="position:absolute;pointer-events:none">
+    <filter id="${THERMAL_FILTER_ID}" color-interpolation-filters="sRGB" x="0" y="0" width="1" height="1">
+      <feColorMatrix values=".299 .587 .114 0 0 .299 .587 .114 0 0 .299 .587 .114 0 0 0 0 0 1 0"/>
+      <feComponentTransfer>
+        <feFuncR type="gamma" exponent=".7"/><feFuncG type="gamma" exponent=".7"/><feFuncB type="gamma" exponent=".7"/>
+      </feComponentTransfer>
+      <feComponentTransfer>
+        <feFuncR type="table" tableValues=".02 .2 .6 .9 1 1 1"/>
+        <feFuncG type="table" tableValues=".02 .02 .05 .25 .6 .88 1"/>
+        <feFuncB type="table" tableValues=".2 .55 .6 .25 .05 .2 .9"/>
+      </feComponentTransfer>
+    </filter>
+  </svg>`;
+  document.body.append(holder.firstElementChild!);
+}
+
 const effectFilters: Partial<Record<VideoEffectId, string>> = {
   brightness: "brightness(1.2)",
   contrast: "contrast(1.25)",
@@ -61,7 +86,7 @@ const effectFilters: Partial<Record<VideoEffectId, string>> = {
   vhs: "contrast(1.12) saturate(1.25) hue-rotate(-7deg)",
   glitch: "contrast(1.22) saturate(1.4)",
   cartoon: "contrast(1.5) saturate(1.5)",
-  thermal: "sepia(1) hue-rotate(210deg) saturate(2.4)",
+  thermal: `url("#${THERMAL_FILTER_ID}")`,
   "night-vision": "grayscale(1) sepia(1) hue-rotate(65deg) saturate(3) contrast(1.15)",
   "soft-blur": "blur(3px)",
 };
@@ -71,6 +96,7 @@ const overlayEffects = new Set<VideoEffectId>([
 ]);
 
 export function getCombinedVideoFilter(filter: VideoFilter, effects: VideoEffectId[]): string {
+  if (effects.includes("thermal")) ensureThermalFilter();
   const base = filter === "warm"
     ? "sepia(.18) saturate(1.12) hue-rotate(-6deg)"
     : filter === "mono"

@@ -1,13 +1,28 @@
+import { drawCinematicTransition, isCinematicTransition } from "./cinematicLooks";
 import type { VideoSegment, VideoTransition, VideoTransitionId } from "../types";
 
-export type VideoTransitionCategory = "Essential" | "Directional" | "Geometric" | "Creative";
+export type VideoTransitionCategory = "Cinematic" | "Essential" | "Directional" | "Geometric" | "Creative";
 
 export const VIDEO_TRANSITIONS: {
   id: VideoTransitionId;
   name: string;
   category: VideoTransitionCategory;
   description: string;
+  /** Starting length in seconds, for looks that need more time than usual. */
+  duration?: number;
 }[] = [
+  { id: "glass-panels", name: "Glass Panels", category: "Cinematic", description: "Slanted cream, navy and red panels sweep past with sparkles.", duration: 1.8 },
+  { id: "gold-ornaments", name: "Golden Ornaments", category: "Cinematic", description: "Gold stars, trees and rings drop in over a cream panel.", duration: 2.2 },
+  { id: "sparkle-wipe", name: "Sparkle Wipe", category: "Cinematic", description: "A glowing edge crosses the frame, trailing glitter.", duration: 1.4 },
+  { id: "light-sweep", name: "Light Sweep", category: "Cinematic", description: "A soft beam of light wipes in the next clip.", duration: 1.2 },
+  { id: "film-burn", name: "Film Burn", category: "Cinematic", description: "Warm projector burns flare up to hide the change.", duration: 1.4 },
+  { id: "brush-stroke", name: "Brush Strokes", category: "Cinematic", description: "Broad brush strokes paint in the next clip.", duration: 1.4 },
+  { id: "ink-spread", name: "Ink Spread", category: "Cinematic", description: "Soft ink blots spread out from the centre.", duration: 1.4 },
+  { id: "slat-reveal", name: "Slanted Slats", category: "Cinematic", description: "Angled strips slide open one after another.", duration: 1.2 },
+  { id: "diagonal-split", name: "Diagonal Split", category: "Cinematic", description: "The shot splits apart to show the next one behind.", duration: 1.1 },
+  { id: "cube-3d", name: "3D Cube", category: "Cinematic", description: "Both clips turn on the sides of a cube.", duration: 1.2 },
+  { id: "spin-zoom", name: "Spin Zoom", category: "Cinematic", description: "Spin and zoom out of one shot and into the next.", duration: 0.9 },
+  { id: "color-curtains", name: "Color Curtains", category: "Cinematic", description: "Bright colour bars sweep across the cut.", duration: 1.3 },
   { id: "hard-cut", name: "Hard Cut", category: "Essential", description: "Immediate cut between clips." },
   { id: "cross-dissolve", name: "Cross Dissolve", category: "Essential", description: "Blend the outgoing and incoming clips." },
   { id: "fade-black", name: "Fade to Black", category: "Essential", description: "Dip through black at the cut." },
@@ -134,6 +149,20 @@ export function drawVideoTransition(
   context.fillStyle = "#101014";
   context.fillRect(0, 0, width, height);
 
+  if (isCinematicTransition(type)) {
+    // The clip's own filter must not also change the panels, light and particles.
+    const { filter } = context;
+    context.save();
+    context.filter = "none";
+    const paintWith = (source: TransitionFrameSource) => (target: CanvasRenderingContext2D) => {
+      target.filter = filter;
+      drawCover(target, source, width, height);
+      target.filter = "none";
+    };
+    drawCinematicTransition(context, type, p, width, height, paintWith(outgoing), paintWith(incoming));
+    context.restore();
+    return;
+  }
   if (type === "hard-cut" || type === "match-cut") {
     drawCover(context, p < 0.5 ? outgoing : incoming, width, height);
     return;

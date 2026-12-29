@@ -1,6 +1,6 @@
+import { FontSelect } from "./FontSelect";
 import { Palette, Sparkles, Type } from "lucide-react";
 import {
-  CAPTION_FONT_OPTIONS,
 } from "../lib/captionText";
 import type {
   Caption,
@@ -75,9 +75,7 @@ export function CaptionCustomizer({ captions, selectedCaptionId, activeCaptionId
       <div className="caption-customizer-grid">
         <label className="caption-customizer-field caption-customizer-wide">
           <span><Type size={12} /> Font<small>Choose the typeface used for captions.</small></span>
-          <select value={value.font} onChange={(event) => update("font", event.target.value as CaptionCustomization["font"])}>
-            {CAPTION_FONT_OPTIONS.map((font) => <option value={font.id} key={font.id}>{font.label}</option>)}
-          </select>
+          <FontSelect value={value.font} onChange={(font) => update("font", font)} />
         </label>
         <label className="caption-customizer-field caption-customizer-wide">
           <span>Text size <b>{value.fontSize}%</b><small>Scale captions against the video frame.</small></span>

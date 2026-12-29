@@ -134,7 +134,6 @@ export function ColorGradePanel({ value, videoRef, onChange, onEditStart }: Prop
   const [scope, setScope] = useState<Scope>("waveform");
   const [scopeError, setScopeError] = useState("");
   const [lutError, setLutError] = useState("");
-  const [backgroundError, setBackgroundError] = useState("");
 
   useEffect(() => {
     const canvas = scopeRef.current;
@@ -151,9 +150,9 @@ export function ColorGradePanel({ value, videoRef, onChange, onEditStart }: Prop
   };
   const reset = () => {
     onEditStart();
-    onChange(DEFAULT_VIDEO_COLOR_GRADE);
+    // The background image is set in Settings, so resetting the colours keeps it.
+    onChange({ ...DEFAULT_VIDEO_COLOR_GRADE, backgroundImage: value.backgroundImage });
     setLutError("");
-    setBackgroundError("");
   };
   const wheelControl = (wheel: typeof wheelNames[number], channel: typeof channels[number]) => (
     <label className="motion-range color-wheel-control" key={channel}>
@@ -240,35 +239,6 @@ export function ColorGradePanel({ value, videoRef, onChange, onEditStart }: Prop
         </label>
         {value.lutCube && <button type="button" className="setting-action-button secondary color-lut-clear" onClick={() => { onEditStart(); onChange({ ...value, lutCube: "" }); }}>Remove LUT</button>}
         {lutError && <p className="inline-error" role="alert">{lutError}</p>}
-      </section>
-
-      <section className="editor-section">
-        <div className="section-heading"><span className="section-icon mint">▧</span><div><h3>Background replacement</h3><p>Replace the removed foreground background with a local image.</p></div></div>
-        <label className="color-lut-upload">
-          <Upload size={13} /> {value.backgroundImage?.name ?? "Choose background image"}
-          <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => {
-            const file = event.target.files?.[0];
-            event.target.value = "";
-            if (!file) return;
-            if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
-              setBackgroundError("Choose a JPEG, PNG, or WebP background image.");
-              return;
-            }
-            if (file.size > 20 * 1024 * 1024) {
-              setBackgroundError("Background images must be 20 MiB or smaller.");
-              return;
-            }
-            onEditStart();
-            onChange({ ...value, backgroundImage: file });
-            setBackgroundError("");
-          }} />
-        </label>
-        {value.backgroundImage && <button type="button" className="setting-action-button secondary color-lut-clear" onClick={() => {
-          onEditStart();
-          onChange({ ...value, backgroundImage: null });
-          setBackgroundError("");
-        }}>Remove background image</button>}
-        {backgroundError && <p className="inline-error" role="alert">{backgroundError}</p>}
       </section>
 
       <section className="editor-section color-scope-section">

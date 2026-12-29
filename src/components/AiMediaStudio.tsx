@@ -305,14 +305,6 @@ export function AiMediaStudio({ onAttach }: Props) {
           </label>
         )}
       </div>
-      <div className="ai-media-provider-status" aria-live="polite">
-        {providers.map((provider) => (
-          <span className={provider.tasks.includes(requestTask) ? "available" : ""} key={provider.id}>
-            {provider.name}{provider.tasks.includes(requestTask) ? " · configured" : ""}
-          </span>
-        ))}
-        {providers.length === 0 && !error && <span>Checking provider configuration…</span>}
-      </div>
       {providers.length > 0 && enabledProviderCount === 0 && <p className="ai-media-progress">No provider model is configured for this task. Ask the administrator to configure a model and credentials.</p>}
       <p className="ai-media-progress">Prompts and input images are sent to enabled providers. Provider billing and data-retention terms apply.</p>
       <button

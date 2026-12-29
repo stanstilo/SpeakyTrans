@@ -1,6 +1,6 @@
 import {
   ArrowLeftToLine, ArrowRightToLine, AudioLines, ChevronLeft, ChevronRight, Film, Keyboard,
-  Magnet, Minus, Pause, Play, Plus, Redo2, Scissors, Trash2, Undo2, X,
+  Magnet, Minus, Pause, Play, Plus, Redo2, Scissors, SkipBack, Trash2, Undo2, X,
 } from "lucide-react";
 import {
   useEffect, useLayoutEffect, useRef, useState,
@@ -15,6 +15,8 @@ import {
   TRANSITION_DEFAULT_DURATION, TRANSITION_MAX_DURATION, TRANSITION_MIN_DURATION,
   getTransitionDurationForJoin, VIDEO_TRANSITIONS, type VideoTransitionCategory,
 } from "../lib/videoTransitions";
+import { SCENES } from "../lib/cinematicLooks";
+import { LookPreview } from "./LookPreview";
 
 export type TimelineSelection =
   | { kind: "caption"; id: number }
@@ -64,6 +66,7 @@ type Props = {
   onCaptionTimingChange: (id: number, start: number, end: number) => void;
   onSplitCaption: (id: number, at: number) => void;
   onDeleteCaption: (id: number) => void;
+  onDeleteAllCaptions: () => void;
   onOverlayTimingChange: (id: string, start: number, end: number) => void;
   onOverlayDelete: (id: string) => void;
   onAssetDrop: (files: File[], time: number) => void;
@@ -133,6 +136,9 @@ type TimecodeFieldProps = {
   onCommit: (seconds: number) => void;
 };
 
+/** Closer than this (seconds), the playhead counts as already being on a caption edge. */
+const PLAYHEAD_TOLERANCE = 0.02;
+
 /** A time input that accepts `12.5` or `00:12.50`, commits on Enter/blur, and nudges with ↑/↓ (Shift = 1s). */
 function TimecodeField({ label, value, disabled, onCommit }: TimecodeFieldProps) {
   const [draft, setDraft] = useState(formatTimecode(value));
@@ -199,7 +205,7 @@ export function CaptionTimeline(props: Props) {
     voiceoverTrack, selection, focusCaptionId, shortcutsEnabled, canUndo, canRedo, onUndo, onRedo, onCheckpoint,
     audioTracks,
     onNotify, onSelectionChange, onAddCaption, onSeek, onTogglePlayback, onSegmentsChange, onTransitionsChange, onVoiceClipsChange,
-    onVoiceVolumeChange, onCaptionChange, onCaptionTimingChange, onSplitCaption, onDeleteCaption,
+    onVoiceVolumeChange, onCaptionChange, onCaptionTimingChange, onSplitCaption, onDeleteCaption, onDeleteAllCaptions,
     onAssetDrop, onOverlayTimingChange, onOverlayDelete,
     onAudioClipsChange,
   } = props;
@@ -213,7 +219,7 @@ export function CaptionTimeline(props: Props) {
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showTransitionPicker, setShowTransitionPicker] = useState(false);
-  const [transitionCategory, setTransitionCategory] = useState<VideoTransitionCategory | "All">("Essential");
+  const [transitionCategory, setTransitionCategory] = useState<VideoTransitionCategory | "All">("Cinematic");
   const [selectedJoin, setSelectedJoin] = useState<TransitionJoin | null>(null);
   const [videoFrames, setVideoFrames] = useState<VideoFrame[]>([]);
   const liveElapsedRef = useRef(currentTime);
@@ -709,6 +715,44 @@ export function CaptionTimeline(props: Props) {
     onCaptionTimingChange(item.id, safeStart, safeEnd);
   }
 
+  /** Moves one edge of a caption to the playhead, shortening the caption next to it when the two touch. */
+  function moveCaptionEdgeToPlayhead(item: Caption, edge: "start" | "end") {
+    const index = orderedCaptions.findIndex((other) => other.id === item.id);
+    const previous = orderedCaptions[index - 1];
+    const next = orderedCaptions[index + 1];
+    let { start, end } = item;
+    if (edge === "end") {
+      end = Math.max(currentTime, start + MIN_CAPTION_DURATION);
+    } else {
+      start = currentTime;
+      // With the playhead past the caption's end, move the whole caption there instead of leaving it with no length.
+      if (start > end - MIN_CAPTION_DURATION) end = start + (item.end - item.start);
+    }
+    const trimPrevious = Boolean(previous && start < item.start && previous.end > start);
+    const trimNext = Boolean(next && end > item.end && next.start < end);
+    if ((trimPrevious && start < previous.start + MIN_CAPTION_DURATION) || (trimNext && end > next.end - MIN_CAPTION_DURATION)) {
+      onNotify("Another caption is in the way. Move the playhead closer to this caption.");
+      return;
+    }
+    onCheckpoint();
+    if (trimPrevious) onCaptionTimingChange(previous.id, previous.start, start);
+    if (trimNext) onCaptionTimingChange(next.id, end, next.end);
+    onCaptionTimingChange(item.id, start, end);
+    if (trimPrevious || trimNext) onNotify(`The ${trimPrevious ? "previous" : "next"} caption was shortened to make room.`);
+  }
+
+  function goToCaptionStart(item: Caption) {
+    if (Math.abs(currentTime - item.start) < PLAYHEAD_TOLERANCE) onNotify("The playhead is already at the start of this caption.");
+    // Browsers can round a seek down slightly, which would land on the caption before.
+    onSeek(item.start + 0.001);
+    const element = scrollRef.current;
+    if (!element) return;
+    const x = (item.start / timelineDuration) * contentWidth;
+    if (x < element.scrollLeft || x > element.scrollLeft + element.clientWidth - 24) {
+      element.scrollLeft = Math.max(0, x - element.clientWidth * 0.5);
+    }
+  }
+
   function commitSegmentEdge(item: VideoSegment, edge: "start" | "end", value: number) {
     const [low, high] = segmentBounds(item);
     onCheckpoint();
@@ -726,8 +770,7 @@ export function CaptionTimeline(props: Props) {
       .map((item) => item.type)
       .filter((item) => item !== "hard-cut" && item !== "match-cut"));
     if (type !== "hard-cut" && type !== "match-cut" && !otherTransitionStyles.has(type) && otherTransitionStyles.size >= 2) {
-      onNotify("Keep transitions restrained by using no more than two styles in one video.");
-      return;
+      onNotify("Tip: videos usually look best with no more than two transition styles.");
     }
     const maxDuration = Math.min(TRANSITION_MAX_DURATION, (from.end - from.start) / 2, (to.end - to.start) / 2);
     if (type !== "hard-cut" && type !== "match-cut" && maxDuration < TRANSITION_MIN_DURATION) {
@@ -744,7 +787,7 @@ export function CaptionTimeline(props: Props) {
         type,
         duration: type === "hard-cut" || type === "match-cut"
           ? 0
-          : Math.min(TRANSITION_DEFAULT_DURATION, maxDuration),
+          : Math.min(VIDEO_TRANSITIONS.find((item) => item.id === type)?.duration ?? TRANSITION_DEFAULT_DURATION, maxDuration),
         ...(type === "j-l-cut" ? { audioMode: existing?.audioMode ?? "j-cut" as const } : {}),
       },
     ]);
@@ -909,9 +952,9 @@ export function CaptionTimeline(props: Props) {
 
       {showTransitionPicker && (
         <section className="transition-picker" aria-label="Video transition library">
-          <header><div><strong>Transition library</strong><small>Drag an effect onto a join, or click to apply it to the selected join.</small></div><button type="button" onClick={() => setShowTransitionPicker(false)} aria-label="Close transition picker"><X size={13} /></button></header>
+          <header><div><strong>Transition library</strong><small>Hover to play. Drag an effect onto a cut, or click to apply it to the selected cut. For the start and end of the video, use Overlays → Intro &amp; outro.</small></div><button type="button" onClick={() => setShowTransitionPicker(false)} aria-label="Close transition picker"><X size={13} /></button></header>
           <nav aria-label="Transition categories">
-            {(["All", "Essential", "Directional", "Geometric", "Creative"] as const).map((category) => (
+            {(["All", "Cinematic", "Essential", "Directional", "Geometric", "Creative"] as const).map((category) => (
               <button type="button" key={category} className={transitionCategory === category ? "active" : ""} aria-pressed={transitionCategory === category} onClick={() => setTransitionCategory(category)}>{category}</button>
             ))}
           </nav>
@@ -932,7 +975,7 @@ export function CaptionTimeline(props: Props) {
                   if (join) applyTransition(join, item.id);
                 }}
               >
-                <span className={`transition-preview transition-preview-${item.id}`} aria-hidden="true"><i /><b /></span>
+                <LookPreview transition={item.id} />
                 <span><strong>{item.name}</strong><small>{item.description}</small></span>
               </button>
             ))}
@@ -954,12 +997,17 @@ export function CaptionTimeline(props: Props) {
       )}
 
       <div className="tl-body">
-        <div className="tl-labels" aria-hidden="true">
+        <div className="tl-labels">
           <span className="tl-label-ruler" />
           <span className="tl-label"><Film size={12} /></span>
           {transitionPairs.length > 0 && <span className="tl-label transition-lane-label">FX</span>}
-          <span className="tl-label">CC</span>
-          {overlays.length > 0 && <span className="tl-label overlay-lane-label">IMG</span>}
+          <span className="tl-label caption-lane-label">
+            CC
+            {captions.length > 0 && (
+              <button type="button" onClick={onDeleteAllCaptions} disabled={isCaptureActive} aria-label="Delete all captions" title={isCaptureActive ? "Stop recording to delete captions" : "Delete all captions"}><Trash2 size={13} /></button>
+            )}
+          </span>
+          {overlays.length > 0 && <span className="tl-label overlay-lane-label">OVR</span>}
           {voiceoverTrack && <span className="tl-label voice"><AudioLines size={12} /></span>}
           {audioTracks.map((track) => <span className={`tl-label audio-${track.kind}-label`} key={track.id}>{track.kind === "music" ? "MUS" : "SFX"}</span>)}
         </div>
@@ -1159,11 +1207,11 @@ export function CaptionTimeline(props: Props) {
                         bounds: [0, durationSeconds], snaps: collectSnapPoints(`overlay:${overlay.id}`),
                       });
                     }}
-                    aria-label={`${overlay.kind === "image" ? "Image" : "Text"} overlay, ${formatTimecode(overlay.start)} to ${formatTimecode(overlay.end)}. Drag to move or trim.`}
-                    title={`${overlay.name || overlay.text || "Overlay"} · drag to move, drag edges to trim`}
+                    aria-label={`${overlay.kind === "image" ? "Image" : overlay.kind === "scene" ? "Scene" : "Text"} overlay, ${formatTimecode(overlay.start)} to ${formatTimecode(overlay.end)}. Drag to move or trim.`}
+                    title={`${overlay.name || overlay.text || "Overlay"} · click to edit, drag to move, drag edges to trim, Delete to remove`}
                   >
                     <i className="tl-handle left" data-edge="start" aria-hidden="true" />
-                    <strong>{overlay.kind === "image" ? overlay.name || "Image" : overlay.text || "Text overlay"}</strong>
+                    <strong>{overlay.kind === "scene" ? `${SCENES.find((item) => item.id === overlay.scene)?.name ?? "Scene"}${overlay.text ? ` · ${overlay.text}` : ""}` : overlay.kind === "image" ? overlay.name || "Image" : overlay.text || "Text overlay"}</strong>
                     <i className="tl-handle right" data-edge="end" aria-hidden="true" />
                   </button>
                 ))}
@@ -1320,11 +1368,11 @@ export function CaptionTimeline(props: Props) {
             <TimecodeField label="Duration" value={selectedCaption.end - selectedCaption.start} onCommit={(length) => commitCaptionTiming(selectedCaption, selectedCaption.start, selectedCaption.start + Math.max(MIN_CAPTION_DURATION, length))} />
           </div>
           <div className="timeline-quick-actions">
-            <button type="button" onClick={() => commitCaptionTiming(selectedCaption, currentTime, Math.max(selectedCaption.end, currentTime + MIN_CAPTION_DURATION))} disabled={currentTime >= selectedCaption.end - MIN_CAPTION_DURATION}><ArrowLeftToLine size={12} /> Start at playhead</button>
-            <button type="button" onClick={() => commitCaptionTiming(selectedCaption, selectedCaption.start, currentTime)} disabled={currentTime <= selectedCaption.start + MIN_CAPTION_DURATION}><ArrowRightToLine size={12} /> End at playhead</button>
+            <button type="button" onClick={() => moveCaptionEdgeToPlayhead(selectedCaption, "start")} disabled={Math.abs(currentTime - selectedCaption.start) < PLAYHEAD_TOLERANCE} title={Math.abs(currentTime - selectedCaption.start) < PLAYHEAD_TOLERANCE ? "The caption already starts here. Move the playhead first." : "Make this caption start at the playhead"}><ArrowLeftToLine size={12} /> Start at playhead</button>
+            <button type="button" onClick={() => moveCaptionEdgeToPlayhead(selectedCaption, "end")} disabled={currentTime <= selectedCaption.start + MIN_CAPTION_DURATION || Math.abs(currentTime - selectedCaption.end) < PLAYHEAD_TOLERANCE} title={currentTime <= selectedCaption.start + MIN_CAPTION_DURATION ? "Move the playhead past the start of this caption first" : "Make this caption end at the playhead"}><ArrowRightToLine size={12} /> End at playhead</button>
             <button type="button" onClick={() => commitCaptionTiming(selectedCaption, selectedCaption.start - 0.1, selectedCaption.end - 0.1)}>−0.1s</button>
             <button type="button" onClick={() => commitCaptionTiming(selectedCaption, selectedCaption.start + 0.1, selectedCaption.end + 0.1)}>+0.1s</button>
-            <button type="button" onClick={() => onSeek(selectedCaption.start)}><Play size={11} /> Go to start</button>
+            <button type="button" onClick={() => goToCaptionStart(selectedCaption)} title="Move the playhead to the start of this caption"><SkipBack size={11} /> Go to start</button>
           </div>
         </div>
       )}

@@ -8,7 +8,11 @@ export type Caption = {
 };
 
 export type CaptionStyle = "classic" | "highlight" | "minimal";
-export type CaptionFont = "dm-sans" | "manrope" | "noto-sans" | "arial" | "impact";
+export type CaptionFont = "dm-sans" | "manrope" | "noto-sans" | "arial" | "impact"
+  | "anton" | "bebas-neue" | "oswald" | "montserrat" | "poppins" | "archivo-black" | "league-spartan"
+  | "playfair-display" | "cinzel" | "cormorant-garamond" | "dm-serif-display" | "abril-fatface"
+  | "great-vibes" | "dancing-script" | "pacifico" | "lobster" | "satisfy" | "caveat" | "permanent-marker"
+  | "bangers" | "fredoka" | "righteous" | "orbitron" | "special-elite";
 export type CaptionAccentPlacement = "start" | "middle" | "end" | "alternating" | "manual";
 export type CaptionActiveHighlight = "fill" | "pill" | "underline" | "off";
 export type CaptionEmphasisMode = "off" | "automatic" | "manual";
@@ -151,7 +155,9 @@ export type VideoTransitionId =
   | "hard-cut" | "cross-dissolve" | "fade-black" | "fade-white" | "match-cut" | "j-l-cut"
   | "whip-pan" | "zoom-blur" | "push" | "slide" | "camera-fly-through"
   | "shape-wipe" | "mask-reveal" | "morph" | "glitch" | "flash" | "light-leak"
-  | "rgb-split" | "particle-dissolve" | "logo-stinger";
+  | "rgb-split" | "particle-dissolve" | "logo-stinger"
+  | "glass-panels" | "sparkle-wipe" | "gold-ornaments" | "film-burn" | "light-sweep" | "brush-stroke"
+  | "ink-spread" | "slat-reveal" | "diagonal-split" | "cube-3d" | "spin-zoom" | "color-curtains";
 
 export type VideoTransition = {
   id: string;
@@ -165,9 +171,16 @@ export type VideoTransition = {
 export type VisualTextStyle = "standard" | "title" | "lower-third";
 export type VisualTextAnimation = "none" | "fade" | "slide-up" | "pop" | "typewriter";
 
+/** Animated intro, outro and in-between title scenes. */
+export type SceneId = "glass-panels" | "gold-celebration" | "light-rays" | "film-burn" | "bold-bars" | "cinema";
+export type ScenePlacement = "intro" | "outro" | "between";
+
 export type VisualOverlay = {
   id: string;
-  kind: "text" | "image";
+  /** For a scene, `text` is its title and may be empty. */
+  kind: "text" | "image" | "scene";
+  scene?: SceneId;
+  placement?: ScenePlacement;
   start: number;
   end: number;
   text?: string;
