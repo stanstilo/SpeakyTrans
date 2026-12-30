@@ -50,7 +50,7 @@ import {
 } from "./lib/detachedAudio";
 import { getDefaultMediaSize, readOverlayMedia, retimeOverlay, SCENE_DEFAULT_DURATION } from "./lib/visualOverlays";
 import { getVideoAspectRatio } from "./lib/videoTransform";
-import { DEFAULT_VIDEO_COLOR_GRADE, DEFAULT_VIDEO_TRANSFORM, type AudioTimelineTrack, type Caption, type HiddenTracks, type RecordedVideo, type RecordedVideoEdits, type SceneId, type ScenePlacement, type VideoColorGrade, type VideoEffectId, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverClip, type VoiceoverSelection } from "./types";
+import { DEFAULT_VIDEO_COLOR_GRADE, DEFAULT_VIDEO_TRANSFORM, type AudioTimelineTrack, type Caption, type HiddenTracks, type RecordedVideo, type RecordedVideoEdits, type SceneId, type ScenePlacement, type VideoColorGrade, type VideoEffectId, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverClip, type VoiceoverSelection, type VoiceoverTrack } from "./types";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { supabase } from "./lib/supabase";
 import type { User } from "@supabase/supabase-js";
@@ -138,9 +138,63 @@ type EditSnapshot = {
   auxiliaryAudio: { trackId: string; clips: VoiceoverClip[] }[];
 };
 
+/** Everything needed to bring a project back after another video replaced it. */
+type ProjectSnapshot = {
+  recordingId: string | null;
+  mediaFile: File | null;
+  mediaName: string;
+  title: string;
+  duration: number;
+  time: number;
+  /** The browser can't play the original file, so it is converted again (and the edits reapplied) when restored. */
+  converted: boolean;
+  edit: EditSnapshot;
+  history: { past: EditSnapshot[]; future: EditSnapshot[] };
+  voice: VoiceoverTrack | null;
+  music: VoiceoverTrack | null;
+  soundEffects: VoiceoverTrack | null;
+  sourceAudio: VoiceoverTrack | null;
+  cleanedAudioBlob: Blob | null;
+  captionStyle: ReturnType<typeof useMediaStudio>["captionStyle"];
+  captionCustomization: ReturnType<typeof useMediaStudio>["captionCustomization"];
+  videoFilter: ReturnType<typeof useMediaStudio>["videoFilter"];
+  sourceLanguage: string;
+  targetLanguage: string;
+  translationEnabled: boolean;
+  bilingualCaptions: boolean;
+  originalVolume: number;
+  masterVolume: number;
+  audioDucking: boolean;
+  videoDisabled: boolean;
+  clipAudioMuted: boolean;
+  hiddenTracks: HiddenTracks;
+};
+
 const HISTORY_LIMIT = 100;
+/** How many replaced projects can be brought back with undo. */
+const PROJECT_HISTORY_LIMIT = 5;
 /** Keystrokes closer together than this are undone as one step. */
 const TEXT_EDIT_GROUP_MS = 1500;
+
+const STUDIO_CLEARED_KEY = "speakytrans-studio-cleared";
+
+/** Remembers across refreshes that the studio was cleared, so the last recording isn't opened again. */
+function setStudioCleared(cleared: boolean) {
+  try {
+    if (cleared) localStorage.setItem(STUDIO_CLEARED_KEY, "1");
+    else localStorage.removeItem(STUDIO_CLEARED_KEY);
+  } catch {
+    // Without browser storage the studio still clears; it just isn't remembered.
+  }
+}
+
+function wasStudioCleared(): boolean {
+  try {
+    return localStorage.getItem(STUDIO_CLEARED_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
 
 const NO_TRANSITIONS: VideoTransition[] = [];
 const NO_OVERLAYS: VisualOverlay[] = [];
@@ -232,6 +286,8 @@ function App() {
   const [signingOut, setSigningOut] = useState(false);
   const [toast, setToast] = useState("");
   const [toastUndo, setToastUndo] = useState<EditSnapshot | null>(null);
+  /** The replaced project the current toast offers to bring back. */
+  const [toastProjectUndo, setToastProjectUndo] = useState<ProjectSnapshot | null>(null);
   const [toastConfirmation, setToastConfirmation] = useState<{ id: string; message: string; confirmLabel: string } | null>(null);
   const [effectsRequest, setEffectsRequest] = useState(0);
   const [transitionPickerRequest, setTransitionPickerRequest] = useState(0);
@@ -266,6 +322,7 @@ function App() {
   const overlayRecordingStartedRef = useRef(false);
   const voicePlaybackClipIdRef = useRef<string | null>(null);
   const previousRecordingCount = useRef(0);
+  const openedAtRef = useRef(Date.now());
   const mediaDurationRef = useRef(mediaDurationSeconds);
   mediaDurationRef.current = mediaDurationSeconds;
   const segmentsRef = useRef(segments);
@@ -290,6 +347,11 @@ function App() {
     ...(soundEffectsTrack.track ? [{ ...soundEffectsTrack.track, kind: "effects" as const }] : []),
   ], [musicTrack.track, soundEffectsTrack.track, extractedAudio]);
   const historyRef = useRef<{ past: EditSnapshot[]; future: EditSnapshot[] }>({ past: [], future: [] });
+  /** Projects replaced by an upload, so undo and redo can switch between them. */
+  const projectHistoryRef = useRef<{ past: ProjectSnapshot[]; future: ProjectSnapshot[] }>({ past: [], future: [] });
+  /** The source file the project history belongs to. Opening anything else clears that history. */
+  const projectSourceRef = useRef("");
+  const projectRestoreRef = useRef<{ sourceUrl: string; project: ProjectSnapshot } | null>(null);
   const textEditSession = useRef<{ id: number; at: number } | null>(null);
   const editStateRef = useRef<EditSnapshot>({ captions: [], segments: [], transitions: [], overlays: [], videoEffects: [], videoTransform: DEFAULT_VIDEO_TRANSFORM, colorGrade: DEFAULT_VIDEO_COLOR_GRADE, voice: null, auxiliaryAudio: [] });
   editStateRef.current = {
@@ -335,15 +397,17 @@ function App() {
   }, [navigate]);
 
   /** Pass the snapshot saved just before an edit to offer an Undo button for that edit. */
-  const notify = useCallback((message: string, undoSnapshot: EditSnapshot | null = null) => {
+  const notify = useCallback((message: string, undoSnapshot: EditSnapshot | null = null, undoProject: ProjectSnapshot | null = null) => {
     setToast(message);
     setToastUndo(undoSnapshot);
+    setToastProjectUndo(undoProject);
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => {
       toastTimer.current = null;
       setToast("");
       setToastUndo(null);
-    }, undoSnapshot ? 8000 : 3800);
+      setToastProjectUndo(null);
+    }, undoSnapshot || undoProject ? 8000 : 3800);
   }, []);
 
   const dismissToast = useCallback(() => {
@@ -353,6 +417,7 @@ function App() {
     }
     setToast("");
     setToastUndo(null);
+    setToastProjectUndo(null);
   }, []);
 
   const settleToastConfirmation = useCallback((confirmed: boolean) => {
@@ -478,6 +543,7 @@ function App() {
     history.past.push(editStateRef.current);
     if (history.past.length > HISTORY_LIMIT) history.past.shift();
     history.future = [];
+    projectHistoryRef.current.future = [];
     setHistoryVersion((version) => version + 1);
   }, []);
 
@@ -505,10 +571,87 @@ function App() {
     textEditSession.current = null;
   }, [musicTrack.setClips, musicTrack.track?.id, soundEffectsTrack.setClips, soundEffectsTrack.track?.id, sourceAudioTrack.setClips, sourceAudioTrack.track?.id, studio.loadCaptions, voiceover.setClips, voiceover.track?.id]);
 
+  const captureProject = (): ProjectSnapshot | null => (!activeMediaUrl || (!selectedRecording && !mediaFile) ? null : {
+    recordingId: selectedRecording?.id ?? null,
+    mediaFile: selectedRecording ? null : mediaFile,
+    mediaName,
+    title: projectTitle,
+    duration: mediaDurationSeconds,
+    time: timelineTime,
+    converted: activeMediaUrl !== activeSourceUrl,
+    edit: editStateRef.current,
+    history: historyRef.current,
+    voice: voiceover.track,
+    music: musicTrack.track,
+    soundEffects: soundEffectsTrack.track,
+    sourceAudio: sourceAudioTrack.track,
+    cleanedAudioBlob,
+    captionStyle: studio.captionStyle,
+    captionCustomization: studio.captionCustomization,
+    videoFilter: studio.videoFilter,
+    sourceLanguage: studio.sourceLanguage,
+    targetLanguage,
+    translationEnabled,
+    bilingualCaptions,
+    originalVolume,
+    masterVolume,
+    audioDucking,
+    videoDisabled,
+    clipAudioMuted,
+    hiddenTracks,
+  });
+  const captureProjectRef = useRef(captureProject);
+  captureProjectRef.current = captureProject;
+
+  /** Swaps the open project for the one before (or after) an upload replaced it. */
+  const switchProject = (from: "past" | "future") => {
+    const projects = projectHistoryRef.current;
+    const target = projects[from][projects[from].length - 1];
+    if (!target) return;
+    if (
+      studio.captureState !== "idle" || voiceRecording || studio.isTranscribing || videoTranscriptionStage !== null
+      || editedExportProgress !== null || clipImportProgress !== null || extractingAudio || mergingAudio
+      || isCleaningAudio || voiceSeparationInProgress
+    ) {
+      notify("Wait for the current task to finish before switching back to the other video.");
+      return;
+    }
+    const recording = target.recordingId ? studio.recordings.find((item) => item.id === target.recordingId) : null;
+    if (target.recordingId ? !recording : !target.mediaFile) {
+      projects[from].pop();
+      setHistoryVersion((version) => version + 1);
+      notify("That recording was deleted, so it can’t be brought back.");
+      return;
+    }
+    const current = captureProject();
+    projects[from].pop();
+    if (current) projects[from === "past" ? "future" : "past"].push(current);
+    cancelPendingTranslations();
+    studio.videoRef.current?.pause();
+    voiceoverAudioRef.current?.pause();
+    const sourceUrl = recording ? recording.sourcePreviewUrl ?? recording.previewUrl : URL.createObjectURL(target.mediaFile!);
+    // The edits are put back once the file has been swapped, in the effect that otherwise resets them.
+    projectSourceRef.current = sourceUrl;
+    projectRestoreRef.current = { sourceUrl, project: target };
+    setMediaUrl(recording ? "" : sourceUrl);
+    setMediaFile(target.mediaFile);
+    setMediaName(target.mediaName);
+    setSelectedRecordingId(target.recordingId);
+    setProjectTitle(target.title);
+    studio.setMediaError("");
+    setHistoryVersion((version) => version + 1);
+    notify(from === "past" ? "Previous video restored with its edits." : "Uploaded video opened again.");
+  };
+  const switchProjectRef = useRef(switchProject);
+  switchProjectRef.current = switchProject;
+
   const undo = useCallback(() => {
     const history = historyRef.current;
     const previous = history.past.pop();
-    if (!previous) return;
+    if (!previous) {
+      switchProjectRef.current("past");
+      return;
+    }
     history.future.push(editStateRef.current);
     restoreSnapshot(previous);
     setHistoryVersion((version) => version + 1);
@@ -517,7 +660,10 @@ function App() {
   const redo = useCallback(() => {
     const history = historyRef.current;
     const next = history.future.pop();
-    if (!next) return;
+    if (!next) {
+      switchProjectRef.current("future");
+      return;
+    }
     history.past.push(editStateRef.current);
     restoreSnapshot(next);
     setHistoryVersion((version) => version + 1);
@@ -563,11 +709,18 @@ function App() {
   }, [activeSourceUrl]);
 
   useEffect(() => {
-    if (studio.recordings.length > previousRecordingCount.current && studio.recordings[0]) {
-      setSelectedRecordingId(studio.recordings[0].id);
+    const newest = studio.recordings[0];
+    // A recording made just now always opens. Saved ones, restored on page load, stay closed if the studio was cleared.
+    if (newest && studio.recordings.length > previousRecordingCount.current
+      && (newest.createdAt >= openedAtRef.current || !wasStudioCleared())) {
+      setSelectedRecordingId(newest.id);
     }
     previousRecordingCount.current = studio.recordings.length;
   }, [studio.recordings]);
+
+  useEffect(() => {
+    if (selectedRecording) setStudioCleared(false);
+  }, [selectedRecording?.id]);
 
   useEffect(() => {
     if (!selectedRecording) {
@@ -667,7 +820,9 @@ function App() {
   useEffect(() => {
     const swap = sourceSwapRef.current;
     sourceSwapRef.current = null;
+    const sourceUrl = activeSourceUrlRef.current;
     if (swap && swap.url === activeMediaUrl) {
+      projectSourceRef.current = sourceUrl;
       setMediaDurationSeconds(swap.duration);
       setTimelineTime(swap.startAt);
       loadSeekRef.current = swap.startAt;
@@ -675,7 +830,57 @@ function App() {
       setIsVoiceTrackPlaying(false);
       return;
     }
+    if (projectSourceRef.current !== sourceUrl) {
+      projectSourceRef.current = sourceUrl;
+      projectHistoryRef.current = { past: [], future: [] };
+    }
     clipImportAbortRef.current?.abort();
+    const restore = projectRestoreRef.current;
+    if (restore?.sourceUrl === sourceUrl) {
+      const { project } = restore;
+      // A file that needs converting loads twice: first the original, then the converted copy.
+      if (!project.converted || activeMediaUrl !== sourceUrl) projectRestoreRef.current = null;
+      const { edit } = project;
+      // Tracks that were switched off stay off, even though their items reappear.
+      trackCountsRef.current = null;
+      historyRef.current = project.history;
+      textEditSession.current = null;
+      loadSeekRef.current = project.time;
+      setTimelineTime(project.time);
+      setMediaDurationSeconds(project.duration);
+      studio.loadCaptions(edit.captions);
+      setSegments(edit.segments);
+      setTransitions(edit.transitions);
+      setVisualOverlays(edit.overlays);
+      setVideoEffects(edit.videoEffects);
+      setVideoTransform(edit.videoTransform);
+      setColorGrade(edit.colorGrade);
+      voiceover.loadTrack(project.voice);
+      musicTrack.loadTrack(project.music);
+      soundEffectsTrack.loadTrack(project.soundEffects);
+      sourceAudioTrack.loadTrack(project.sourceAudio);
+      setCleanedAudioBlob(project.cleanedAudioBlob);
+      studio.setCaptionStyle(project.captionStyle);
+      studio.setCaptionCustomization(project.captionCustomization);
+      studio.setVideoFilter(project.videoFilter);
+      studio.setSourceLanguage(project.sourceLanguage);
+      setTargetLanguage(project.targetLanguage);
+      setTranslationEnabled(project.translationEnabled);
+      setBilingualCaptions(project.bilingualCaptions);
+      setOriginalVolume(project.originalVolume);
+      setMasterVolume(project.masterVolume);
+      setAudioDucking(project.audioDucking);
+      setVideoDisabled(project.videoDisabled);
+      setClipAudioMuted(project.clipAudioMuted);
+      setHiddenTracks(project.hiddenTracks);
+      setSelection(null);
+      setIsVideoPlaying(false);
+      setIsVoiceTrackPlaying(false);
+      voicePlaybackClipIdRef.current = null;
+      setHistoryVersion((version) => version + 1);
+      return;
+    }
+    projectRestoreRef.current = null;
     loadSeekRef.current = 0;
     setTimelineTime(0);
     setMediaDurationSeconds(0);
@@ -1164,8 +1369,17 @@ function App() {
       studio.setMediaError("Choose a supported video file to import.");
       return;
     }
+    const replaced = captureStateRef.current === "idle" ? captureProjectRef.current() : null;
+    projectHistoryRef.current = {
+      past: replaced ? [...projectHistoryRef.current.past, replaced].slice(-PROJECT_HISTORY_LIMIT) : [],
+      future: [],
+    };
+    // The replaced video's captions don't belong on the new one. Undo brings them back.
+    if (replaced) studio.loadCaptions([]);
     if (mediaUrl) URL.revokeObjectURL(mediaUrl);
-    setMediaUrl(URL.createObjectURL(file));
+    const url = URL.createObjectURL(file);
+    projectSourceRef.current = url;
+    setMediaUrl(url);
     setMediaName(file.name);
     setMediaFile(file);
     setSelectedRecordingId(null);
@@ -1178,7 +1392,8 @@ function App() {
     sourceAudioTrack.deleteTrack();
     setProjectTitle(file.name.replace(/\.[^.]+$/, "") || "Untitled video");
     studio.setMediaError("");
-    notify("Video added. Your file stays on this device.");
+    if (replaced) notify("Video opened in place of the previous one. Undo brings the previous video back.", null, replaced);
+    else notify("Video added. Your file stays on this device.");
   }, [mediaUrl, notify, sourceAudioTrack.deleteTrack, studio, voiceover.deleteTrack]);
 
   const handleUnsupportedVideo = useCallback((sourceUrl: string) => {
@@ -1308,6 +1523,7 @@ function App() {
     setMediaFile(null);
     setMediaName("");
     setSelectedRecordingId(null);
+    setStudioCleared(true);
     setProjectTitle("Untitled video");
     setSelection(null);
     setFocusCaptionId(null);
@@ -2965,8 +3181,8 @@ function App() {
                 selection={selection}
                 focusCaptionId={focusCaptionId}
                 shortcutsEnabled={activeView === "Studio" && !isDeleteConfirmOpen}
-                canUndo={historyVersion >= 0 && historyRef.current.past.length > 0}
-                canRedo={historyVersion >= 0 && historyRef.current.future.length > 0}
+                canUndo={historyVersion >= 0 && (historyRef.current.past.length > 0 || projectHistoryRef.current.past.length > 0)}
+                canRedo={historyVersion >= 0 && (historyRef.current.future.length > 0 || projectHistoryRef.current.future.length > 0)}
                 onUndo={undo}
                 onRedo={redo}
                 onCheckpoint={checkpoint}
@@ -3247,6 +3463,10 @@ function App() {
             {/* Hidden once another edit is made, so it can only undo the edit it was shown for. */}
             {toastUndo && historyRef.current.past[historyRef.current.past.length - 1] === toastUndo && (
               <button type="button" className="toast-action primary" onClick={() => { undo(); dismissToast(); }}>Undo</button>
+            )}
+            {toastProjectUndo && historyRef.current.past.length === 0
+              && projectHistoryRef.current.past[projectHistoryRef.current.past.length - 1] === toastProjectUndo && (
+              <button type="button" className="toast-action primary" onClick={() => { dismissToast(); undo(); }}>Undo</button>
             )}
             <button type="button" className="toast-close" onClick={dismissToast} aria-label="Dismiss notification" title="Dismiss">
               <X size={13} />

@@ -123,6 +123,14 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return element.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName);
 }
 
+/** Sliders, checkboxes and file pickers have no text of their own to undo, so Ctrl+Z there still undoes edits. */
+function hasTextUndo(target: EventTarget | null): boolean {
+  if (!isTypingTarget(target)) return false;
+  const element = target as HTMLElement;
+  if (element.tagName === "SELECT") return false;
+  return !(element instanceof HTMLInputElement) || !["range", "checkbox", "radio", "file", "color", "button"].includes(element.type);
+}
+
 /** Snaps a moving clip by whichever of its edges is closest to a snap point. */
 function snapMovingRange(start: number, duration: number, snap: (value: number) => number): number {
   const byStart = snap(start);
@@ -962,9 +970,11 @@ export function CaptionTimeline(props: Props) {
   // Keyboard shortcuts, read through a ref so the listener always sees fresh props.
   const shortcutHandler = useRef<(event: KeyboardEvent) => void>(() => undefined);
   shortcutHandler.current = (event: KeyboardEvent) => {
-    if (!shortcutsEnabled || isCaptureActive || event.defaultPrevented || isTypingTarget(event.target)) return;
+    if (!shortcutsEnabled || isCaptureActive || event.defaultPrevented) return;
     const modifier = event.ctrlKey || event.metaKey;
     const key = event.key.toLowerCase();
+    const isUndoKey = modifier && (key === "z" || key === "y");
+    if (isUndoKey ? hasTextUndo(event.target) : isTypingTarget(event.target)) return;
     if (modifier && key === "z") {
       event.preventDefault();
       if (event.shiftKey) onRedo();
