@@ -61,7 +61,7 @@ export function VoiceRecorder({ capture, disabled, playhead, language, onLanguag
 
   return (
     <section className="editor-section video-transcription-section voice-recorder">
-      <div className="section-heading"><span className="section-icon coral"><Mic2 size={15} /></span><div><h3>Voice recorder</h3><p>Record only your voice, then use it as a transcript, a voiceover, or both.</p></div></div>
+      <div className="section-heading"><span className="section-icon coral"><Mic2 size={15} /></span><div><h3>Voice recorder</h3><p>Record your voice or upload an audio file, then use it as a transcript, a voiceover, or both.</p></div></div>
 
       <label className="field-label" htmlFor="voice-recorder-language">Spoken language</label>
       <div className="select-wrap"><select id="voice-recorder-language" value={language} disabled={busy} onChange={(event) => onLanguageChange(event.target.value)}>{LANGUAGES.map((item) => <option value={item.code} key={item.code}>{item.name}</option>)}</select></div>

@@ -11,6 +11,7 @@ type Props = {
   isCaptureBusy: boolean;
   onOpenInStudio: (recordingId: string) => void;
   onExport: (recording: RecordedVideo) => void;
+  isExporting: boolean;
   onShare: (recording: RecordedVideo) => void;
   sharingRecordingId: string | null;
   onDelete: (recordingId: string) => void;
@@ -33,6 +34,7 @@ type RecordingCardProps = {
   isCaptureBusy: boolean;
   onOpenInStudio: (recordingId: string) => void;
   onExport: (recording: RecordedVideo) => void;
+  isExporting: boolean;
   onShare: (recording: RecordedVideo) => void;
   sharingRecordingId: string | null;
   onDelete: (recordingId: string) => void;
@@ -45,6 +47,7 @@ function RecordingCard({
   isCaptureBusy,
   onOpenInStudio,
   onExport,
+  isExporting,
   onShare,
   sharingRecordingId,
   onDelete,
@@ -77,10 +80,10 @@ function RecordingCard({
         <button type="button" className="library-open-button" onClick={() => onOpenInStudio(recording.id)}>
           <Clapperboard size={14} /> Open in studio
         </button>
-        <button type="button" className="library-icon-button" onClick={() => onShare(recording)} disabled={sharingRecordingId !== null} aria-label={`Share recording ${total - index}`} aria-busy={sharingRecordingId === recording.id} title={sharingRecordingId === recording.id ? "Uploading video" : "Create a public share link"}>
+        <button type="button" className="library-icon-button" onClick={() => onShare(recording)} disabled={sharingRecordingId !== null || isExporting} aria-label={`Share recording ${total - index}`} aria-busy={sharingRecordingId === recording.id} title={sharingRecordingId === recording.id ? "Uploading video" : "Create a public share link"}>
           <Share2 size={15} />
         </button>
-        <button type="button" className="library-icon-button" onClick={() => onExport(recording)} aria-label={`Export recording ${index + 1} as ${format}`} title={`Export ${format}`}>
+        <button type="button" className="library-icon-button" onClick={() => onExport(recording)} disabled={isExporting} aria-label={`Export recording ${total - index} with latest edits`} title="Export with latest edits">
           <Download size={15} />
         </button>
         <button type="button" className="library-icon-button library-delete-button" disabled={isCaptureBusy} onClick={() => onDelete(recording.id)} aria-label={`Delete recording ${index + 1}`} title="Delete recording">
@@ -100,6 +103,7 @@ export function VideoLibrary({
   isCaptureBusy,
   onOpenInStudio,
   onExport,
+  isExporting,
   onShare,
   sharingRecordingId,
   onDelete,
@@ -111,7 +115,7 @@ export function VideoLibrary({
         <div>
           <div className="eyebrow page-eyebrow"><span className="eyebrow-mark"><Film size={12} /></span> YOUR CREATIONS</div>
           <h1 id="video-library-title" tabIndex={-1}>Your recordings</h1>
-          <p>Every clip is here when you’re ready to preview, share, export, or delete it.</p>
+          <p>Previews show the original recording. Exports and shared links include your latest edits.</p>
         </div>
         <div className="video-library-summary" aria-live="polite">
           <span>{recordings.length}</span> {recordings.length === 1 ? "video" : "videos"} saved locally
@@ -151,6 +155,7 @@ export function VideoLibrary({
                 isCaptureBusy={isCaptureBusy}
                 onOpenInStudio={onOpenInStudio}
                 onExport={onExport}
+                isExporting={isExporting}
                 onShare={onShare}
                 sharingRecordingId={sharingRecordingId}
                 onDelete={onDelete}

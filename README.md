@@ -94,7 +94,7 @@ Cloudflare R2's free Standard allowance is 10 GB-month of storage, 1 million Cla
 - `/studio` — record or edit a video; requires sign-in; `/` redirects here.
 - `/videos` — browse recordings; `/my-videos` redirects here.
 - `/export` — download recorded videos, transcripts, or subtitles.
-- `/templates` — apply a caption style and filter, then continue in Studio.
+- `/templates` — choose a template, add clips or photos and text, and open the finished, editable video in Studio. Clips are joined and the backing music is made on the device.
 - `/help` and `/settings` — product guidance and local privacy/recording details.
 
 All routes other than `/auth` require an authenticated account. The sidebar navigation updates the URL, and browser back/forward navigation works across these views. Sign out from the top bar. Authentication is managed by Supabase; recordings and edits remain in the browser's IndexedDB and are not moved to a cloud account.

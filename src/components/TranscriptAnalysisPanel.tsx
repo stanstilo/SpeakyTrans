@@ -75,7 +75,7 @@ export function TranscriptAnalysisPanel({ transcriptText }: Props) {
         {analyzing ? <LoaderCircle size={13} className="ai-voice-spinner" /> : <Sparkles size={13} />}
         {analyzing ? "Analyzing transcript…" : "Analyze transcript"}
       </button>
-      <p className="transcript-analysis-privacy">The transcript is sent to Google Gemini or Cloudflare Workers AI for analysis, and Google may use it to improve its products. Leave out personal or confidential details. Learning links open site-scoped searches and are not live-verified.</p>
+      <p className="transcript-analysis-privacy">Learning links open site-scoped searches and are not live-verified.</p>
       {error && <p className="inline-error" role="alert">{error}</p>}
 
       {analysis && (

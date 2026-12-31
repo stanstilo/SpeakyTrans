@@ -53,7 +53,7 @@ export async function generateSoundEffect(preset: SoundEffectPreset, duration: n
   return new Blob([encodeWav(rendered)], { type: "audio/wav" });
 }
 
-function encodeWav(buffer: AudioBuffer): ArrayBuffer {
+export function encodeWav(buffer: AudioBuffer): ArrayBuffer {
   const samples = buffer.getChannelData(0);
   const bytes = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(bytes);

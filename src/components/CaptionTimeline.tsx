@@ -1112,7 +1112,7 @@ export function CaptionTimeline(props: Props) {
               ? isPlaying ? "Pause voiceover track" : "Play voiceover track"
               : isPlaying ? "Pause preview" : "Play preview"}
             title={!canPlayback
-              ? "Upload a video or add voiceover audio to play"
+              ? "Upload a video or a voice to play"
               : selection?.kind === "voice"
                 ? isPlaying ? "Pause voiceover track (Space)" : "Play selected voiceover track (Space)"
                 : isPlaying ? "Pause (Space)" : "Play (Space)"}

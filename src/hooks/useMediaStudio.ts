@@ -1,3 +1,4 @@
+import { editSignature } from "../lib/savedEdits";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   Caption,
@@ -1015,8 +1016,12 @@ export function useMediaStudio() {
     return secondId;
   }, []);
 
-  const persistRecordingEdits = useCallback(async (recordingId: string, edits: RecordedVideoEdits): Promise<boolean> => {
-    if (!recordingsRef.current.some((recording) => recording.id === recordingId)) return false;
+  const persistRecordingEdits = useCallback(async (recordingId: string, latest: RecordedVideoEdits): Promise<boolean> => {
+    const stored = recordingsRef.current.find((recording) => recording.id === recordingId);
+    if (!stored) return false;
+    // Opening a recording saves it again unchanged, which shouldn't count as a new edit.
+    const unchanged = stored.edits && editSignature(stored.edits) === editSignature(latest);
+    const edits = { ...latest, savedAt: unchanged ? stored.edits?.savedAt : Date.now() };
     try {
       await saveRecordingEditsToStorage(recordingId, edits);
       const currentIndex = recordingsRef.current.findIndex((recording) => recording.id === recordingId);

@@ -1,9 +1,9 @@
+import { playMedia } from "../lib/playMedia";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Aperture, Captions, Maximize2, Mic2, Pause, Play, Shrink, Upload, WandSparkles } from "lucide-react";
+import { Aperture, Maximize2, Mic2, Pause, Play, Shrink, Upload, WandSparkles } from "lucide-react";
 import { findSegmentAt } from "../lib/timeline";
 import { clipSpeed, clipVolume, getTimelineTime, layoutDuration, toSourceTime } from "../lib/clipLayout";
 import type { CaptionCustomization, CaptionStyle, VideoColorGrade, VideoEffectId, VideoFilter, VideoSegment, VideoTransform, VideoTransition, VisualOverlay } from "../types";
-import type { TemplatePreset } from "../lib/templates";
 import type { CameraBubblePosition, CameraCorner, RecordingSource } from "../lib/screenCapture";
 import {
   getCaptionBackgroundColor,
@@ -67,7 +67,6 @@ type Props = {
   currentTime: number;
   translationEnabled: boolean;
   translationPending: boolean;
-  template: TemplatePreset | null;
   captionStyle: CaptionStyle;
   captionCustomization: CaptionCustomization;
   captionId: number | null;
@@ -135,7 +134,6 @@ export function VideoCanvas({
   currentTime,
   translationEnabled,
   translationPending,
-  template,
   captionStyle,
   captionCustomization,
   captionId,
@@ -291,7 +289,7 @@ export function VideoCanvas({
     if (!video) return;
     video.srcObject = cameraPreviewStream;
     if (cameraPreviewStream) {
-      void video.play().catch((error: unknown) => {
+      void playMedia(video).catch((error: unknown) => {
         onError(error instanceof Error
           ? `Could not display the live camera bubble: ${error.message}`
           : "Could not display the live camera bubble.");
@@ -732,7 +730,7 @@ export function VideoCanvas({
           cleanedIncomingAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * incomingMix));
           if (playing && incomingMix > 0 && cleanedIncomingAudio.paused && !cleanIncomingPlayPending && !cleanIncomingPlayRejected) {
             cleanIncomingPlayPending = true;
-            void cleanedIncomingAudio.play().then(() => {
+            void playMedia(cleanedIncomingAudio).then(() => {
               cleanIncomingPlayPending = false;
             }, (error: unknown) => {
               cleanIncomingPlayPending = false;
@@ -743,7 +741,7 @@ export function VideoCanvas({
         }
         if (playing && incomingVideo.paused && !incomingPlayPending && !incomingPlayRejected) {
           incomingPlayPending = true;
-          void incomingVideo.play().then(() => {
+          void playMedia(incomingVideo).then(() => {
             incomingPlayPending = false;
           }, (error: unknown) => {
             incomingPlayPending = false;
@@ -779,7 +777,7 @@ export function VideoCanvas({
           cleanedTailAudio.volume = Math.max(0, Math.min(1, cleanedPreviewVolume * tailMix));
           if (playing && cleanedTailAudio.paused && !cleanTailPlayPending && !cleanTailPlayRejected) {
             cleanTailPlayPending = true;
-            void cleanedTailAudio.play().then(() => {
+            void playMedia(cleanedTailAudio).then(() => {
               cleanTailPlayPending = false;
             }, (error: unknown) => {
               cleanTailPlayPending = false;
@@ -795,7 +793,7 @@ export function VideoCanvas({
         tailVideo.volume = Math.max(0, Math.min(1, previewVolume * tailMix));
         if (playing && tailVideo.paused && !tailPlayPending && !tailPlayRejected) {
           tailPlayPending = true;
-          void tailVideo.play().then(() => {
+          void playMedia(tailVideo).then(() => {
             tailPlayPending = false;
           }, (error: unknown) => {
             tailPlayPending = false;
@@ -938,7 +936,7 @@ export function VideoCanvas({
       audio.playbackRate = video.playbackRate;
       if (audio.paused && !playRejected && !playStarting) {
         playStarting = true;
-        void audio.play().then(() => {
+        void playMedia(audio).then(() => {
           playStarting = false;
         }, (error: unknown) => {
           playStarting = false;
@@ -1000,7 +998,7 @@ export function VideoCanvas({
   const translatedText = bilingual ? translatedCaption || (caption && translationPending ? "Translating…" : "") : "";
   const activeText = caption || (!bilingual && translationEnabled && translationPending ? "Translating…" : "");
   const previewText = activeText || (!translationEnabled && !mediaUrl && !isCapturing
-    ? template?.caption.join(" ") ?? "Your next story, beautifully understood."
+    ? "Your next story, beautifully understood."
     : "");
   const filterClass = `filter-${videoFilter}`;
   const captionFont = getCaptionFont(captionCustomization.font);
@@ -1200,7 +1198,6 @@ export function VideoCanvas({
         <div className="preview-heading">
           <span className="preview-title">Preview</span>
           <span className="preview-live"><span />{isRecording ? "LIVE" : mediaUrl ? "VIDEO" : "READY"}</span>
-          {template && <span className="active-template-indicator" title={`Recording template: ${template.name}`}><Captions size={11} />{template.name}</span>}
         </div>
         <div className="preview-tools">
           <button className="icon-button preview-upload" type="button" onClick={() => fileInputRef.current?.click()} aria-label="Upload a video">
@@ -1229,7 +1226,7 @@ export function VideoCanvas({
 
       <div className="preview-stage">
         <div className="stage-glow" aria-hidden="true" />
-        <div ref={frameRef} className={`video-frame ${filterClass}`} data-style={captionStyle} data-template={template?.id} data-orientation={orientation} data-aspect={getVideoAspectRatio(videoTransform.aspectRatio, orientation)}>
+        <div ref={frameRef} className={`video-frame ${filterClass}`} data-style={captionStyle} data-orientation={orientation} data-aspect={getVideoAspectRatio(videoTransform.aspectRatio, orientation)}>
           <div className={`video-effects-motion${playing && hasVideoEffect(videoEffects, "camera-shake") ? " camera-shake-active" : ""}`}>
             <video
               ref={videoRef}
@@ -1373,7 +1370,7 @@ export function VideoCanvas({
             </button>
           )}
           {!mediaUrl && !isCapturing && (
-            <div className={`preview-art${template ? ` scene-${template.scene} template-preview-art` : ""}`} aria-hidden="true">
+            <div className="preview-art" aria-hidden="true">
               <div className="art-sun" />
               <div className="art-window"><span /><span /><span /><i /></div>
               <div className="art-person"><i /><span /><b /></div>
@@ -1506,7 +1503,7 @@ export function VideoCanvas({
           <span className="resolution-badge">{getVideoAspectRatio(videoTransform.aspectRatio, orientation)}</span>
           <span>{videoTransform.speed === 1 ? "Preview" : `${videoTransform.speed}× playback`}</span>
         </div>
-        <span className="preview-footer-right">{isRecording ? "Captions appear as you speak" : template ? `Ready to record · ${template.name}` : "Ready to create"}</span>
+        <span className="preview-footer-right">{isRecording ? "Captions appear as you speak" : "Ready to create"}</span>
       </div>
     </section>
   );

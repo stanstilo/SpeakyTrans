@@ -59,7 +59,7 @@ export const TOOLS: Tool[] = [
   { name: "Transitions", category: "Effects", section: "Visual effects", keywords: "cut wipe dissolve", target: { action: "transitions" } },
 
   { name: "Voice recorder", category: "Audio", section: "Recording", keywords: "voiceover narration microphone mic", target: { tab: "audio", group: "record", anchor: "tool-voice-recorder" } },
-  { name: "Add voiceover file", category: "Audio", section: "Recording", keywords: "upload narration", target: { tab: "audio", group: "record", anchor: "tool-add-voiceover" } },
+  { name: "Upload voice", category: "Audio", section: "Recording", keywords: "add voiceover file narration audio transcript", target: { tab: "audio", group: "record", anchor: "tool-voice-recorder" } },
   { name: "Extract video audio", category: "Audio", section: "Recording", keywords: "detach separate merge download audio", target: { tab: "audio", group: "record", anchor: "tool-extract-audio" } },
   { name: "Background music", category: "Audio", section: "Music & sounds", keywords: "song track", target: { tab: "audio", group: "sounds", anchor: "tool-music" } },
   { name: "Sound effects", category: "Audio", section: "Music & sounds", keywords: "sfx whoosh chime click impact", target: { tab: "audio", group: "sounds", anchor: "tool-sound-effects" } },
@@ -82,7 +82,7 @@ export const TOOLS: Tool[] = [
   { name: "Upload a video or add clips", category: "Media & library", section: "Media", keywords: "import file merge join", target: { tab: "media", group: "library" } },
   { name: "My videos", category: "Media & library", section: "Media", keywords: "recordings saved gallery", target: { action: "my-videos" } },
   { name: "Create images, video and music with AI", category: "Media & library", section: "Media", keywords: "generate stock b-roll", target: { tab: "media", group: "ai" } },
-  { name: "Templates", category: "Media & library", section: "Assets", keywords: "presets styles", target: { action: "templates" } },
+  { name: "Templates", category: "Media & library", section: "Assets", keywords: "presets styles montage music photos slideshow intro capcut", target: { action: "templates" } },
 
   { name: "Transcribe video", category: "Captions", section: "Create", keywords: "subtitles speech to text whisper", target: { tab: "captions", group: "create", anchor: "tool-transcribe" } },
   { name: "Live captions", category: "Captions", section: "Create", keywords: "spoken language", target: { tab: "captions", group: "create", anchor: "tool-live-captions" } },

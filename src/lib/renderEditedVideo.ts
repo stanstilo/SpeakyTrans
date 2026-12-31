@@ -1,3 +1,4 @@
+import { playMedia } from "./playMedia";
 import { resolveMediaDuration } from "./mediaDuration";
 import { byStart, clipSpeed, clipVolume, fitToFile, fromSourceTime, layoutDuration, sourceStart, toSourceTime } from "./clipLayout";
 import { DEFAULT_VIDEO_COLOR_GRADE, type AudioTimelineTrack, type Caption, type CaptionCustomization, type CaptionStyle, type VideoColorGrade, type VideoEffectId, type VideoFilter, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverTrack } from "../types";
@@ -101,7 +102,7 @@ function waitForAudioMetadata(audio: HTMLAudioElement, description = "voiceover"
   });
 }
 
-function drawCaption(
+export function drawCaption(
   context: CanvasRenderingContext2D,
   captions: Caption[],
   time: number,
@@ -151,7 +152,7 @@ type LoadedImageOverlay = { overlay: VisualOverlay; image: HTMLImageElement; url
 /** `frame` keeps the last picture, so nothing flickers while the video jumps. */
 type LoadedVideoOverlay = { overlay: VisualOverlay; element: HTMLVideoElement; gain: GainNode; frame: HTMLCanvasElement; url: string };
 
-function drawVisualOverlays(
+export function drawVisualOverlays(
   context: CanvasRenderingContext2D,
   overlays: VisualOverlay[],
   images: LoadedImageOverlay[],
@@ -877,7 +878,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     const desired = clip.offset + (videoTime - clip.start);
     if (Math.abs(voiceAudio.currentTime - desired) > 0.2) voiceAudio.currentTime = desired;
     voiceGain.gain.value = voiceover.muted ? 0 : voiceover.volume;
-    if (playing && voiceAudio.paused) void voiceAudio.play().catch(() => undefined);
+    if (playing && voiceAudio.paused) void playMedia(voiceAudio).catch(() => undefined);
   };
 
   const syncAdditionalAudio = (videoTime: number, playing: boolean) => {
@@ -897,7 +898,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       const duck = options.audioDucking && track.kind === "music" && dialogueActive ? 0.25 : 1;
       gain.gain.setTargetAtTime(track.muted ? 0 : track.volume * duck, audioContext.currentTime, 0.035);
       if (playing && element.paused) {
-        void element.play().catch((error: unknown) => {
+        void playMedia(element).catch((error: unknown) => {
           playbackError = error instanceof Error ? error : new Error(`Could not play ${AUDIO_TRACK_NAMES[track.kind].track.toLowerCase()} during export.`);
         });
       } else if (!playing && !element.paused) element.pause();
@@ -912,7 +913,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     cleanedAudioGain.gain.value = playing ? Math.max(0, Math.min(1, options.originalVolume * mix)) : 0;
     if (playing && cleanedAudio.paused && !cleanedAudioPlayStarting && !playbackError) {
       cleanedAudioPlayStarting = true;
-      void cleanedAudio.play().then(() => {
+      void playMedia(cleanedAudio).then(() => {
         cleanedAudioPlayStarting = false;
       }, (error: unknown) => {
         cleanedAudioPlayStarting = false;
@@ -989,7 +990,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         if (!incomingStarted) {
           incomingStarted = true;
           incomingVideo.currentTime = sourceStart(nextSegment);
-          void incomingVideo.play().catch((error: unknown) => {
+          void playMedia(incomingVideo).catch((error: unknown) => {
             playbackError = error instanceof Error ? error : new Error("Could not play the incoming transition clip.");
           });
         }
@@ -1007,7 +1008,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
             if (Math.abs(cleanedIncomingAudio.currentTime - desiredCleanTime) > 0.15) cleanedIncomingAudio.currentTime = desiredCleanTime;
             cleanedIncomingGain.gain.value = options.originalVolume * incomingMix * nextVolume;
             if (transition.audioMode !== "l-cut" && cleanedIncomingAudio.paused) {
-              void cleanedIncomingAudio.play().catch((error: unknown) => {
+              void playMedia(cleanedIncomingAudio).catch((error: unknown) => {
                 playbackError = error instanceof Error ? error : new Error("Could not play cleaned transition audio.");
               });
             }
@@ -1034,7 +1035,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
           if (Math.abs(cleanedTailAudio.currentTime - desiredTailTime) > 0.15) cleanedTailAudio.currentTime = desiredTailTime;
           cleanedTailGain.gain.value = options.originalVolume * (1 - tailProgress) * audioTail.volume;
           if (cleanedTailAudio.paused) {
-            void cleanedTailAudio.play().catch((error: unknown) => {
+            void playMedia(cleanedTailAudio).catch((error: unknown) => {
               playbackError = error instanceof Error ? error : new Error("Could not play the cleaned transition tail.");
             });
           }
@@ -1042,7 +1043,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
           if (Math.abs(outgoingTailVideo.currentTime - desiredTailTime) > 0.15) outgoingTailVideo.currentTime = desiredTailTime;
           outgoingTailGain.gain.value = originalSourceVolume * (1 - tailProgress) * audioTail.volume;
           if (outgoingTailVideo.paused) {
-            void outgoingTailVideo.play().catch((error: unknown) => {
+            void playMedia(outgoingTailVideo).catch((error: unknown) => {
               playbackError = error instanceof Error ? error : new Error("Could not play the outgoing transition audio.");
             });
           }

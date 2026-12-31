@@ -1,3 +1,4 @@
+import { playMedia } from "../lib/playMedia";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AudioLines, Check, Download, Mic2, Pause, Play, Search, Sparkles, Square, Trash2, Upload, WandSparkles } from "lucide-react";
 import type { Caption, VoiceoverSelection } from "../types";
@@ -250,7 +251,7 @@ export function VoiceoverStudio({
         setSampleVoiceId("");
         setError("The voice sample could not be played.");
       };
-      await audio.play();
+      await playMedia(audio);
     } catch (caught) {
       setSampleVoiceId("");
       setError(caught instanceof Error ? caught.message : "Could not generate this voice sample.");

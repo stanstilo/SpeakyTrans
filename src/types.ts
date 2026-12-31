@@ -255,6 +255,8 @@ export type AudioTimelineTrack = VoiceoverTrack & {
 export type HiddenTracks = { captions?: boolean; overlays?: boolean; transitions?: boolean };
 
 export type RecordedVideoEdits = {
+  /** When these edits last changed. */
+  savedAt?: number;
   captions: Caption[];
   segments: VideoSegment[];
   transitions?: VideoTransition[];
