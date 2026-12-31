@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Clapperboard, Download, Film, Share2, Trash2 } from "lucide-react";
+import { Clapperboard, Download, Film, Play, RotateCcw, Share2, Trash2 } from "lucide-react";
 import type { RecordedVideo } from "../types";
 
 type Props = {
@@ -15,8 +15,14 @@ type Props = {
   onShare: (recording: RecordedVideo) => void;
   sharingRecordingId: string | null;
   onDelete: (recordingId: string) => void;
+  /** The picture of a recording's edited version, once there is one. Null if the recording has no edits. */
+  getEditedPreview: (recording: RecordedVideo) => EditedPreviewPicture | null;
+  onPlayEdited: (recordingId: string) => void;
+  onRevert: (recordingId: string) => void;
   onCreateRecording: () => void;
 };
+
+type EditedPreviewPicture = { posterUrl?: string };
 
 function getRecordingFormat(recording: RecordedVideo) {
   return recording.blob.type.toLowerCase().includes("mp4") ? "MP4" : "WebM";
@@ -38,6 +44,9 @@ type RecordingCardProps = {
   onShare: (recording: RecordedVideo) => void;
   sharingRecordingId: string | null;
   onDelete: (recordingId: string) => void;
+  editedPreview: EditedPreviewPicture | null;
+  onPlayEdited: (recordingId: string) => void;
+  onRevert: (recordingId: string) => void;
 };
 
 function RecordingCard({
@@ -51,30 +60,61 @@ function RecordingCard({
   onShare,
   sharingRecordingId,
   onDelete,
+  editedPreview,
+  onPlayEdited,
+  onRevert,
 }: RecordingCardProps) {
   const [previewError, setPreviewError] = useState(false);
+  const [showOriginal, setShowOriginal] = useState(false);
+  const showEdited = editedPreview !== null && !showOriginal;
+  const number = total - index;
   const date = getRecordingDate(recording);
   const format = getRecordingFormat(recording);
 
   return (
     <article className="recording-card">
       <div className="recording-card-preview">
-        <video
-          src={recording.previewUrl}
-          controls
-          playsInline
-          preload="metadata"
-          aria-label={`Preview recording ${index + 1}`}
-          onError={(event) => {
-            if (event.currentTarget.currentSrc === recording.previewUrl) setPreviewError(true);
-          }}
-        />
-        {previewError && <span className="recording-preview-error" role="status">Preview unavailable in this browser</span>}
+        {showEdited ? (
+          <button
+            type="button"
+            id={`play-edited-${recording.id}`}
+            className="recording-play-button"
+            disabled={isCaptureBusy}
+            aria-label={`Play edited version of recording ${number}`}
+            onClick={() => onPlayEdited(recording.id)}
+          >
+            {editedPreview.posterUrl && <img src={editedPreview.posterUrl} alt="" />}
+            <span className="recording-play-icon"><Play size={18} fill="currentColor" /></span>
+          </button>
+        ) : (
+          <video
+            src={recording.previewUrl}
+            controls
+            playsInline
+            preload="metadata"
+            aria-label={`Preview recording ${number}`}
+            onError={(event) => {
+              if (event.currentTarget.currentSrc === recording.previewUrl) setPreviewError(true);
+            }}
+          />
+        )}
+        {editedPreview && <span className="recording-edited-badge">{showEdited ? "Edited" : "Original"}</span>}
+        {!showEdited && previewError && <span className="recording-preview-error" role="status">Preview unavailable in this browser</span>}
         <span className="recording-format-badge">{format}</span>
       </div>
       <div className="recording-card-info">
-        <h2>Recording {total - index}</h2>
+        <h2>Recording {number}</h2>
         <p>{date} <span aria-hidden="true">·</span> {format}</p>
+        {editedPreview && (
+          <div className="recording-version-actions">
+            <button type="button" onClick={() => setShowOriginal(!showOriginal)} aria-label={`${showOriginal ? "View edited version" : "View original"} of recording ${number}`}>
+              {showOriginal ? "View edited" : "View original"}
+            </button>
+            <button type="button" onClick={() => onRevert(recording.id)} disabled={isCaptureBusy || isExporting || sharingRecordingId !== null} aria-label={`Revert recording ${number} to original`}>
+              <RotateCcw size={10} /> Revert to original
+            </button>
+          </div>
+        )}
       </div>
       <div className="recording-card-actions">
         <button type="button" className="library-open-button" onClick={() => onOpenInStudio(recording.id)}>
@@ -107,6 +147,9 @@ export function VideoLibrary({
   onShare,
   sharingRecordingId,
   onDelete,
+  getEditedPreview,
+  onPlayEdited,
+  onRevert,
   onCreateRecording,
 }: Props) {
   return (
@@ -115,7 +158,7 @@ export function VideoLibrary({
         <div>
           <div className="eyebrow page-eyebrow"><span className="eyebrow-mark"><Film size={12} /></span> YOUR CREATIONS</div>
           <h1 id="video-library-title" tabIndex={-1}>Your recordings</h1>
-          <p>Previews show the original recording. Exports and shared links include your latest edits.</p>
+          <p>Previews, exports and shared links show your latest edits. Your original recordings are always kept.</p>
         </div>
         <div className="video-library-summary" aria-live="polite">
           <span>{recordings.length}</span> {recordings.length === 1 ? "video" : "videos"} saved locally
@@ -159,6 +202,9 @@ export function VideoLibrary({
                 onShare={onShare}
                 sharingRecordingId={sharingRecordingId}
                 onDelete={onDelete}
+                editedPreview={getEditedPreview(recording)}
+                onPlayEdited={onPlayEdited}
+                onRevert={onRevert}
               />
             );
           })}

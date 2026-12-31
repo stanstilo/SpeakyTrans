@@ -28,7 +28,7 @@ import {
 } from "../lib/screenCapture";
 import {
   deleteSavedRecording, loadSavedRecordings, revokeRecordingUrls, saveRecording,
-  saveRecordingEdits as saveRecordingEditsToStorage,
+  saveRecordingEdits as saveRecordingEditsToStorage, saveRevertedRecording,
 } from "../lib/recordingStorage";
 
 type CaptureState = "idle" | "starting" | "recording" | "paused" | "stopping";
@@ -621,8 +621,8 @@ export function useMediaStudio() {
         captionsRef.current = transcribed;
         setCaptions(transcribed);
       }
+      await saveRecording(updated);
       if (updated.edits) await saveRecordingEditsToStorage(updated.id, updated.edits);
-      else await saveRecording(updated);
     } catch (error) {
       setMediaError(`Full transcription failed, so the live captions were kept: ${describeStorageError(error)}`);
     } finally {
@@ -1016,7 +1016,15 @@ export function useMediaStudio() {
     return secondId;
   }, []);
 
-  const persistRecordingEdits = useCallback(async (recordingId: string, latest: RecordedVideoEdits): Promise<boolean> => {
+  /** Runs saves and reverts one after another, so a save that was already under way can't bring reverted edits back. */
+  const editWritesRef = useRef<Promise<unknown>>(Promise.resolve());
+  const queueEditWrite = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const result = editWritesRef.current.then(task);
+    editWritesRef.current = result.catch(() => undefined);
+    return result;
+  }, []);
+
+  const persistRecordingEdits = useCallback((recordingId: string, latest: RecordedVideoEdits): Promise<boolean> => queueEditWrite(async () => {
     const stored = recordingsRef.current.find((recording) => recording.id === recordingId);
     if (!stored) return false;
     // Opening a recording saves it again unchanged, which shouldn't count as a new edit.
@@ -1031,14 +1039,7 @@ export function useMediaStudio() {
       }
 
       const updated = [...recordingsRef.current];
-      const recording = updated[currentIndex];
-      updated[currentIndex] = {
-        ...recording,
-        captions: edits.captions,
-        captionStyle: edits.captionStyle,
-        videoFilter: edits.videoFilter,
-        edits,
-      };
+      updated[currentIndex] = { ...updated[currentIndex], edits };
       recordingsRef.current = updated;
       setRecordings(updated);
       setRecordingsSaveError("");
@@ -1050,14 +1051,45 @@ export function useMediaStudio() {
       setMediaError(message);
       return false;
     }
-  }, []);
+  }), [queueEditWrite]);
+
+  /** Removes every edit, including added clips, and goes back to the recording as it was made. */
+  const revertRecording = useCallback((recordingId: string): Promise<{ ok: true } | { ok: false; message: string }> => queueEditWrite(async () => {
+    const current = recordingsRef.current.find((recording) => recording.id === recordingId);
+    if (!current) return { ok: false, message: "This recording is no longer available." };
+    const { edits: _edits, originalSource, ...kept } = current;
+    const reverted: RecordedVideo = originalSource ? {
+      ...kept,
+      sourceBlob: originalSource.blob,
+      sourcePreviewUrl: originalSource.blob && URL.createObjectURL(originalSource.blob),
+      durationSeconds: originalSource.durationSeconds,
+    } : kept;
+    try {
+      await saveRevertedRecording(reverted);
+    } catch (error) {
+      if (originalSource && reverted.sourcePreviewUrl) URL.revokeObjectURL(reverted.sourcePreviewUrl);
+      return { ok: false, message: `Could not revert the recording: ${describeStorageError(error)}` };
+    }
+    recordingsRef.current = recordingsRef.current.map((recording) => (recording.id === recordingId ? reverted : recording));
+    setRecordings(recordingsRef.current);
+    const replacedUrl = originalSource && current.sourcePreviewUrl;
+    if (replacedUrl) window.setTimeout(() => URL.revokeObjectURL(replacedUrl), 1000);
+    return { ok: true };
+  }), [queueEditWrite]);
 
   /** Swaps the video being edited, for example after joining clips. The originally recorded file is kept. */
   const replaceRecordingSource = useCallback(async (recordingId: string, sourceBlob: Blob, sourcePreviewUrl: string, durationSeconds: number) => {
     const current = recordingsRef.current.find((recording) => recording.id === recordingId);
     if (!current) return;
     const previousUrl = current.sourcePreviewUrl;
-    const updated = { ...current, sourceBlob, sourcePreviewUrl, durationSeconds };
+    const updated: RecordedVideo = {
+      ...current,
+      sourceBlob,
+      sourcePreviewUrl,
+      durationSeconds,
+      // Only the first swap replaces the real footage; later ones replace an already joined file.
+      originalSource: current.originalSource ?? { blob: current.sourceBlob, durationSeconds: current.durationSeconds },
+    };
     recordingsRef.current = recordingsRef.current.map((recording) => (recording.id === recordingId ? updated : recording));
     setRecordings(recordingsRef.current);
     if (previousUrl) window.setTimeout(() => URL.revokeObjectURL(previousUrl), 1000);
@@ -1175,6 +1207,7 @@ export function useMediaStudio() {
     recordingsSaveError,
     persistRecordingEdits,
     replaceRecordingSource,
+    revertRecording,
     loadPersistedRecordings,
     recordingFormat,
     liveCaptionsEnabled,

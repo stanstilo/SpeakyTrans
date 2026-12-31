@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { RotateCcw, Upload } from "lucide-react";
 import { DEFAULT_VIDEO_COLOR_GRADE, type VideoColorGrade } from "../types";
+import { LevelSlider } from "./LevelSlider";
 import { applyVideoColorGrade, getColorGradeFilter, validateCubeLut } from "../lib/colorGrading";
 
 type Props = {
@@ -150,8 +151,8 @@ export function ColorGradePanel({ value, videoRef, onChange, onEditStart }: Prop
   };
   const reset = () => {
     onEditStart();
-    // The background image is set in Settings, so resetting the colours keeps it.
-    onChange({ ...DEFAULT_VIDEO_COLOR_GRADE, backgroundImage: value.backgroundImage });
+    // The background image and effect strengths are set elsewhere, so resetting the colours keeps them.
+    onChange({ ...DEFAULT_VIDEO_COLOR_GRADE, backgroundImage: value.backgroundImage, effectLevels: value.effectLevels });
     setLutError("");
   };
   const wheelControl = (wheel: typeof wheelNames[number], channel: typeof channels[number]) => (
@@ -169,10 +170,19 @@ export function ColorGradePanel({ value, videoRef, onChange, onEditStart }: Prop
       <section className="editor-section">
         <div className="section-heading"><span className="section-icon amber">◉</span><div><h3>Primary correction</h3><p>Adjust exposure, contrast, color, and white balance.</p></div></div>
         {basicControls.map((control) => (
-          <label className="motion-range" key={control.key}>
-            <span><b>{control.label}</b><output>{value[control.key]}{control.suffix}</output></span>
-            <input type="range" min={control.min} max={control.max} step={control.step} value={value[control.key]} onPointerDown={onEditStart} onChange={(event) => changeNumber(control.key, event.target.value)} />
-          </label>
+          <LevelSlider
+            key={control.key}
+            label={control.label}
+            value={value[control.key]}
+            min={control.min}
+            max={control.max}
+            step={control.step}
+            neutral={DEFAULT_VIDEO_COLOR_GRADE[control.key]}
+            resetTo={DEFAULT_VIDEO_COLOR_GRADE[control.key]}
+            text={`${value[control.key]}${control.suffix}`}
+            onEditStart={onEditStart}
+            onChange={(next) => onChange({ ...value, [control.key]: next })}
+          />
         ))}
       </section>
 

@@ -2,7 +2,7 @@ import { playMedia } from "../lib/playMedia";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Aperture, Maximize2, Mic2, Pause, Play, Shrink, Upload, WandSparkles } from "lucide-react";
 import { findSegmentAt } from "../lib/timeline";
-import { clipSpeed, clipVolume, getTimelineTime, layoutDuration, toSourceTime } from "../lib/clipLayout";
+import { clipSpeed, clipVolume, getTimelineTime, layoutDuration, sourceStart, toSourceTime } from "../lib/clipLayout";
 import type { CaptionCustomization, CaptionStyle, VideoColorGrade, VideoEffectId, VideoFilter, VideoSegment, VideoTransform, VideoTransition, VisualOverlay } from "../types";
 import type { CameraBubblePosition, CameraCorner, RecordingSource } from "../lib/screenCapture";
 import {
@@ -17,13 +17,15 @@ import { MediaOverlay } from "./MediaOverlay";
 import { setAudioDelay } from "../lib/audioDelay";
 import { drawForegroundFrame, ForegroundTracker, getPlaybackDelay, settlePlaybackDelay } from "../lib/backgroundRemoval";
 import { resolveMediaDuration } from "../lib/mediaDuration";
-import { applyVideoPixelEffects, getCombinedVideoFilter, getVideoEffectTransform, getVideoOverlayEffects, hasCanvasVideoEffects, hasVideoEffect } from "../lib/videoEffects";
+import { applyVideoEffects, getStopMotionHold, getVideoFilterCss, hasRenderedEffects, hasVideoEffect } from "../lib/videoEffects";
 import { drawVideoTransition, findActiveTransition, getTransitionDurationForJoin } from "../lib/videoTransitions";
 import { getVideoAspectRatio, getVideoMotionAtTime } from "../lib/videoTransform";
 import { applyVideoColorGrade, getColorGradeFilter, hasAdvancedColorGrade } from "../lib/colorGrading";
 
 /** Seconds to hold words back during playback. Raise it if captions are still early. */
 const CAPTION_SYNC_DELAY = 0;
+/** How many timeline seconds before a transition the next clip is made ready. */
+const TRANSITION_LEAD = 2;
 const CAPTION_RESIZE_HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const;
 type CaptionResizeHandle = typeof CAPTION_RESIZE_HANDLES[number];
 type CaptionBounds = { left: number; top: number; width: number; height: number };
@@ -37,8 +39,8 @@ type CaptionResizeSession = {
   initial: CaptionBounds;
 };
 
-function getPreviewVideoFilter(videoFilter: VideoFilter, effects: VideoEffectId[], colorGrade: VideoColorGrade) {
-  const base = getCombinedVideoFilter(videoFilter, effects);
+function getPreviewVideoFilter(videoFilter: VideoFilter, colorGrade: VideoColorGrade) {
+  const base = getVideoFilterCss(videoFilter);
   return [base === "none" ? "" : base, getColorGradeFilter(colorGrade)].filter(Boolean).join(" ") || "none";
 }
 
@@ -53,6 +55,28 @@ function getPreviewPixelRatio(readsPixels: boolean) {
 /** Canvas filters measure blur in canvas pixels, so scale it to look the same at any pixel ratio. */
 function scaleFilterLengths(filter: string, ratio: number) {
   return ratio === 1 ? filter : filter.replace(/([\d.]+)px/g, (_, length: string) => `${Number(length) * ratio}px`);
+}
+
+/**
+ * Applies the crop, zoom and 3D motion to a finished frame the way the export does, so effects such as a
+ * vignette stay fixed to the frame instead of moving with the picture.
+ */
+function applyFraming(context: CanvasRenderingContext2D, transform: VideoTransform, motion: ReturnType<typeof getVideoMotionAtTime>) {
+  const { width, height } = context.canvas;
+  const zoom = transform.cropZoom * motion.zoom * (transform.stabilization ? 1.08 : 1);
+  const panX = transform.cropX * -0.12 + motion.panX / 100;
+  const panY = transform.cropY * -0.12 + motion.panY / 100;
+  if (zoom === 1 && !panX && !panY && !motion.rotateX && !motion.rotateY && !motion.rotateZ) return;
+  const radiansX = motion.rotateX * Math.PI / 180;
+  const radiansY = motion.rotateY * Math.PI / 180;
+  context.save();
+  context.globalCompositeOperation = "copy";
+  context.translate(width / 2 + panX * width, height / 2 + panY * height);
+  context.rotate(motion.rotateZ * Math.PI / 180);
+  context.transform(Math.cos(radiansY), Math.sin(radiansX) * 0.25, -Math.sin(radiansY) * 0.25, Math.cos(radiansX), 0, 0);
+  context.scale(zoom, zoom);
+  context.drawImage(context.canvas, -width / 2, -height / 2);
+  context.restore();
 }
 
 type Props = {
@@ -216,13 +240,24 @@ export function VideoCanvas({
   const advancedColorGrade = hasAdvancedColorGrade(colorGrade);
   // Choosing a replacement always removes the original first, even while the new image is still loading.
   const usesCutout = removeBackground || Boolean(colorGrade.backgroundImage);
+  // Effects are drawn on a finished, framed picture, so the canvas applies the crop and motion itself.
+  const rendersEffects = hasRenderedEffects(videoEffects);
+  const effectLevels = colorGrade.effectLevels;
   // Pixel-level edits read every frame back, which needs a CPU canvas. A canvas can't switch modes after its
   // first use, so this is also the React key that swaps in a new element.
-  const readsPixels = advancedColorGrade || hasCanvasVideoEffects(videoEffects);
+  const readsPixels = advancedColorGrade;
   const canvasMode = readsPixels ? "cpu" : "gpu";
-  const processedCanvasActive = usesCutout || readsPixels
+  const processedCanvasActive = usesCutout || readsPixels || rendersEffects
     || hasVideoEffect(videoEffects, "stop-motion");
   const motion = getVideoMotionAtTime(videoTransform, currentTime, layoutDuration(segments, videoRef.current?.duration ?? 0));
+
+  // The library's player is closed and opened again, so stop its background removal with it.
+  useEffect(() => () => {
+    foregroundTrackerRef.current?.tracker.reset();
+    foregroundTrackerRef.current = null;
+    incomingTrackerRef.current?.tracker.reset();
+    incomingTrackerRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.volume = Math.min(1, Math.max(0, volume));
@@ -240,6 +275,9 @@ export function VideoCanvas({
     image.onerror = () => onError("The background-replacement image could not be opened.");
     image.src = url;
     return () => {
+      // Revoking the URL fails an image that is still loading, which is not a problem with the file.
+      image.onload = null;
+      image.onerror = null;
       URL.revokeObjectURL(url);
       setReplacementBackground(null);
     };
@@ -494,7 +532,7 @@ export function VideoCanvas({
     const renderFrame = () => {
       if (!active) return;
       if (hasVideoEffect(videoEffects, "stop-motion") && video.currentTime >= lastStopMotionTime
-        && video.currentTime - lastStopMotionTime < 0.125) {
+        && video.currentTime - lastStopMotionTime < getStopMotionHold(effectLevels)) {
         if (playing) frameId = requestAnimationFrame(renderFrame);
         return;
       }
@@ -508,14 +546,18 @@ export function VideoCanvas({
         width,
         height,
         contain: orientation === "landscape",
-        filter: scaleFilterLengths(getPreviewVideoFilter(videoFilter, videoEffects, colorGrade), pixelRatio),
+        filter: scaleFilterLengths(getPreviewVideoFilter(videoFilter, colorGrade), pixelRatio),
         correction: tracker?.correction,
         background: replacementBackground,
       });
       if (!failed) {
         try {
           applyVideoColorGrade(context, canvas, colorGrade);
-          applyVideoPixelEffects(context, canvas, videoEffects, video.currentTime);
+          if (rendersEffects) {
+            const time = getTimelineTime(video);
+            applyFraming(context, videoTransform, getVideoMotionAtTime(videoTransform, time, layoutDuration(segments, video.duration || 0)));
+            applyVideoEffects(context, videoEffects, effectLevels, time);
+          }
         } catch (error) {
           failed = true;
           onError(error instanceof Error
@@ -564,6 +606,7 @@ export function VideoCanvas({
   }, [
     frameSize, isCapturing, mediaUrl, onError, orientation, playing, processedCanvasActive, readsPixels, usesCutout,
     replacementBackground, videoDisabled, videoEffects, videoFilter, colorGrade, videoRef,
+    rendersEffects, effectLevels, videoTransform, segments,
   ]);
 
   // Cutouts are shown slightly late, so hold the sound back to match and keep speech in sync with the lips.
@@ -648,7 +691,7 @@ export function VideoCanvas({
         canvas.width = width;
         canvas.height = height;
       }
-      const filter = scaleFilterLengths(getPreviewVideoFilter(videoFilter, videoEffects, colorGrade), pixelRatio);
+      const filter = scaleFilterLengths(getPreviewVideoFilter(videoFilter, colorGrade), pixelRatio);
       if (mainTracker && incomingTracker) {
         const layerOptions = { width, height, filter, contain: orientation === "landscape", background: replacementBackground };
         for (const tracker of [mainTracker, incomingTracker]) {
@@ -667,7 +710,7 @@ export function VideoCanvas({
       }
       try {
         applyVideoColorGrade(context, canvas, colorGrade);
-        applyVideoPixelEffects(context, canvas, videoEffects, mainVideo.currentTime);
+        applyVideoEffects(context, videoEffects, effectLevels, getTimelineTime(mainVideo));
       } catch (error) {
         onError(error instanceof Error
           ? `Could not render the color grade and video effects in preview: ${error.message}`
@@ -693,6 +736,19 @@ export function VideoCanvas({
     const paint = () => {
       const active = findActiveTransition(segments, transitions, getTimelineTime(mainVideo));
       const ordered = [...segments].sort((first, second) => first.start - second.start);
+      if (playing && !active) {
+        // Finding a place in a recording can take longer than a short transition, so line the next clip up early.
+        const now = getTimelineTime(mainVideo);
+        const joinIndex = ordered.findIndex((from, index) => {
+          const to = ordered[index + 1];
+          const duration = to ? getTransitionDurationForJoin(transitions, from, to) : 0;
+          return duration > 0 && now < from.end - duration && now > from.end - duration - TRANSITION_LEAD;
+        });
+        if (joinIndex >= 0 && incomingVideo.readyState >= HTMLMediaElement.HAVE_METADATA && !incomingVideo.seeking) {
+          const start = sourceStart(ordered[joinIndex + 1]);
+          if (Math.abs(incomingVideo.currentTime - start) > 0.05) incomingVideo.currentTime = start;
+        }
+      }
       const audioTail = ordered.slice(0, -1).map((from, index) => {
         const to = ordered[index + 1];
         const transition = transitions.find((item) => item.fromSegmentId === from.id && item.toSegmentId === to.id);
@@ -1227,16 +1283,13 @@ export function VideoCanvas({
       <div className="preview-stage">
         <div className="stage-glow" aria-hidden="true" />
         <div ref={frameRef} className={`video-frame ${filterClass}`} data-style={captionStyle} data-orientation={orientation} data-aspect={getVideoAspectRatio(videoTransform.aspectRatio, orientation)}>
-          <div className={`video-effects-motion${playing && hasVideoEffect(videoEffects, "camera-shake") ? " camera-shake-active" : ""}`}>
+          <div className="video-effects-motion">
             <video
               ref={videoRef}
               className={`preview-video${mediaUrl || isCapturing ? " visible" : ""}${videoDisabled ? " disabled" : ""}`}
               style={{
-                filter: getPreviewVideoFilter(videoFilter, videoEffects, colorGrade),
-                transform: [
-                  `perspective(900px) translate(${motion.panX - videoTransform.cropX * 12}%, ${motion.panY - videoTransform.cropY * 12}%) rotateX(${motion.rotateX}deg) rotateY(${motion.rotateY}deg) rotateZ(${motion.rotateZ}deg) scale(${videoTransform.cropZoom * motion.zoom * (videoTransform.stabilization ? 1.08 : 1)})`,
-                  getVideoEffectTransform(videoEffects),
-                ].filter(Boolean).join(" "),
+                filter: getPreviewVideoFilter(videoFilter, colorGrade),
+                transform: `perspective(900px) translate(${motion.panX - videoTransform.cropX * 12}%, ${motion.panY - videoTransform.cropY * 12}%) rotateX(${motion.rotateX}deg) rotateY(${motion.rotateY}deg) rotateZ(${motion.rotateZ}deg) scale(${videoTransform.cropZoom * motion.zoom * (videoTransform.stabilization ? 1.08 : 1)})`,
                 visibility: processedCanvasActive && mediaUrl && !isCapturing && !videoDisabled ? "hidden" : undefined,
               }}
               playsInline
@@ -1262,9 +1315,10 @@ export function VideoCanvas({
                   // Browser-recorded WebM has no duration until scanned; resolve it so trim/cut/export work.
                   resolvingDuration.current = true;
                   void resolveMediaDuration(video).then((duration) => {
+                    if (video.currentSrc !== mediaUrl) return; // Another file was opened meanwhile.
                     resolvingDuration.current = false;
                     if (duration > 0) onDurationChange(duration);
-                    onTimeChange(0);
+                    onTimeChange(getTimelineTime(video));
                   });
                 }
               }}
@@ -1293,10 +1347,7 @@ export function VideoCanvas({
               ref={backgroundRemovalCanvasRef}
               className={`background-removal-preview${processedCanvasActive && mediaUrl && !isCapturing && !videoDisabled ? " active" : ""}`}
               style={{
-                transform: [
-                  `perspective(900px) translate(${motion.panX - videoTransform.cropX * 12}%, ${motion.panY - videoTransform.cropY * 12}%) rotateX(${motion.rotateX}deg) rotateY(${motion.rotateY}deg) rotateZ(${motion.rotateZ}deg) scale(${videoTransform.cropZoom * motion.zoom * (videoTransform.stabilization ? 1.08 : 1)})`,
-                  getVideoEffectTransform(videoEffects),
-                ].filter(Boolean).join(" "),
+                transform: rendersEffects ? undefined : `perspective(900px) translate(${motion.panX - videoTransform.cropX * 12}%, ${motion.panY - videoTransform.cropY * 12}%) rotateX(${motion.rotateX}deg) rotateY(${motion.rotateY}deg) rotateZ(${motion.rotateZ}deg) scale(${videoTransform.cropZoom * motion.zoom * (videoTransform.stabilization ? 1.08 : 1)})`,
               }}
               aria-hidden="true"
             />
@@ -1330,7 +1381,6 @@ export function VideoCanvas({
               onLostPointerCapture={stopCameraBubbleDrag}
             />
           )}
-          {!videoDisabled && getVideoOverlayEffects(videoEffects).map((effect) => <div key={effect} className={`video-effect-overlay overlay-${effect}`} aria-hidden="true" />)}
           {backgroundRemovalLoading && <div className="background-removal-status" role="status">Preparing background…</div>}
           {!isCapturing && mediaUrl && overlays.some((overlay) => overlay.kind === "scene") && (
             <SceneLayer
@@ -1342,7 +1392,7 @@ export function VideoCanvas({
               playing={playing}
               videoDisabled={videoDisabled}
               contain={orientation === "landscape"}
-              filter={scaleFilterLengths(getPreviewVideoFilter(videoFilter, videoEffects, colorGrade), getPreviewPixelRatio(false))}
+              filter={scaleFilterLengths(getPreviewVideoFilter(videoFilter, colorGrade), getPreviewPixelRatio(false))}
               width={frameSize.width}
               height={frameSize.height}
               pixelRatio={getPreviewPixelRatio(false)}

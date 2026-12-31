@@ -81,7 +81,7 @@ export const TOOLS: Tool[] = [
 
   { name: "Upload a video or add clips", category: "Media & library", section: "Media", keywords: "import file merge join", target: { tab: "media", group: "library" } },
   { name: "My videos", category: "Media & library", section: "Media", keywords: "recordings saved gallery", target: { action: "my-videos" } },
-  { name: "Create images, video and music with AI", category: "Media & library", section: "Media", keywords: "generate stock b-roll", target: { tab: "media", group: "ai" } },
+  { name: "Create images, video and sound effects with AI", category: "Media & library", section: "Media", keywords: "generate stock b-roll", target: { tab: "media", group: "ai" } },
   { name: "Templates", category: "Media & library", section: "Assets", keywords: "presets styles montage music photos slideshow intro capcut", target: { action: "templates" } },
 
   { name: "Transcribe video", category: "Captions", section: "Create", keywords: "subtitles speech to text whisper", target: { tab: "captions", group: "create", anchor: "tool-transcribe" } },

@@ -2,11 +2,14 @@ import type { RecordedVideo, RecordedVideoEdits } from "../types";
 
 type StoredRecording = Omit<RecordedVideo, "previewUrl" | "sourcePreviewUrl" | "edits">;
 type StoredRecordingEdits = RecordedVideoEdits & { recordingId: string };
+/** A picture of a recording's edited version. It can be made again, so this is only a cache. */
+export type StoredEditedPreview = { recordingId: string; key: string; poster: Blob };
 
 const DATABASE_NAME = "speakytrans-recordings";
-const DATABASE_VERSION = 2;
+const DATABASE_VERSION = 3;
 const RECORDINGS_STORE = "recordings";
 const EDITS_STORE = "recording-edits";
+const PREVIEWS_STORE = "edited-previews";
 
 function openDatabase(): Promise<IDBDatabase> {
   if (typeof indexedDB === "undefined") {
@@ -22,6 +25,9 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!request.result.objectStoreNames.contains(EDITS_STORE)) {
         request.result.createObjectStore(EDITS_STORE, { keyPath: "recordingId" });
+      }
+      if (!request.result.objectStoreNames.contains(PREVIEWS_STORE)) {
+        request.result.createObjectStore(PREVIEWS_STORE, { keyPath: "recordingId" });
       }
     };
     request.onsuccess = () => {
@@ -66,6 +72,7 @@ function toStoredRecording(recording: RecordedVideo): StoredRecording {
     id: recording.id,
     blob: recording.blob,
     ...(recording.sourceBlob ? { sourceBlob: recording.sourceBlob } : {}),
+    ...(recording.originalSource ? { originalSource: recording.originalSource } : {}),
     ...(recording.captions ? { captions: recording.captions } : {}),
     ...(recording.captionStyle ? { captionStyle: recording.captionStyle } : {}),
     ...(recording.videoFilter ? { videoFilter: recording.videoFilter } : {}),
@@ -86,12 +93,7 @@ function restoreRecording(recording: StoredRecording, edits?: RecordedVideoEdits
   try {
     return {
       ...recording,
-      ...(edits ? {
-        captions: edits.captions,
-        captionStyle: edits.captionStyle,
-        videoFilter: edits.videoFilter,
-        edits,
-      } : {}),
+      ...(edits ? { edits } : {}),
       previewUrl,
       ...(recording.sourceBlob ? { sourcePreviewUrl: URL.createObjectURL(recording.sourceBlob) } : {}),
     };
@@ -127,39 +129,70 @@ export async function loadSavedRecordings(): Promise<RecordedVideo[]> {
   }
 }
 
-export async function saveRecording(recording: RecordedVideo): Promise<void> {
+async function write(stores: string[], change: (transaction: IDBTransaction) => void): Promise<void> {
   const database = await openDatabase();
   try {
-    const transaction = database.transaction(RECORDINGS_STORE, "readwrite");
+    const transaction = database.transaction(stores, "readwrite");
     const completed = waitForTransaction(transaction);
+    change(transaction);
+    await completed;
+  } finally {
+    database.close();
+  }
+}
+
+/** Saves the user's own work. If the browser is out of space, stored previews are given up to make room. */
+async function writeWork(stores: string[], change: (transaction: IDBTransaction) => void): Promise<void> {
+  try {
+    await write(stores, change);
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== "QuotaExceededError") throw error;
+    await write([PREVIEWS_STORE], (transaction) => transaction.objectStore(PREVIEWS_STORE).clear());
+    await write(stores, change);
+  }
+}
+
+export function saveRecording(recording: RecordedVideo): Promise<void> {
+  return writeWork([RECORDINGS_STORE], (transaction) => {
     transaction.objectStore(RECORDINGS_STORE).put(toStoredRecording(recording));
-    await completed;
-  } finally {
-    database.close();
-  }
+  });
 }
 
-export async function saveRecordingEdits(recordingId: string, edits: RecordedVideoEdits): Promise<void> {
-  const database = await openDatabase();
-  try {
-    const transaction = database.transaction(EDITS_STORE, "readwrite");
-    const completed = waitForTransaction(transaction);
+export function saveRecordingEdits(recordingId: string, edits: RecordedVideoEdits): Promise<void> {
+  return writeWork([EDITS_STORE], (transaction) => {
     transaction.objectStore(EDITS_STORE).put({ recordingId, ...edits } satisfies StoredRecordingEdits);
-    await completed;
-  } finally {
-    database.close();
-  }
+  });
 }
 
-export async function deleteSavedRecording(recordingId: string): Promise<void> {
-  const database = await openDatabase();
-  try {
-    const transaction = database.transaction([RECORDINGS_STORE, EDITS_STORE], "readwrite");
-    const completed = waitForTransaction(transaction);
+/** Stores a recording as it was first made and removes its edits, both or neither. */
+export function saveRevertedRecording(recording: RecordedVideo): Promise<void> {
+  return write([RECORDINGS_STORE, EDITS_STORE, PREVIEWS_STORE], (transaction) => {
+    transaction.objectStore(RECORDINGS_STORE).put(toStoredRecording(recording));
+    transaction.objectStore(EDITS_STORE).delete(recording.id);
+    transaction.objectStore(PREVIEWS_STORE).delete(recording.id);
+  });
+}
+
+export function deleteSavedRecording(recordingId: string): Promise<void> {
+  return write([RECORDINGS_STORE, EDITS_STORE, PREVIEWS_STORE], (transaction) => {
     transaction.objectStore(RECORDINGS_STORE).delete(recordingId);
     transaction.objectStore(EDITS_STORE).delete(recordingId);
-    await completed;
+    transaction.objectStore(PREVIEWS_STORE).delete(recordingId);
+  });
+}
+
+export async function loadEditedPreviews(): Promise<StoredEditedPreview[]> {
+  const database = await openDatabase();
+  try {
+    return await requestResult(database.transaction(PREVIEWS_STORE, "readonly")
+      .objectStore(PREVIEWS_STORE).getAll() as IDBRequest<StoredEditedPreview[]>);
   } finally {
     database.close();
   }
+}
+
+export function saveEditedPreview(preview: StoredEditedPreview): Promise<void> {
+  return write([PREVIEWS_STORE], (transaction) => {
+    transaction.objectStore(PREVIEWS_STORE).put(preview);
+  });
 }

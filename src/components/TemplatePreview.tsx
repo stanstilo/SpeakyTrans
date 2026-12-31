@@ -4,7 +4,7 @@ import { createDefaultCaptionCustomization } from "../lib/captionText";
 import { loadFonts } from "../lib/fonts";
 import { drawCaption, drawVisualOverlays } from "../lib/renderEditedVideo";
 import { buildMontage, buildTalkOverlays, getMontageDuration, getTemplateSpots, type VideoTemplate } from "../lib/templates";
-import { createVideoEffectPatterns, drawVideoEffectOverlays, getCombinedVideoFilter } from "../lib/videoEffects";
+import { applyVideoEffects, getVideoFilterCss } from "../lib/videoEffects";
 import { getVideoOutputSize } from "../lib/videoTransform";
 import { drawVideoTransition } from "../lib/videoTransitions";
 
@@ -90,14 +90,13 @@ export function TemplatePreview({ template, values, pictures, playing }: Props) 
     const context = canvas?.getContext("2d");
     if (!canvas || !context) return;
     const { width, height } = size;
-    const patterns = createVideoEffectPatterns(context);
     const layers = [0, 1].map(() => {
       const layer = document.createElement("canvas");
       layer.width = width;
       layer.height = height;
       return layer;
     });
-    const filter = getCombinedVideoFilter(template.filter, template.effects);
+    const filter = getVideoFilterCss(template.filter);
     const paint = (layer: HTMLCanvasElement, index: number, time: number) => {
       const target = layer.getContext("2d")!;
       const picture = picturesRef.current?.[index];
@@ -116,7 +115,7 @@ export function TemplatePreview({ template, values, pictures, playing }: Props) 
         context.filter = filter;
         context.drawImage(paint(layers[0], 0, time), 0, 0);
         context.filter = "none";
-        drawVideoEffectOverlays(context, template.effects, width, height, time, patterns);
+        applyVideoEffects(context, template.effects, undefined, time);
         drawVisualOverlays(context, edit.overlays, [], [], time, width, height);
         drawCaption(context, SAMPLE_CAPTIONS, time, template.bilingual, template.bilingual, "es", template.captions.style, customization!, width, height);
         return;
@@ -132,7 +131,7 @@ export function TemplatePreview({ template, values, pictures, playing }: Props) 
         drawVideoTransition(context, paint(layers[0], index - 1, spots[index].start - spots[index - 1].start - overlap + within), paint(layers[1], index, within), transition.type, within / overlap, width, height);
       } else context.drawImage(paint(layers[0], index, within), 0, 0);
       context.filter = "none";
-      drawVideoEffectOverlays(context, template.effects, width, height, time, patterns);
+      applyVideoEffects(context, template.effects, undefined, time);
       if (transition) {
         drawVisualOverlays(context, edit.overlays, [], [], spots[index].start - overlap + within, width, height, 1 - within / overlap, shown);
         drawVisualOverlays(context, edit.overlays, [], [], shown, width, height, within / overlap);

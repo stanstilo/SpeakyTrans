@@ -7,7 +7,7 @@ import { getSupportedRecordingFormats, type VideoFormat } from "./videoFormats";
 import { drawStyledCaption, drawStyledCaptionStack, getCaptionFont, getCaptionWordTiming } from "./captionText";
 import { drawForegroundFrame, ForegroundTracker } from "./backgroundRemoval";
 import { applyVideoColorGrade, getColorGradeFilter, hasAdvancedColorGrade } from "./colorGrading";
-import { applyVideoPixelEffects, createVideoEffectPatterns, drawVideoEffectOverlays, getCombinedVideoFilter, hasCanvasVideoEffects, hasVideoEffect } from "./videoEffects";
+import { applyVideoEffects, getStopMotionHold, getVideoFilterCss, hasVideoEffect } from "./videoEffects";
 import { drawScene } from "./cinematicLooks";
 import { loadFonts } from "./fonts";
 import { getMediaBox, getOverlaySourceTime, getSceneOptions, syncOverlayVideo } from "./visualOverlays";
@@ -42,6 +42,8 @@ type RenderEditedVideoOptions = {
   cleanedAudioBlob?: Blob | null;
   format: VideoFormat;
   onProgress: (progress: number) => void;
+  /** Returns a JPEG of one early edited frame instead of the whole video. */
+  posterOnly?: boolean;
 };
 
 function waitForVideoMetadata(video: HTMLVideoElement): Promise<void> {
@@ -356,7 +358,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   canvas.height = size.height;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("This browser could not create the video rendering canvas.");
-  const readsPixels = hasAdvancedColorGrade(colorGrade) || hasCanvasVideoEffects(options.videoEffects ?? []);
+  const readsPixels = hasAdvancedColorGrade(colorGrade);
   const incomingFrame = document.createElement("canvas");
   incomingFrame.width = canvas.width;
   incomingFrame.height = canvas.height;
@@ -374,9 +376,6 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
   }>();
   const videoEffects = options.videoEffects ?? [];
   const backgroundRemovalEnabled = hasVideoEffect(videoEffects, "remove-background") || Boolean(colorGrade.backgroundImage);
-  const effectPatterns = videoEffects.includes("film-grain") || videoEffects.includes("halftone")
-    ? createVideoEffectPatterns(context)
-    : { grain: null, halftone: null };
   const outputStream = canvas.captureStream(30);
   const AudioContextConstructor = window.AudioContext;
   if (!AudioContextConstructor) {
@@ -416,24 +415,20 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     source: HTMLVideoElement | HTMLCanvasElement,
     sourceTime: number,
     target: HTMLCanvasElement,
-    offsetX = 0,
-    offsetY = 0,
   ) => {
     const targetContext = target.getContext("2d", { willReadFrequently: readsPixels });
     if (!targetContext) throw new Error("This browser could not create a video transform canvas.");
     targetContext.clearRect(0, 0, target.width, target.height);
-    // Handheld Shake moves the whole picture, so enlarge it slightly to keep its edges out of view.
-    const shakeZoom = hasVideoEffect(videoEffects, "camera-shake") ? 1.015 : 1;
     if (loadedBackground && backgroundRemovalEnabled && source instanceof HTMLCanvasElement) {
-      const cover = Math.max(target.width / loadedBackground.image.naturalWidth, target.height / loadedBackground.image.naturalHeight) * shakeZoom;
+      const cover = Math.max(target.width / loadedBackground.image.naturalWidth, target.height / loadedBackground.image.naturalHeight);
       const backgroundWidth = loadedBackground.image.naturalWidth * cover;
       const backgroundHeight = loadedBackground.image.naturalHeight * cover;
-      const backgroundFilter = getCombinedVideoFilter(videoFilter, videoEffects);
+      const backgroundFilter = getVideoFilterCss(videoFilter);
       targetContext.filter = [
         backgroundFilter === "none" ? "" : backgroundFilter,
         getColorGradeFilter(colorGrade),
       ].filter(Boolean).join(" ") || "none";
-      targetContext.drawImage(loadedBackground.image, (target.width - backgroundWidth) / 2 + offsetX, (target.height - backgroundHeight) / 2 + offsetY, backgroundWidth, backgroundHeight);
+      targetContext.drawImage(loadedBackground.image, (target.width - backgroundWidth) / 2, (target.height - backgroundHeight) / 2, backgroundWidth, backgroundHeight);
       targetContext.filter = "none";
     }
     const sourceWidth = source instanceof HTMLVideoElement ? source.videoWidth : source.width;
@@ -445,9 +440,8 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         ? Math.min(target.width / sourceWidth, target.height / sourceHeight)
         : Math.max(target.width / sourceWidth, target.height / sourceHeight);
     const motion = getVideoMotionAtTime(videoTransform, sourceTime, timelineDuration);
-    const zoom = videoTransform.cropZoom * motion.zoom * shakeZoom
-      * (videoTransform.stabilization ? 1.08 : 1)
-      * (hasVideoEffect(videoEffects, "zoom") ? 1.14 : 1);
+    const zoom = videoTransform.cropZoom * motion.zoom
+      * (videoTransform.stabilization ? 1.08 : 1);
     const drawWidth = sourceWidth * scale * zoom;
     const drawHeight = sourceHeight * scale * zoom;
     let stabilizeX = 0;
@@ -513,22 +507,22 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         state.lastTime = sourceTime;
       }
     }
-    const panX = (videoTransform.cropX * -0.12 + motion.panX / 100) * target.width + offsetX + stabilizeX;
-    const panY = (videoTransform.cropY * -0.12 + motion.panY / 100) * target.height + offsetY + stabilizeY;
+    const panX = (videoTransform.cropX * -0.12 + motion.panX / 100) * target.width + stabilizeX;
+    const panY = (videoTransform.cropY * -0.12 + motion.panY / 100) * target.height + stabilizeY;
     const radiansX = motion.rotateX * Math.PI / 180;
     const radiansY = motion.rotateY * Math.PI / 180;
     targetContext.save();
     targetContext.translate(target.width / 2 + panX, target.height / 2 + panY);
     targetContext.rotate(motion.rotateZ * Math.PI / 180);
     targetContext.transform(
-      Math.cos(radiansY) * (hasVideoEffect(videoEffects, "mirror") ? -1 : 1),
+      Math.cos(radiansY),
       Math.sin(radiansX) * 0.25,
       -Math.sin(radiansY) * 0.25,
-      Math.cos(radiansX) * (hasVideoEffect(videoEffects, "flip-vertical") ? -1 : 1),
+      Math.cos(radiansX),
       0,
       0,
     );
-    const effectFilter = source instanceof HTMLVideoElement ? getCombinedVideoFilter(videoFilter, videoEffects) : "";
+    const effectFilter = source instanceof HTMLVideoElement ? getVideoFilterCss(videoFilter) : "";
     targetContext.filter = [
       effectFilter === "none" ? "" : effectFilter,
       getColorGradeFilter(colorGrade),
@@ -536,7 +530,6 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
     targetContext.drawImage(source, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
     targetContext.restore();
     applyVideoColorGrade(targetContext, target, colorGrade);
-    applyVideoPixelEffects(targetContext, target, videoEffects, sourceTime);
     return target;
   };
 
@@ -761,7 +754,7 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       width: canvas.width,
       height: canvas.height,
       contain: keepSourceShape,
-      filter: getCombinedVideoFilter(videoFilter, videoEffects),
+      filter: getVideoFilterCss(videoFilter),
       correction: tracker.correction,
     });
     return foreground;
@@ -824,21 +817,19 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
       syncOverlayVideo(element, overlay, useNext ? nextTime : videoTime, overlayVideosPlaying, speed);
     });
     if (hasVideoEffect(videoEffects, "stop-motion") && videoTime >= lastStopMotionTime
-      && videoTime - lastStopMotionTime < 0.125) return;
+      && videoTime - lastStopMotionTime < getStopMotionHold(colorGrade.effectLevels)) return;
     lastStopMotionTime = videoTime;
     context.fillStyle = "#19191c";
     context.fillRect(0, 0, canvas.width, canvas.height);
     if (!options.videoDisabled && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
       if (transition) {
         context.save();
-        const shakeX = hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
-        const shakeY = hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
         const outgoingSource = backgroundRemovalEnabled ? getForegroundCanvas(video) : video;
         const incomingSource = backgroundRemovalEnabled ? getForegroundCanvas(incomingVideo) : incomingVideo;
         drawVideoTransition(
           context,
-          drawTransformedSource(outgoingSource, videoTime, outgoingFrame, shakeX, shakeY),
-          drawTransformedSource(incomingSource, nextTime, incomingFrame, shakeX, shakeY),
+          drawTransformedSource(outgoingSource, videoTime, outgoingFrame),
+          drawTransformedSource(incomingSource, nextTime, incomingFrame),
           transition.type,
           transition.progress,
           canvas.width,
@@ -846,14 +837,12 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
         );
         context.restore();
       } else {
-        const shakeX = hasVideoEffect(videoEffects, "camera-shake") ? Math.sin(videoTime * 34) * canvas.width * 0.006 : 0;
-        const shakeY = hasVideoEffect(videoEffects, "camera-shake") ? Math.cos(videoTime * 29) * canvas.height * 0.004 : 0;
         const source = backgroundRemovalEnabled
           ? getForegroundCanvas(video)
           : video;
-        context.drawImage(drawTransformedSource(source, videoTime, outgoingFrame, shakeX, shakeY), 0, 0, canvas.width, canvas.height);
+        context.drawImage(drawTransformedSource(source, videoTime, outgoingFrame), 0, 0, canvas.width, canvas.height);
       }
-      drawVideoEffectOverlays(context, videoEffects, canvas.width, canvas.height, videoTime, effectPatterns);
+      applyVideoEffects(context, videoEffects, colorGrade.effectLevels, videoTime);
     }
     if (transition) {
       drawVisualOverlays(context, options.overlays ?? [], overlayImages, overlayVideos, videoTime, canvas.width, canvas.height, 1 - transition.progress, nextTime);
@@ -1115,6 +1104,19 @@ export async function renderEditedVideo(options: RenderEditedVideoOptions): Prom
 
     void (async () => {
       try {
+        if (options.posterOnly) {
+          const [first] = segments;
+          const time = first.start + Math.min(1, (first.end - first.start) / 2);
+          await waitForSeek(video, toSourceTime(first, time));
+          if (backgroundRemovalEnabled) await getForegroundTracker(video).capture();
+          await prepareOverlayVideos(time);
+          drawFrame(time);
+          const poster = await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/jpeg", 0.82));
+          if (!poster) throw new Error("Could not create a picture of the edited video.");
+          cleanup();
+          resolve(poster);
+          return;
+        }
         await audioContext.resume();
         let completed = 0;
         let pendingAudioTail: { from: number; duration: number; at: number; speed: number; volume: number } | undefined;

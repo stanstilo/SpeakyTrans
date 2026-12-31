@@ -1,5 +1,6 @@
-import { AudioLines, Captions, Clapperboard, Download, Film, FolderOpen, HelpCircle, Layers2, Settings2, Sparkles, type LucideIcon } from "lucide-react";
+import { Captions, Clapperboard, Download, Film, FolderOpen, HelpCircle, Layers2, Settings2, Sparkles, type LucideIcon } from "lucide-react";
 import type { AppView } from "../lib/routes";
+import { BrandLogo } from "./BrandLogo";
 
 type Props = {
   activeView: AppView;
@@ -20,8 +21,7 @@ export function StudioSidebar({ activeView, recordingCount, userEmail, onChangeV
   return (
     <aside className="sidebar" aria-label="Main navigation">
       <button className="brand" type="button" onClick={() => onChangeView("Studio")} aria-label="SpeakyTrans home">
-        <span className="brand-mark"><AudioLines size={18} strokeWidth={2.5} /></span>
-        <span>speaky<span>trans</span></span>
+        <BrandLogo />
       </button>
 
       <button className="workspace-picker" type="button" aria-label="Current workspace: Personal workspace">

@@ -85,6 +85,8 @@ export type VideoColorGrade = {
   qualifierSaturation: number;
   lutCube: string;
   backgroundImage: File | null;
+  /** How strong each video effect is, in percent. Effects left out use the strength they start with. */
+  effectLevels?: EffectLevels;
 };
 export const DEFAULT_VIDEO_COLOR_GRADE: VideoColorGrade = {
   brightness: 100,
@@ -126,12 +128,17 @@ export type VideoEffectId =
   | "sharpen" | "motion-blur" | "chromatic-aberration" | "fisheye"
   | "ripple" | "wave-distortion" | "stop-motion";
 
+export type EffectLevels = Partial<Record<VideoEffectId, number>>;
+
 export type RecordedVideo = {
   id: string;
   blob: Blob;
   previewUrl: string;
   sourceBlob?: Blob;
   sourcePreviewUrl?: string;
+  /** The footage as first recorded. Set once added clips have replaced `sourceBlob`, so the recording can be reverted. */
+  originalSource?: { blob?: Blob; durationSeconds?: number };
+  /** Captions, caption style and filter as recorded. Later changes are kept in `edits`. */
   captions?: Caption[];
   captionStyle?: CaptionStyle;
   videoFilter?: VideoFilter;
@@ -257,6 +264,8 @@ export type HiddenTracks = { captions?: boolean; overlays?: boolean; transitions
 export type RecordedVideoEdits = {
   /** When these edits last changed. */
   savedAt?: number;
+  /** The video file's real length while editing, which tells an untouched clip from a trimmed one. */
+  sourceDuration?: number;
   captions: Caption[];
   segments: VideoSegment[];
   transitions?: VideoTransition[];

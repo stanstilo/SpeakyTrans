@@ -625,7 +625,7 @@ export function EditorPanel(props: Props) {
       </section>
         </div>
         <div className="editor-group" hidden={openGroups.effects !== "gallery"}>
-          <section className="editor-section"><div className="section-heading"><span className="section-icon amber"><Sparkles size={15} /></span><div><h3>Visual effects</h3><p>Combine as many as you like.</p></div></div><EffectsLibrary categories={GALLERY_CATEGORIES} value={videoEffects} unavailableReason={effectsUnavailableReason} onChange={onVideoEffectsChange} /></section>
+          <section className="editor-section"><div className="section-heading"><span className="section-icon amber"><Sparkles size={15} /></span><div><h3>Visual effects</h3><p>Combine as many as you like and set the strength of each.</p></div></div><EffectsLibrary categories={GALLERY_CATEGORIES} value={videoEffects} unavailableReason={effectsUnavailableReason} onChange={onVideoEffectsChange} levels={colorGrade.effectLevels} onLevelsChange={(effectLevels) => onColorGradeChange({ ...colorGrade, effectLevels })} onLevelEditStart={onColorGradeEditStart} /></section>
         </div>
         <div className="editor-group" hidden={openGroups.effects !== "color"}>
           <ColorGradePanel value={colorGrade} videoRef={videoRef} onChange={onColorGradeChange} onEditStart={onColorGradeEditStart} />
@@ -688,7 +688,7 @@ export function EditorPanel(props: Props) {
         </section>
         </div>
         <div className="editor-group" hidden={openGroups.effects !== "background"}>
-          <section className="editor-section"><div className="section-heading"><span className="section-icon purple"><WandSparkles size={15} /></span><div><h3>Background removal</h3><p>Cuts you out from what is behind you.</p></div></div><EffectsLibrary categories={BACKGROUND_CATEGORIES} value={videoEffects} unavailableReason={effectsUnavailableReason} onChange={onVideoEffectsChange} /></section>
+          <section className="editor-section"><div className="section-heading"><span className="section-icon purple"><WandSparkles size={15} /></span><div><h3>Background removal</h3><p>Cuts you out from what is behind you.</p></div></div><EffectsLibrary categories={BACKGROUND_CATEGORIES} value={videoEffects} unavailableReason={effectsUnavailableReason} onChange={onVideoEffectsChange} levels={colorGrade.effectLevels} onLevelsChange={(effectLevels) => onColorGradeChange({ ...colorGrade, effectLevels })} onLevelEditStart={onColorGradeEditStart} /></section>
           <BackgroundReplacement value={colorGrade} onChange={onColorGradeChange} onEditStart={onColorGradeEditStart} />
         </div>
         <div className="editor-group" hidden={openGroups.effects !== "more"}>

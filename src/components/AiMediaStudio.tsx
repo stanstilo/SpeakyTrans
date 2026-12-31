@@ -18,7 +18,6 @@ const taskOptions: Array<{ id: AiMediaTask; label: string; description: string }
   { id: "text-to-image", label: "Text to image", description: "Generate an image from a prompt, or upload one to change it with text." },
   { id: "text-to-video", label: "Text to video", description: "Create a short clip from a prompt." },
   { id: "image-to-video", label: "Image to video", description: "Animate a still image into a clip." },
-  { id: "music-generation", label: "AI music", description: "Create a short background music bed." },
   { id: "sound-effects", label: "AI sound effect", description: "Generate a sound from a description." },
   { id: "scene-generation", label: "Scene generation", description: "Create a visual scene or setting." },
   { id: "visual-enhancement", label: "Visual enhancement", description: "Polish an image's clarity, detail, and color." },
@@ -241,7 +240,7 @@ export function AiMediaStudio({ onAttach }: Props) {
     <section className="ai-media-studio" aria-labelledby="ai-media-heading">
       <div className="section-heading">
         <span className="section-icon coral"><Sparkles size={15} /></span>
-        <div><h3 id="ai-media-heading">AI media studio</h3><p>Generate images, clips, music, and sound effects.</p></div>
+        <div><h3 id="ai-media-heading">AI media studio</h3><p>Generate images, clips, and sound effects.</p></div>
       </div>
       <label className="field-label" htmlFor="ai-media-task">Create</label>
       <div className="select-wrap">
@@ -314,7 +313,7 @@ export function AiMediaStudio({ onAttach }: Props) {
         onClick={() => void generate()}
       >
         {busy || job?.status === "pending" ? <LoaderCircle size={12} className="ai-media-spinner" /> : <Sparkles size={12} />}
-        {busy ? "Starting…" : job?.status === "pending" ? `Generating with ${job.provider}…` : assetLoading ? "Loading result…" : "Generate"}
+        {busy ? "Starting…" : job?.status === "pending" ? (import.meta.env.DEV ? `Generating with ${job.provider}…` : "Generating…") : assetLoading ? "Loading result…" : "Generate"}
       </button>
       {job?.status === "pending" && <p className="ai-media-progress" role="status">This may take a little while. If a provider fails, the next configured provider is tried automatically.</p>}
       {job?.attempts.length ? <p className="ai-media-fallback-note">Tried: {job.attempts.map((attempt) => attempt.provider).join(" → ")}</p> : null}

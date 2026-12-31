@@ -575,15 +575,35 @@ async function loadInput(env: MediaEnv, job: MediaJob): Promise<MediaInput> {
   return JSON.parse(await object.text()) as MediaInput;
 }
 
-function publicJob(job: MediaJob) {
+const CONTENT_FILTER_MESSAGE = "The content filter blocked this image or prompt. Try a different image or wording; visible brand logos can trigger it.";
+
+// Local development shares the deployed Worker, so the page's address decides who sees provider details.
+function isDevelopmentRequest(request: Request) {
+  try {
+    return ["localhost", "127.0.0.1"].includes(new URL(request.headers.get("origin") ?? "").hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Why a generation failed: every provider's reason in development, and only what users can act on in production. */
+function failureMessage(job: MediaJob, showDetails: boolean) {
+  if (showDetails) {
+    return `AI generation failed across all configured providers: ${job.attempts.map((attempt) => `${attempt.provider}: ${attempt.message}`).join("; ")}`;
+  }
+  if (job.attempts.some((attempt) => attempt.message === CONTENT_FILTER_MESSAGE)) return CONTENT_FILTER_MESSAGE;
+  return "AI generation is temporarily unavailable. Please try again later.";
+}
+
+function publicJob(job: MediaJob, showDetails: boolean) {
   return {
     id: job.id,
     task: job.task,
     status: job.status,
     provider: job.provider,
-    attempts: job.attempts,
+    attempts: showDetails ? job.attempts : [],
     resultUrl: job.status === "completed" ? `/api/v1/media/generations/${job.id}/asset` : undefined,
-    error: job.status === "failed" ? job.attempts.map((attempt) => `${attempt.provider}: ${attempt.message}`).join("; ") : undefined,
+    error: job.status === "failed" ? failureMessage(job, showDetails) : undefined,
   };
 }
 
@@ -595,8 +615,19 @@ async function readProviderJson(response: Response, provider: string) {
   } catch {
     throw new Error(`${provider} returned invalid JSON (${response.status}).`);
   }
-  if (!response.ok) throw new Error(`${provider} rejected the request (${response.status}).`);
+  if (!response.ok) throw new Error(providerError(provider, response.status, body));
   return body;
+}
+
+// Names the refusals the account owner can fix, without passing on the raw provider response.
+function providerError(provider: string, status: number, body: Record<string, unknown>) {
+  const detail = typeof body.detail === "string" ? body.detail : "";
+  // fal.ai answers 403, not 402, when the account has no balance left.
+  if (status === 402 || (status === 403 && /balance|billing/i.test(detail))) {
+    return `${provider} has no credit left (${status}). Add credit in its billing settings.`;
+  }
+  if (status === 401 || status === 403) return `${provider} did not accept the API key or its permissions (${status}).`;
+  return `${provider} rejected the request (${status}).`;
 }
 
 // Surface only the machine-readable reason, such as missing_permissions, never the raw provider response.
@@ -649,8 +680,11 @@ export function describeAiError(error: unknown, fallback: string) {
   if (/\b4006\b|daily free allocation/i.test(error.message)) {
     return "Cloudflare's free daily AI allowance is used up. It resets at 00:00 UTC.";
   }
+  if (/\b2021\b|insufficient unified billing credits/i.test(error.message)) {
+    return "Cloudflare AI Gateway has no credit left. Add credit in the AI Gateway dashboard.";
+  }
   if (/\b3030\b.*flagged/i.test(error.message)) {
-    return "The content filter blocked this image or prompt. Try a different image or wording; visible brand logos can trigger it.";
+    return CONTENT_FILTER_MESSAGE;
   }
   return error.message.slice(0, 180);
 }
@@ -808,6 +842,7 @@ async function startNextProvider(env: MediaEnv, job: MediaJob, input: MediaInput
     }
   }
   job.status = "failed";
+  console.error("AI media generation failed", job.task, JSON.stringify(job.attempts));
   await saveJob(env, job);
 }
 
@@ -840,9 +875,9 @@ async function createGeneration(request: Request, env: MediaEnv, user: Authentic
   });
   await startNextProvider(env, job, input, 0);
   if (job.status === "failed") {
-    return jsonResponse({ error: `AI generation failed across all configured providers: ${job.attempts.map((attempt) => `${attempt.provider}: ${attempt.message}`).join("; ")}` }, 502);
+    return jsonResponse({ error: failureMessage(job, isDevelopmentRequest(request)) }, 502);
   }
-  return jsonResponse(publicJob(job), 202);
+  return jsonResponse(publicJob(job, isDevelopmentRequest(request)), 202);
 }
 
 async function pollProvider(env: MediaEnv, job: MediaJob) {
@@ -921,26 +956,26 @@ async function completeProviderOutput(env: MediaEnv, job: MediaJob, output: unkn
   job.status = "completed";
 }
 
-async function getGeneration(env: MediaEnv, user: AuthenticatedUser, id: string) {
+async function getGeneration(env: MediaEnv, user: AuthenticatedUser, id: string, showDetails: boolean) {
   const job = await loadJob(env, user.id, id);
   if (!job) return jsonResponse({ error: "Generation job was not found or has expired." }, 404);
-  if (job.status !== "pending" || job.provider === "cloudflare" || job.provider === "elevenlabs" || job.provider === "pollinations") return jsonResponse(publicJob(job));
+  if (job.status !== "pending" || job.provider === "cloudflare" || job.provider === "elevenlabs" || job.provider === "pollinations") return jsonResponse(publicJob(job, showDetails));
   try {
     const result = await pollProvider(env, job);
-    if (result.state === "pending") return jsonResponse(publicJob(job), 202);
+    if (result.state === "pending") return jsonResponse(publicJob(job, showDetails), 202);
     if (result.state === "asset-stored") {
       job.assetKey = result.asset.key;
       job.mimeType = result.asset.mimeType;
       job.status = "completed";
       await saveJob(env, job);
-      return jsonResponse(publicJob(job));
+      return jsonResponse(publicJob(job, showDetails));
     }
     await completeProviderOutput(env, job, result.output);
     await saveJob(env, job);
   } catch (error) {
     if (error instanceof TypeError
       || (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError" || /\((?:429|5\d\d)\)/.test(error.message)))) {
-      return jsonResponse({ ...publicJob(job), retryAfterSeconds: 5 }, 202);
+      return jsonResponse({ ...publicJob(job, showDetails), retryAfterSeconds: 5 }, 202);
     }
     job.attempts.push({
       provider: job.provider,
@@ -956,14 +991,8 @@ async function getGeneration(env: MediaEnv, user: AuthenticatedUser, id: string)
       job.status = "failed";
       await saveJob(env, job);
     }
-    if (job.status === "failed") {
-      return jsonResponse({
-        ...publicJob(job),
-        error: `AI generation failed across all configured providers: ${job.attempts.map((attempt) => `${attempt.provider}: ${attempt.message}`).join("; ")}`,
-      });
-    }
   }
-  return jsonResponse(publicJob(job), job.status === "pending" ? 202 : 200);
+  return jsonResponse(publicJob(job, showDetails), job.status === "pending" ? 202 : 200);
 }
 
 async function getGenerationAsset(env: MediaEnv, user: AuthenticatedUser, id: string) {
@@ -1013,6 +1042,6 @@ export async function handleMediaApi(request: Request, env: MediaEnv, user: Auth
   const assetMatch = /^\/api\/v1\/media\/generations\/([0-9a-f-]{36})\/asset$/i.exec(path);
   if (request.method === "GET" && assetMatch) return await getGenerationAsset(env, user, assetMatch[1]);
   const jobMatch = /^\/api\/v1\/media\/generations\/([0-9a-f-]{36})$/i.exec(path);
-  if (request.method === "GET" && jobMatch) return await getGeneration(env, user, jobMatch[1]);
+  if (request.method === "GET" && jobMatch) return await getGeneration(env, user, jobMatch[1], isDevelopmentRequest(request));
   return jsonResponse({ error: "AI media route was not found." }, 404);
 }

@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from "react";
-import { AudioLines, ArrowRight, Eye, EyeOff, LoaderCircle, LockKeyhole, Mail } from "lucide-react";
+import { ArrowRight, Eye, EyeOff, LoaderCircle, LockKeyhole, Mail } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { supabase } from "../lib/supabase";
 import { APP_PATHS } from "../lib/routes";
+import { BrandLogo } from "./BrandLogo";
 
 type Props = {
   configurationError: string;
@@ -74,7 +75,7 @@ export function AuthPage({ configurationError }: Props) {
   return (
     <main className="auth-page">
       <section className="auth-card" aria-labelledby="auth-title">
-        <div className="auth-brand"><span className="brand-mark"><AudioLines size={18} strokeWidth={2.5} /></span><span>speaky<span>trans</span></span></div>
+        <div className="auth-brand"><BrandLogo /></div>
         <div className="auth-heading">
           <div className="eyebrow page-eyebrow"><span className="eyebrow-mark"><LockKeyhole size={12} /></span> YOUR PRIVATE WORKSPACE</div>
           <h1 id="auth-title">{isSignUp ? "Create your account" : "Welcome back"}</h1>
