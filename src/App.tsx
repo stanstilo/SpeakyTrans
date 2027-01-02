@@ -28,6 +28,12 @@ import { APP_PATHS, getAppView, type AppView } from "./lib/routes";
 import { TemplateDialog, type TemplateRequest } from "./components/TemplateDialog";
 import { generateMusic, getLoopSeconds } from "./lib/generateMusic";
 import { keepLevelsFor } from "./lib/videoEffects";
+import { generateSyncedVoiceover } from "./lib/syncVoiceover";
+import { atRecordedTime, followVoice, getCaptionShifts, type SpokenTiming } from "./lib/captionTiming";
+import { matchPicture, matchPreview, pictureAt, voiceAt, type PicturePoint } from "./lib/pictureTiming";
+import { getCharacter } from "./lib/characters";
+import type { TimelineVoice } from "./lib/characterSwap";
+import type { CharacterProgress, CharacterRequest } from "./components/CharacterGallery";
 import { TEMPLATE_OVERLAY_PREFIX, buildMontage, buildTalkOverlays, getMontageDuration, getTemplateSpots, type VideoTemplate } from "./lib/templates";
 import { getVideoOutputSize } from "./lib/videoTransform";
 import { translateCaption } from "./lib/translate";
@@ -42,7 +48,7 @@ import {
   captionsFromSource, clipSpeed, createShift, fitToFile, getTimelineTime, hasSpeedChange, insertClip, isArranged, layoutDuration,
   limitToSource, resolveTimelineSeek, setClockSegments,
 } from "./lib/clipLayout";
-import { generateVoiceover, MAX_CAPTION_SPEECH_SEGMENTS, separateAudioStem } from "./lib/voiceApi";
+import { MAX_CAPTION_SPEECH_SEGMENTS, separateAudioStem } from "./lib/voiceApi";
 import type { AiMediaTask } from "./lib/mediaGeneration";
 import type { EditorAgentAction } from "./lib/editorAgent";
 import { openRecordingOverlay, type RecordingOverlayHandle } from "./lib/recordingOverlay";
@@ -60,10 +66,11 @@ import { describeEdits, detachedWholeVideo, editedPreviewKey, editSignature, has
 import { EditedPlayer } from "./components/EditedPlayer";
 import { followPlayback, playOnAfterFileEnd, syncTrackAudio } from "./lib/playback";
 import { useEditedPreviews, type EditedPreview } from "./hooks/useEditedPreviews";
-import { DEFAULT_VIDEO_COLOR_GRADE, DEFAULT_VIDEO_TRANSFORM, type AudioTimelineTrack, type Caption, type HiddenTracks, type RecordedVideo, type RecordedVideoEdits, type SceneId, type ScenePlacement, type VideoColorGrade, type VideoEffectId, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverClip, type VoiceoverSelection, type VoiceoverTrack } from "./types";
+import { DEFAULT_VIDEO_COLOR_GRADE, DEFAULT_VIDEO_TRANSFORM, type AudioTimelineTrack, type Caption, type FootageChanges, type HiddenTracks, type RecordedVideo, type RecordedVideoEdits, type SceneId, type ScenePlacement, type VideoColorGrade, type VideoEffectId, type VideoSegment, type VideoTransform, type VideoTransition, type VisualOverlay, type VoiceoverClip, type VoiceoverSelection, type VoiceoverTrack } from "./types";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { supabase } from "./lib/supabase";
 import type { User } from "@supabase/supabase-js";
+
 
 function downloadFile(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -287,6 +294,8 @@ function App() {
   const [liveTranslationLoading, setLiveTranslationLoading] = useState(false);
   const [translationError, setTranslationError] = useState("");
   const [aiVoicePreviewPlaying, setAiVoicePreviewPlaying] = useState(false);
+  /** How the video has to run to keep up with an AI voice that isn't attached yet. */
+  const aiVoicePreviewPointsRef = useRef<PicturePoint[] | null>(null);
   const [automaticDubRequest, setAutomaticDubRequest] = useState<{ recordingId: string; voice: VoiceoverSelection } | null>(null);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -347,6 +356,10 @@ function App() {
   const arranged = isArranged(segments);
   const timelineDuration = layoutDuration(segments, mediaDurationSeconds);
   const [clipImportProgress, setClipImportProgress] = useState<number | null>(null);
+  const [characterProgress, setCharacterProgress] = useState<CharacterProgress | null>(null);
+  const [characterError, setCharacterError] = useState("");
+  /** The character in an uploaded video that isn't a saved recording. `url` is the video it belongs to. */
+  const [uploadSwap, setUploadSwap] = useState<FootageChanges & { url: string } | null>(null);
   const clipImportAbortRef = useRef<AbortController | null>(null);
   /** Set while the project's file is swapped for one with an added clip, so the edits aren't reset. */
   /** Where the playhead goes once a newly loaded file is ready. The file's first frame may belong to a later clip. */
@@ -697,7 +710,7 @@ function App() {
   };
 
   const isProjectBusy = () => studio.captureState !== "idle" || voiceRecording || studio.isTranscribing || videoTranscriptionStage !== null
-    || editedExportProgress !== null || clipImportProgress !== null || extractingAudio || mergingAudio
+    || editedExportProgress !== null || clipImportProgress !== null || characterProgress !== null || extractingAudio || mergingAudio
     || isCleaningAudio || voiceSeparationInProgress;
 
   /** Swaps the open project for the one before (or after) an upload replaced it. */
@@ -749,6 +762,14 @@ function App() {
     restoreSnapshot(next);
     setHistoryVersion((version) => version + 1);
   }, [restoreSnapshot]);
+
+  /** Moves the captions to an attached AI voice, or back to the recording. Undo doesn't remove the voice, so its steps move too. */
+  const moveCaptionsToVoice = useCallback((spoken: SpokenTiming[] | null) => {
+    const { captions } = editStateRef.current;
+    const move = (items: Caption[]) => followVoice(items, spoken && getCaptionShifts(items, spoken));
+    [...historyRef.current.past, ...historyRef.current.future].forEach((step) => { step.captions = move(step.captions); });
+    if (spoken || captions.some((item) => item.voiceShift)) studio.loadCaptions(sortCaptions(move(captions)));
+  }, [studio.loadCaptions]);
 
   const cancelPendingTranslations = useCallback(() => {
     translationRequests.current.forEach((request) => request.abort());
@@ -1119,7 +1140,7 @@ function App() {
     const clip = findVoiceClipAt(track.clips, timelineTime);
     const desired = clip ? clip.offset + (timelineTime - clip.start) : 0;
     if (isVideoPlaying && clip) {
-      if (Math.abs(audio.currentTime - desired) > 0.3) audio.currentTime = desired;
+      if (Math.abs(audio.currentTime - desired) > 0.15) audio.currentTime = desired;
       if (audio.paused) {
         void playMedia(audio).catch((error: unknown) => {
           studio.setMediaError(error instanceof Error ? `Could not play the voiceover track: ${error.message}` : "Could not play the voiceover track.");
@@ -1161,25 +1182,51 @@ function App() {
     const video = studio.videoRef.current;
     if (!audio || !video) return;
     let frame = 0;
+    let setRate = videoTransform.speed;
+    const restoreRate = () => setClockSegments(video, segmentsRef.current, videoTransform.speed);
     const sync = () => {
-      if (audio.ended) return;
+      if (audio.ended) {
+        restoreRate();
+        return;
+      }
       if (video.paused || video.ended) {
         frame = requestAnimationFrame(sync);
         return;
       }
-      const expected = Math.max(0, getTimelineTime(video) - aiVoicePreviewStartRef.current);
-      if (video.seeking && expected < audio.duration) {
+      const now = getTimelineTime(video);
+      const points = aiVoicePreviewPointsRef.current;
+      if (points && !video.seeking) {
+        // The voice sets the pace: the video speeds up or slows down so the mouth says the same words.
+        const { from, speed } = pictureAt(points, aiVoicePreviewStartRef.current + audio.currentTime);
+        if (Math.abs(from - now) < 1.5) {
+          const rate = Math.max(0.07, Math.min(4, speed + (from - now) * 2)) * videoTransform.speed;
+          if (Math.abs(rate - setRate) > 0.04) {
+            setRate = rate;
+            setClockSegments(video, segmentsRef.current, rate);
+          }
+          if (Math.abs(audio.playbackRate - videoTransform.speed) > 0.001) audio.playbackRate = videoTransform.speed;
+          frame = requestAnimationFrame(sync);
+          return;
+        }
+      }
+      // The playhead was moved, so the voice goes there too.
+      const expected = Math.max(0, (points ? voiceAt(points, now) : now) - aiVoicePreviewStartRef.current);
+      // Small differences are caught up smoothly; a larger one, such as after the video stalls, needs a jump.
+      if (expected < audio.duration && (video.seeking || Math.abs(expected - audio.currentTime) > 0.2)) {
         if (Math.abs(audio.currentTime - expected) > 0.2) audio.currentTime = expected;
         audio.playbackRate = videoTransform.speed;
       } else {
         const drift = expected - audio.currentTime;
-        const correctedRate = Math.max(0.85, Math.min(1.15, videoTransform.speed * (1 + drift * 0.1)));
+        const correctedRate = Math.max(0.85, Math.min(1.15, videoTransform.speed * (1 + drift * 0.5)));
         if (Math.abs(audio.playbackRate - correctedRate) > 0.01) audio.playbackRate = correctedRate;
       }
       frame = requestAnimationFrame(sync);
     };
     frame = requestAnimationFrame(sync);
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(frame);
+      restoreRate();
+    };
   }, [aiVoicePreviewPlaying, studio.videoRef, videoTransform.speed]);
 
   // In audio-only projects, drive the timeline from the voiceover audio element.
@@ -1489,6 +1536,7 @@ function App() {
     if (aiVoicePreviewUrlRef.current) URL.revokeObjectURL(aiVoicePreviewUrlRef.current);
     aiVoicePreviewUrlRef.current = "";
     aiVoicePreviewStartRef.current = 0;
+    aiVoicePreviewPointsRef.current = null;
     setAiVoicePreviewPlaying(false);
     if (pauseVideo) studio.videoRef.current?.pause();
   }, [studio.videoRef]);
@@ -1617,7 +1665,7 @@ function App() {
     }
   }, [activeMediaUrl, isVoiceTrackPlaying, selection, studio.captureState, studio.setMediaError, studio.videoRef, timelineTime, voiceover.track]);
 
-  const handleVoicePreview = useCallback(async (audioBlob: Blob | null, start: number) => {
+  const handleVoicePreview = useCallback(async (audioBlob: Blob | null, start: number, spoken?: SpokenTiming[]) => {
     if (!audioBlob) {
       if (aiVoicePreviewAudioRef.current || aiVoicePreviewPendingRef.current) {
         stopAiVoicePreview();
@@ -1658,6 +1706,8 @@ function App() {
         studio.setMediaError("The selected AI voice preview could not be played.");
       };
 
+      const { captions } = editStateRef.current;
+      aiVoicePreviewPointsRef.current = spoken ? matchPreview(captions, getCaptionShifts(captions, spoken), timelineDuration) : null;
       setAiVoicePreviewPlaying(true);
       video.muted = true;
       await Promise.all([video.play(), audio.play()]);
@@ -2135,6 +2185,149 @@ function App() {
     }
   }, [activeMediaUrl, checkpoint, cleanedAudioBlob, editedExportProgress, handleUpload, isCleaningAudio, mediaName, mediaUrl, notify, selectedRecording?.id, studio]);
 
+  const characterSwap = selectedRecording ? selectedRecording.characterSwap : uploadSwap?.url === activeMediaUrl ? uploadSwap.character : undefined;
+
+  const voiceFit = selectedRecording ? selectedRecording.voiceFit : uploadSwap?.url === activeMediaUrl ? uploadSwap.voiceFit : undefined;
+
+  /** Puts other footage of the same length under the edits, leaving clips, captions and undo as they are. */
+  const swapFootage = (blob: Blob, duration: number, changes: FootageChanges) => {
+    const url = URL.createObjectURL(blob);
+    sourceSwapRef.current = { url, duration, startAt: timelineTimeRef.current };
+    if (selectedRecordingIdRef.current) {
+      void studio.replaceRecordingSource(selectedRecordingIdRef.current, blob, url, duration, changes);
+      return;
+    }
+    const previousUrl = mediaUrl;
+    setMediaUrl(url);
+    setMediaFile(new File([blob], `${mediaName.replace(/\.[^.]+$/, "") || "video"}.${blob.type.includes("webm") ? "webm" : "mp4"}`, { type: blob.type }));
+    setUploadSwap({ ...changes, url });
+    window.setTimeout(() => URL.revokeObjectURL(previousUrl), 1000);
+  };
+
+  /** Shows footage with its own timing, re-timed first when an AI voice is speaking. */
+  const showFootage = async (
+    blob: Blob, duration: number, character: FootageChanges["character"], points: PicturePoint[] | undefined, signal: AbortSignal,
+    isCurrent: () => boolean, voice?: TimelineVoice,
+  ) => {
+    if (points && voice && character?.mode === "animated" && character.movement === "voice") {
+      // This character speaks from sound, so it can say the new words instead of having its old movements re-timed.
+      const { createVoiceCharacterVideo } = await import("./lib/characterSwap");
+      const label = "Moving the lips to the AI voice…";
+      setCharacterProgress({ label, percentage: 0 });
+      const spoken = await createVoiceCharacterVideo(character.blob, character.characterId, character.durationSeconds, signal, (percentage) => {
+        if (!signal.aborted) setCharacterProgress({ label, percentage });
+      }, { voice, shape: getFrameAspect() });
+      signal.throwIfAborted();
+      if (!isCurrent()) return false;
+      swapFootage(spoken.blob, spoken.duration, { character, voiceFit: { blob, durationSeconds: duration, points } });
+      return true;
+    }
+    if (!points) {
+      swapFootage(blob, duration, { character });
+      return true;
+    }
+    const { retimePicture } = await import("./lib/retimePicture");
+    const label = "Matching the mouth to the AI voice…";
+    setCharacterProgress({ label, percentage: 0 });
+    const fitted = await retimePicture(blob, points, { signal, onProgress: (percentage) => {
+      if (!signal.aborted) setCharacterProgress({ label, percentage });
+    } });
+    signal.throwIfAborted();
+    if (!isCurrent()) return false;
+    swapFootage(fitted.blob, fitted.duration, { character, voiceFit: { blob, durationSeconds: duration, points } });
+    return true;
+  };
+
+  /** Re-times the picture so the mouth follows the attached AI voice, or puts its own timing back. */
+  const fitPictureToVoice = async (captions: Caption[] | null, voice?: Omit<TimelineVoice, "segments">) => {
+    if (!captions) {
+      if (voiceFit) swapFootage(voiceFit.blob, voiceFit.durationSeconds, { character: characterSwap });
+      return;
+    }
+    if (!activeMediaUrl || mediaDurationRef.current <= 0) return;
+    if (clipImportAbortRef.current) throw new Error("Another task is still changing the video.");
+    const sourceUrl = activeMediaUrl;
+    const recordingId = selectedRecordingIdRef.current;
+    const duration = voiceFit?.durationSeconds ?? mediaDurationRef.current;
+    const controller = new AbortController();
+    clipImportAbortRef.current = controller;
+    setCharacterProgress({ label: "Matching the mouth to the AI voice…", percentage: 0 });
+    try {
+      const footage = voiceFit?.blob ?? await (await fetch(sourceUrl)).blob();
+      const { findQuiet } = await import("./lib/retimePicture");
+      const points = matchPicture(captions, segmentsRef.current, duration, await findQuiet(footage));
+      controller.signal.throwIfAborted();
+      await showFootage(footage, duration, characterSwap, points, controller.signal, () => (
+        activeMediaUrlRef.current === sourceUrl && selectedRecordingIdRef.current === recordingId && captureStateRef.current === "idle"
+      ), voice && { ...voice, segments: segmentsRef.current });
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      if (clipImportAbortRef.current === controller) clipImportAbortRef.current = null;
+      setCharacterProgress(null);
+    }
+  };
+  const fitPictureRef = useRef(fitPictureToVoice);
+  fitPictureRef.current = fitPictureToVoice;
+
+  const replaceWithCharacter = async (request: CharacterRequest) => {
+    if (!activeMediaUrl || mediaDurationRef.current <= 0) return;
+    if (clipImportAbortRef.current || isProjectBusy()) {
+      notify("Finish the current recording, export or other task first.");
+      return;
+    }
+    const sourceUrl = activeMediaUrl;
+    const recordingId = selectedRecording?.id ?? null;
+    const before = characterSwap;
+    const duration = mediaDurationRef.current;
+    const controller = new AbortController();
+    clipImportAbortRef.current = controller;
+    setCharacterError("");
+    setCharacterProgress({ label: "Getting ready…", percentage: 0 });
+    try {
+      const { createCharacterVideo } = await import("./lib/characterSwap");
+      // Changing character starts again from the real person, not from the character shown now.
+      const footage = before?.blob ?? voiceFit?.blob ?? await (await fetch(sourceUrl)).blob();
+      const result = await createCharacterVideo(footage, request, controller.signal, (label, percentage) => {
+        if (!controller.signal.aborted) setCharacterProgress({ label, percentage });
+      }, before?.durationSeconds ?? voiceFit?.durationSeconds ?? duration, Boolean(voiceFit), getFrameAspect());
+      controller.signal.throwIfAborted();
+      const isCurrent = () => activeMediaUrlRef.current === sourceUrl && selectedRecordingIdRef.current === recordingId && captureStateRef.current === "idle";
+      if (!isCurrent()) return;
+      const shown = await showFootage(result.blob, result.duration, {
+        characterId: request.characterId, mode: request.mode, movement: request.mode === "animated" ? request.movement : undefined, blob: footage, durationSeconds: before?.durationSeconds ?? voiceFit?.durationSeconds ?? duration,
+      }, voiceFit?.points, controller.signal, isCurrent, voiceover.track ? { blob: voiceover.track.blob, clips: voiceover.track.clips, segments: segmentsRef.current } : undefined);
+      if (shown) notify(`${getCharacter(request.characterId)?.name ?? "The character"} is now in your video, speaking with ${voiceFit ? "the AI voice" : "your voice"}.`);
+    } catch (error) {
+      if (!controller.signal.aborted) setCharacterError(error instanceof Error ? error.message : "The person could not be replaced.");
+    } finally {
+      if (clipImportAbortRef.current === controller) clipImportAbortRef.current = null;
+      setCharacterProgress(null);
+    }
+  };
+
+  const restorePerson = async () => {
+    if (!characterSwap || !activeMediaUrl) return;
+    if (clipImportAbortRef.current || isProjectBusy()) {
+      notify("Finish the current recording, export or other task first.");
+      return;
+    }
+    setCharacterError("");
+    const sourceUrl = activeMediaUrl;
+    const controller = new AbortController();
+    clipImportAbortRef.current = controller;
+    try {
+      const shown = await showFootage(characterSwap.blob, characterSwap.durationSeconds, undefined, voiceFit?.points, controller.signal,
+        () => activeMediaUrlRef.current === sourceUrl && captureStateRef.current === "idle");
+      if (shown) notify("The original person is back in your video.");
+    } catch (error) {
+      if (!controller.signal.aborted) setCharacterError(error instanceof Error ? error.message : "The original person could not be brought back.");
+    } finally {
+      if (clipImportAbortRef.current === controller) clipImportAbortRef.current = null;
+      setCharacterProgress(null);
+    }
+  };
+
   const handleTimelineAssetDrop = useCallback(async (files: File[], time: number) => {
     const videoFiles = files.filter((file) => file.type.startsWith("video/"));
     if (videoFiles.length > 0 && activeMediaUrl) {
@@ -2271,17 +2464,23 @@ function App() {
       studio.setMediaError("Could not add the voice to the timeline.");
       return;
     }
+    // Captions that followed a replaced AI voice belong with the video again.
+    if (use !== "transcript") {
+      moveCaptionsToVoice(null);
+      void fitPictureRef.current(null);
+    }
     if (added.length) {
       checkpoint();
+      const editCaptions = use === "transcript" ? studio.captions : followVoice(studio.captions, null);
       const replacedIds = new Set(replaced.map((item) => item.id));
       replaced.forEach((item) => abortCaptionTranslation(item.id));
-      studio.loadCaptions(sortCaptions([...studio.captions.filter((item) => !replacedIds.has(item.id)), ...added]));
+      studio.loadCaptions(sortCaptions([...editCaptions.filter((item) => !replacedIds.has(item.id)), ...added]));
       setSelection(null);
       setFocusCaptionId(null);
     }
     notify(use === "both" ? "Transcript and voice added to the timeline."
       : use === "transcript" ? "Transcript added to the timeline." : "Voice added to the timeline as a voiceover.");
-  }, [abortCaptionTranslation, checkpoint, confirmWithToast, notify, studio.captions, studio.loadCaptions, studio.setMediaError, timelineTime, voiceCapture, voiceCaptureDisabled, voiceover.track, voiceover.uploadAudio]);
+  }, [abortCaptionTranslation, checkpoint, confirmWithToast, moveCaptionsToVoice, notify, studio.captions, studio.loadCaptions, studio.setMediaError, timelineTime, voiceCapture, voiceCaptureDisabled, voiceover.track, voiceover.uploadAudio]);
 
   const downloadVoiceCapture = useCallback((kind: "voice" | "transcript") => {
     const { take, captions } = voiceCapture;
@@ -2298,7 +2497,7 @@ function App() {
     ? `Extract clip ${segments.indexOf(selectedVideoClip) + 1} audio`
     : "Extract video audio";
   const canExtractAudio = Boolean(activeMediaUrl) && mediaDurationSeconds > 0 && studio.captureState === "idle" && !isCleaningAudio
-    && !voiceRecording && !extractingAudio && !mergingAudio && editedExportProgress === null && clipImportProgress === null && extractTargets.length > 0;
+    && !voiceRecording && !extractingAudio && !mergingAudio && editedExportProgress === null && clipImportProgress === null && characterProgress === null && extractTargets.length > 0;
 
   /** Moves the sound of the chosen clips onto its own timeline track and leaves those clips silent. */
   const extractSourceAudio = async () => {
@@ -2408,7 +2607,7 @@ function App() {
     setVideoTranscriptionStage("extracting");
     studio.setMediaError("");
     try {
-      const audio = await extractAudioFromVideo(sourceUrl);
+      const audio = await extractVideoSound(sourceUrl);
       if (!requestIsCurrent()) return;
       setVideoTranscriptionStage("transcribing");
       const captions = await transcribeRecording(audio, studio.sourceLanguage);
@@ -2606,8 +2805,19 @@ function App() {
     }
   }, [activeMediaUrl, mediaDurationSeconds, notify]);
 
+  const deleteVoiceover = useCallback(() => {
+    if (clipImportAbortRef.current) {
+      notify("Wait for the current task to finish before deleting the voiceover.");
+      return;
+    }
+    moveCaptionsToVoice(null);
+    void fitPictureRef.current(null);
+    voiceover.deleteTrack();
+  }, [moveCaptionsToVoice, notify, voiceover.deleteTrack]);
+
   const handleAiVoiceoverGenerated = useCallback(async (
     audio: Blob,
+    spoken: SpokenTiming[],
     voiceName: string,
     start: number,
     preserveBackground: boolean,
@@ -2631,9 +2841,12 @@ function App() {
     if (expectedRecordingId && selectedRecordingIdRef.current !== expectedRecordingId) {
       throw new Error("The selected recording changed before the AI voiceover could be attached.");
     }
-    const voiceFile = new File([audio], `AI voiceover - ${voiceName}.mp3`, { type: audio.type || "audio/mpeg" });
+    const voiceFile = new File([audio], `AI voiceover - ${voiceName}.${audio.type.includes("mp4") ? "m4a" : "mp3"}`, { type: audio.type || "audio/mpeg" });
     const attached = await voiceover.uploadAudio(voiceFile, start);
     if (!attached) throw new Error("Could not attach the generated audio to the voiceover timeline.");
+    const { captions } = editStateRef.current;
+    const moved = followVoice(captions, getCaptionShifts(captions, spoken));
+    moveCaptionsToVoice(spoken);
     if (accompaniment) {
       setCleanedAudioBlob(accompaniment);
       if (sourceAudioTrack.track) {
@@ -2643,10 +2856,19 @@ function App() {
       }
       setCleanAudioError("");
     }
+    if (activeMediaUrl) {
+      notify("AI voiceover attached. Matching the mouth in the video to it…");
+      try {
+        await fitPictureRef.current(moved, { blob: voiceFile, clips: [{ start, offset: 0, duration: Number.POSITIVE_INFINITY }] });
+      } catch (error) {
+        studio.setMediaError(`The AI voice was attached, but the mouth could not be matched to it: ${error instanceof Error ? error.message : "the video could not be changed."}`);
+        return;
+      }
+    }
     notify(preserveBackground
       ? "AI voiceover attached. Original vocals were separated while music and system audio were kept."
       : "AI voiceover attached. The original audio track remains unchanged.");
-  }, [activeMediaUrl, notify, selectedRecordingId, sourceAudioTrack.setClips, sourceAudioTrack.track, voiceover.uploadAudio]);
+  }, [activeMediaUrl, moveCaptionsToVoice, notify, selectedRecordingId, sourceAudioTrack.setClips, sourceAudioTrack.track, studio.setMediaError, voiceover.uploadAudio]);
 
   useEffect(() => {
     if (!automaticDubRequest
@@ -2660,7 +2882,7 @@ function App() {
     automaticDubAttemptedRef.current.add(recordingId);
     setAutomaticDubRequest(null);
     const savedRecording = studio.recordings.find((recording) => recording.id === recordingId);
-    const captions = sortCaptions(savedRecording?.edits?.captions ?? savedRecording?.captions ?? studio.captions)
+    const captions = sortCaptions(savedRecording?.edits?.captions ?? savedRecording?.captions ?? studio.captions).map(atRecordedTime)
       .filter((caption) => caption.text.trim());
     if (captions.length === 0) {
       studio.setMediaError("The selected AI voice could not be applied because this recording has no captions or transcript.");
@@ -2689,7 +2911,7 @@ function App() {
     notify(`Applying ${voice.voiceName} to the new recording…`);
     void (async () => {
       try {
-        const result = await generateVoiceover({
+        const result = await generateSyncedVoiceover({
           provider: voice.provider,
           voiceId: voice.voiceId,
           language: voice.language,
@@ -2699,6 +2921,7 @@ function App() {
         });
         await handleAiVoiceoverGenerated(
           result.audio,
+          result.spoken,
           voice.voiceName,
           segments[0].start,
           voice.preserveBackground,
@@ -3578,7 +3801,7 @@ function App() {
               effectsUnavailableReason={effectsUnavailableReason}
               onVideoEffectsChange={changeVideoEffects}
               effectsRequest={effectsRequest}
-              canImportMedia={studio.captureState === "idle" && clipImportProgress === null}
+              canImportMedia={studio.captureState === "idle" && clipImportProgress === null && characterProgress === null}
               onUploadVideo={handleUpload}
               onAddClips={(files) => void addVideoClips(files, Number.MAX_SAFE_INTEGER)}
               outputFormat={studio.recordingFormat}
@@ -3629,6 +3852,18 @@ function App() {
                   ? "Wait for the export to finish to create an edit plan."
                   : !activeMediaUrl ? "Import or record a video to create an edit plan." : ""}
               onApplyEditorAgentActions={applyEditorAgentActions}
+              characterGallery={{
+                current: characterSwap ?? null,
+                progress: characterProgress,
+                error: characterError,
+                duration: mediaDurationSeconds,
+                disabledReason: !activeMediaUrl || mediaDurationSeconds <= 0
+                  ? "Import or record a video first."
+                  : isProjectBusy() ? "Wait for the current task to finish." : "",
+                onReplace: (request) => void replaceWithCharacter(request),
+                onRestore: () => void restorePerson(),
+                onCancel: () => clipImportAbortRef.current?.abort(),
+              }}
               transcriptText={captionsToText(studio.captions)}
               onExportTranscript={exportTranscript}
               onExportSubtitles={exportSubtitles}
@@ -3737,7 +3972,7 @@ function App() {
               onCaptionStyleChange={studio.setCaptionStyle}
               onVideoFilterChange={studio.setVideoFilter}
               onVoiceTrackPlaybackToggle={() => void toggleTimelinePlayback(true)}
-              onVoiceoverDelete={voiceover.deleteTrack}
+              onVoiceoverDelete={deleteVoiceover}
               onVoiceoverErrorDismiss={() => voiceover.setError("")}
               onAiVoiceoverGenerated={handleAiVoiceoverGenerated}
               onCaptionChange={changeCaptionText}

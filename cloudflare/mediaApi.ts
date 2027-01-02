@@ -1,4 +1,5 @@
 /// <reference types="@cloudflare/workers-types" />
+import { CHARACTER_PORTRAITS } from "./characterPortraits";
 
 export const MEDIA_TASKS = [
   "text-to-image",
@@ -9,6 +10,7 @@ export const MEDIA_TASKS = [
   "scene-generation",
   "visual-enhancement",
   "b-roll-generation",
+  "character-swap",
 ] as const;
 
 export type MediaTask = (typeof MEDIA_TASKS)[number];
@@ -22,6 +24,8 @@ type MediaInput = {
   duration: number;
   aspectRatio: "16:9" | "9:16" | "1:1";
   sourceImage?: { mimeType: string; data: string };
+  /** Set for "character-swap", where `sourceImage` is the character's portrait. */
+  swap?: { videoKey: string; resolution: "480p" | "720p" };
 };
 type MediaInputField = "prompt" | "width" | "height" | "aspectRatio" | "duration" | "sourceImage";
 type MediaInputTarget = {
@@ -47,6 +51,7 @@ type MediaJob = {
   status: "pending" | "completed" | "failed";
   assetKey?: string;
   inputKey: string;
+  videoKey?: string;
   mimeType?: string;
   createdAt: number;
   updatedAt: number;
@@ -76,6 +81,9 @@ export type MediaEnv = {
 const MAX_REQUEST_BYTES = 7 * 1024 * 1024;
 const MAX_SOURCE_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_RESULT_BYTES = 80 * 1024 * 1024;
+const MAX_SWAP_VIDEO_BYTES = 32 * 1024 * 1024;
+/** One minute at the 24 frames a second the app sends. Providers bill this task for every frame. */
+const MAX_SWAP_FRAMES = 60 * 24 + 24;
 const MAX_REPLICATE_DATA_URL_BYTES = 256 * 1024;
 const JOB_LIFETIME_MS = 24 * 60 * 60 * 1000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -214,6 +222,7 @@ function validateInput(body: Record<string, unknown>): MediaInput {
   if (typeof body.task !== "string" || !TASK_SET.has(body.task)) {
     throw new Error("Choose a supported AI media generation task.");
   }
+  if (body.task === "character-swap") throw new Error("Character swaps need a video.");
   if (typeof body.prompt !== "string" || !body.prompt.trim() || body.prompt.length > 2000) {
     throw new Error("Enter a prompt between 1 and 2,000 characters.");
   }
@@ -269,7 +278,7 @@ function providerList(input: MediaInput, env: MediaEnv): MediaProvider[] {
     ...(env.POLLINATIONS_API_KEY && pollinations[input.task] ? ["pollinations" as const] : []),
     ...(env.FAL_KEY && fal[input.task] ? ["fal" as const] : []),
     ...(env.REPLICATE_API_TOKEN && replicate[input.task] ? ["replicate" as const] : []),
-    ...(env.PYTHON_MEDIA_API_URL && env.PYTHON_MEDIA_API_TOKEN ? ["python" as const] : []),
+    ...(env.PYTHON_MEDIA_API_URL && env.PYTHON_MEDIA_API_TOKEN && input.task !== "character-swap" ? ["python" as const] : []),
   ];
 }
 
@@ -285,7 +294,7 @@ function getProviderCapabilities(env: MediaEnv) {
     { id: "pollinations", name: "Pollinations", tasks: env.POLLINATIONS_API_KEY ? Object.keys(pollinations) : [] },
     { id: "fal", name: "fal.ai", tasks: env.FAL_KEY ? Object.keys(fal) : [] },
     { id: "replicate", name: "Replicate", tasks: env.REPLICATE_API_TOKEN ? Object.keys(replicate) : [] },
-    { id: "python", name: "Self-hosted Python", tasks: env.PYTHON_MEDIA_API_URL && env.PYTHON_MEDIA_API_TOKEN ? MEDIA_TASKS : [] },
+    { id: "python", name: "Self-hosted Python", tasks: env.PYTHON_MEDIA_API_URL && env.PYTHON_MEDIA_API_TOKEN ? MEDIA_TASKS.filter((task) => task !== "character-swap") : [] },
   ];
 }
 
@@ -545,8 +554,12 @@ async function saveJob(env: MediaEnv, job: MediaJob) {
     customMetadata: { ownerId: job.ownerId, expiresAt: String(job.createdAt + JOB_LIFETIME_MS) },
   });
   if (job.status === "completed" || job.status === "failed") {
-    await env.MEDIA_BUCKET.delete(job.inputKey);
+    await deleteInputs(env, job);
   }
+}
+
+async function deleteInputs(env: MediaEnv, job: MediaJob) {
+  await env.MEDIA_BUCKET.delete(job.videoKey ? [job.inputKey, job.videoKey] : job.inputKey);
 }
 
 async function loadJob(env: MediaEnv, userId: string, id: string): Promise<MediaJob | null> {
@@ -558,7 +571,7 @@ async function loadJob(env: MediaEnv, userId: string, id: string): Promise<Media
   if (Date.now() > job.createdAt + JOB_LIFETIME_MS) {
     await env.MEDIA_BUCKET.delete(jobKey(userId, id));
     if (job.assetKey) await env.MEDIA_BUCKET.delete(job.assetKey);
-    await env.MEDIA_BUCKET.delete(job.inputKey);
+    await deleteInputs(env, job);
     return null;
   }
   return job;
@@ -655,8 +668,12 @@ async function replicateSourceUrl(token: string, source: MediaInput["sourceImage
   if (!source) return undefined;
   const bytes = decodeBase64(source.data);
   if (bytes.byteLength <= MAX_REPLICATE_DATA_URL_BYTES) return undefined;
+  return uploadToReplicate(token, bytes, source.mimeType);
+}
+
+async function uploadToReplicate(token: string, bytes: BufferSource, mimeType: string) {
   const form = new FormData();
-  form.append("content", new Blob([bytes], { type: source.mimeType }), `source.${source.mimeType.split("/")[1]}`);
+  form.append("content", new Blob([bytes], { type: mimeType }), `source.${mimeType.split("/")[1]}`);
   const response = await fetch("https://api.replicate.com/v1/files", {
     method: "POST",
     headers: { authorization: `Bearer ${token}` },
@@ -665,8 +682,52 @@ async function replicateSourceUrl(token: string, source: MediaInput["sourceImage
   });
   const body = await readProviderJson(response, "Replicate");
   const url = (body.urls as Record<string, unknown> | undefined)?.get;
-  if (typeof url !== "string") throw new Error("Replicate did not accept the input image.");
+  if (typeof url !== "string") throw new Error("Replicate did not accept the input file.");
   return url;
+}
+
+const FAL_EXPIRY = JSON.stringify({ expiration_duration_seconds: 24 * 60 * 60 });
+
+/** fal.ai reads videos from a link, so the clip goes to its own storage and is deleted from there after a day. */
+async function uploadToFal(key: string, bytes: BufferSource, mimeType: string) {
+  const response = await fetch("https://rest.fal.ai/storage/upload/initiate?storage_type=fal-cdn-v3", {
+    method: "POST",
+    headers: { authorization: `Key ${key}`, "content-type": "application/json", "x-fal-object-lifecycle": FAL_EXPIRY },
+    body: JSON.stringify({ content_type: mimeType, file_name: "source.mp4" }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const body = await readProviderJson(response, "fal.ai");
+  if (typeof body.upload_url !== "string" || typeof body.file_url !== "string") throw new Error("fal.ai did not accept the video.");
+  const upload = await fetch(body.upload_url, {
+    method: "PUT",
+    headers: { "content-type": mimeType },
+    body: bytes,
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!upload.ok) throw new Error(`fal.ai did not accept the video (${upload.status}).`);
+  return body.file_url;
+}
+
+/** Uploads the clip to the provider and describes the swap in the provider's own field names. */
+async function characterSwapInput(env: MediaEnv, input: MediaInput, provider: "fal" | "replicate", key: string) {
+  if (!input.swap || !input.sourceImage) throw new Error("The character swap is missing its video or character.");
+  const object = await env.MEDIA_BUCKET.get(input.swap.videoKey);
+  if (!object) throw new Error("The video for this swap has expired.");
+  const video = await object.arrayBuffer();
+  if (provider === "fal") {
+    return {
+      video_url: await uploadToFal(key, video, "video/mp4"),
+      image_url: `data:${input.sourceImage.mimeType};base64,${input.sourceImage.data}`,
+      resolution: input.swap.resolution,
+      enable_safety_checker: true,
+    };
+  }
+  return {
+    video: await uploadToReplicate(key, video, "video/mp4"),
+    character_image: await uploadToReplicate(key, decodeBase64(input.sourceImage.data), input.sourceImage.mimeType),
+    resolution: input.swap.resolution === "720p" ? "720" : "480",
+    merge_audio: false,
+  };
 }
 
 // fal.ai serves queue status and results under the owner and app only; the full model path returns 405.
@@ -778,11 +839,13 @@ async function submitProvider(env: MediaEnv, job: MediaJob, input: MediaInput, p
   if (provider === "replicate") {
     if (!env.REPLICATE_API_TOKEN || !model) throw new Error("Replicate is not configured for this task.");
     if (!/^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9._-]*$/i.test(model)) throw new Error("Replicate model configuration is invalid.");
-    const sourceUrl = await replicateSourceUrl(env.REPLICATE_API_TOKEN, input.sourceImage);
+    const values = input.swap
+      ? await characterSwapInput(env, input, "replicate", env.REPLICATE_API_TOKEN)
+      : mediaInput(input, provider, env, await replicateSourceUrl(env.REPLICATE_API_TOKEN, input.sourceImage));
     const response = await fetch(`https://api.replicate.com/v1/models/${model}/predictions`, {
       method: "POST",
       headers: { authorization: `Bearer ${env.REPLICATE_API_TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify({ input: mediaInput(input, provider, env, sourceUrl) }),
+      body: JSON.stringify({ input: values }),
       signal: AbortSignal.timeout(20_000),
     });
     const body = await readProviderJson(response, "Replicate");
@@ -794,11 +857,16 @@ async function submitProvider(env: MediaEnv, job: MediaJob, input: MediaInput, p
 
   if (provider === "fal") {
     if (!env.FAL_KEY || !model) throw new Error("fal.ai is not configured for this task.");
-    if (!/^[a-z0-9][a-z0-9/_-]*$/i.test(model) || model.includes("..")) throw new Error("fal.ai model configuration is invalid.");
+    if (!/^[a-z0-9][a-z0-9/._-]*$/i.test(model) || model.includes("..")) throw new Error("fal.ai model configuration is invalid.");
+    const values = input.swap ? await characterSwapInput(env, input, "fal", env.FAL_KEY) : mediaInput(input, provider, env);
     const response = await fetch(`https://queue.fal.run/${model}`, {
       method: "POST",
-      headers: { authorization: `Key ${env.FAL_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify(mediaInput(input, provider, env)),
+      headers: {
+        authorization: `Key ${env.FAL_KEY}`,
+        "content-type": "application/json",
+        ...(input.swap ? { "x-fal-object-lifecycle-preference": FAL_EXPIRY } : {}),
+      },
+      body: JSON.stringify(values),
       signal: AbortSignal.timeout(20_000),
     });
     const body = await readProviderJson(response, "fal.ai");
@@ -846,9 +914,89 @@ async function startNextProvider(env: MediaEnv, job: MediaJob, input: MediaInput
   await saveJob(env, job);
 }
 
+/** Counts the video frames in an MP4 by reading its index, or returns null if it isn't a plain MP4 with one. */
+export function countMp4Frames(bytes: Uint8Array): number | null {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const nested = new Set(["moov", "trak", "mdia", "minf", "stbl"]);
+  let samples: number | null = null;
+  const walk = (from: number, to: number): boolean => {
+    for (let at = from; at < to;) {
+      if (to - at < 8) return false;
+      let size = view.getUint32(at);
+      let header = 8;
+      if (size === 1) {
+        if (to - at < 16) return false;
+        size = Number(view.getBigUint64(at + 8));
+        header = 16;
+      } else if (size === 0) size = to - at;
+      const type = String.fromCharCode(...bytes.subarray(at + 4, at + 8));
+      // Fragmented files keep their frames outside the index, so they can't be counted here.
+      if (size < header || at + size > to || type === "moof" || type === "mvex") return false;
+      if (type === "stsz" || type === "stz2") {
+        if (size < header + 12) return false;
+        samples = (samples ?? 0) + view.getUint32(at + header + 8);
+      }
+      if (nested.has(type) && !walk(at + header, at + size)) return false;
+      at += size;
+    }
+    return true;
+  };
+  return walk(0, bytes.byteLength) ? samples : null;
+}
+
+function encodeBase64(bytes: Uint8Array) {
+  let binary = "";
+  for (let at = 0; at < bytes.length; at += 32_768) binary += String.fromCharCode(...bytes.subarray(at, at + 32_768));
+  return btoa(binary);
+}
+
+async function createCharacterSwap(request: Request, env: MediaEnv, user: AuthenticatedUser) {
+  const refuse = (error: string, status = 400) => jsonResponse({ error }, status);
+  const length = Number(request.headers.get("content-length") ?? 0);
+  if (!length) return refuse("The size of the video is missing.", 411);
+  if (length > MAX_SWAP_VIDEO_BYTES + 1024 * 1024) return refuse("The video is too large for a realistic swap. Use a shorter one.", 413);
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return refuse("The character swap request could not be read.");
+  }
+  const video = form.get("video") as unknown;
+  const portrait = form.get("portrait") as unknown;
+  const character = String(form.get("character") ?? "");
+  const resolution = form.get("resolution");
+  if (!(video instanceof Blob) || !(portrait instanceof Blob)) return refuse("Choose a video and a character.");
+  if (resolution !== "480p" && resolution !== "720p") return refuse("Choose a supported quality.");
+  if (!video.size || video.size > MAX_SWAP_VIDEO_BYTES) return refuse("The video is too large for a realistic swap. Use a shorter one.", 413);
+  if (portrait.size > MAX_SOURCE_IMAGE_BYTES || !Object.hasOwn(CHARACTER_PORTRAITS, character)) return refuse("Choose a character from the gallery.");
+  const portraitBytes = new Uint8Array(await portrait.arrayBuffer());
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", portraitBytes));
+  const hash = [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  if (hash !== CHARACTER_PORTRAITS[character]) return refuse("Choose a character from the gallery.");
+  const videoBytes = new Uint8Array(await video.arrayBuffer());
+  const frames = countMp4Frames(videoBytes);
+  if (!frames) return refuse("The video must be an MP4 file.");
+  if (frames > MAX_SWAP_FRAMES) return refuse("The realistic swap works on videos up to 60 seconds.");
+
+  const videoKey = `ai-media/inputs/${user.id}/${crypto.randomUUID()}.mp4`;
+  const input: MediaInput = {
+    task: "character-swap", prompt: "", width: 0, height: 0, duration: 0, aspectRatio: "16:9",
+    sourceImage: { mimeType: "image/jpeg", data: encodeBase64(portraitBytes) },
+    swap: { videoKey, resolution },
+  };
+  if (!providerList(input, env).length) return refuse("The realistic swap is not configured.", 503);
+  await env.MEDIA_BUCKET.put(videoKey, videoBytes, {
+    httpMetadata: { contentType: "video/mp4", cacheControl: "private, no-store" },
+    customMetadata: { ownerId: user.id, expiresAt: String(Date.now() + JOB_LIFETIME_MS) },
+  });
+  return startGeneration(request, env, user, input);
+}
+
 async function createGeneration(request: Request, env: MediaEnv, user: AuthenticatedUser) {
-  const body = await readJsonBody(request);
-  const input = validateInput(body);
+  return startGeneration(request, env, user, validateInput(await readJsonBody(request)));
+}
+
+async function startGeneration(request: Request, env: MediaEnv, user: AuthenticatedUser, input: MediaInput) {
   const providers = providerList(input, env);
   if (!providers.length) {
     return jsonResponse({
@@ -866,6 +1014,7 @@ async function createGeneration(request: Request, env: MediaEnv, user: Authentic
     attempts: [],
     status: "pending",
     inputKey: inputKey(user.id, crypto.randomUUID()),
+    videoKey: input.swap?.videoKey,
     createdAt: now,
     updatedAt: now,
   };
@@ -1038,6 +1187,9 @@ export async function handleMediaApi(request: Request, env: MediaEnv, user: Auth
   }
   if (request.method === "POST" && path === "/api/v1/media/generations") {
     return await createGeneration(request, env, user);
+  }
+  if (request.method === "POST" && path === "/api/v1/media/character-swaps") {
+    return await createCharacterSwap(request, env, user);
   }
   const assetMatch = /^\/api\/v1\/media\/generations\/([0-9a-f-]{36})\/asset$/i.exec(path);
   if (request.method === "GET" && assetMatch) return await getGenerationAsset(env, user, assetMatch[1]);

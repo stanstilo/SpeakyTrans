@@ -4,6 +4,7 @@ import type {
   Caption,
   CaptionCustomization,
   CaptionStyle,
+  FootageChanges,
   RecordedVideo,
   RecordedVideoEdits,
   SpeechRecognition,
@@ -1010,7 +1011,7 @@ export function useMediaStudio() {
     setCaptions((current) => current.flatMap((item) => item.id === id
       ? [
           { ...item, text: firstText, end: at, translation: undefined, translationLanguage: undefined },
-          { id: secondId, text: secondText, start: at, end: target.end },
+          { id: secondId, text: secondText, start: at, end: target.end, ...(target.voiceShift ? { voiceShift: target.voiceShift } : {}) },
         ]
       : [item]));
     return secondId;
@@ -1057,7 +1058,7 @@ export function useMediaStudio() {
   const revertRecording = useCallback((recordingId: string): Promise<{ ok: true } | { ok: false; message: string }> => queueEditWrite(async () => {
     const current = recordingsRef.current.find((recording) => recording.id === recordingId);
     if (!current) return { ok: false, message: "This recording is no longer available." };
-    const { edits: _edits, originalSource, ...kept } = current;
+    const { edits: _edits, characterSwap: _swap, voiceFit: _fit, originalSource, ...kept } = current;
     const reverted: RecordedVideo = originalSource ? {
       ...kept,
       sourceBlob: originalSource.blob,
@@ -1078,17 +1079,27 @@ export function useMediaStudio() {
   }), [queueEditWrite]);
 
   /** Swaps the video being edited, for example after joining clips. The originally recorded file is kept. */
-  const replaceRecordingSource = useCallback(async (recordingId: string, sourceBlob: Blob, sourcePreviewUrl: string, durationSeconds: number) => {
+  const replaceRecordingSource = useCallback(async (
+    recordingId: string, sourceBlob: Blob, sourcePreviewUrl: string, durationSeconds: number,
+    /** What is now different from the recorded footage. Leave out when the footage itself is new. */
+    changes?: FootageChanges,
+  ) => {
     const current = recordingsRef.current.find((recording) => recording.id === recordingId);
     if (!current) return;
     const previousUrl = current.sourcePreviewUrl;
+    const before = current.characterSwap ?? current.voiceFit;
+    const fromOriginal = before?.fromOriginal ?? !current.originalSource;
     const updated: RecordedVideo = {
       ...current,
       sourceBlob,
       sourcePreviewUrl,
       durationSeconds,
       // Only the first swap replaces the real footage; later ones replace an already joined file.
-      originalSource: current.originalSource ?? { blob: current.sourceBlob, durationSeconds: current.durationSeconds },
+      originalSource: changes && !changes.character && !changes.voiceFit && before?.fromOriginal
+        ? undefined
+        : current.originalSource ?? { blob: current.sourceBlob, durationSeconds: current.durationSeconds },
+      characterSwap: changes?.character && { ...changes.character, fromOriginal },
+      voiceFit: changes?.voiceFit && { ...changes.voiceFit, fromOriginal },
     };
     recordingsRef.current = recordingsRef.current.map((recording) => (recording.id === recordingId ? updated : recording));
     setRecordings(recordingsRef.current);
@@ -1096,7 +1107,7 @@ export function useMediaStudio() {
     try {
       await saveRecording(updated);
     } catch (error) {
-      const message = `Could not save the added clip: ${describeStorageError(error)}`;
+      const message = `Could not save the changed video: ${describeStorageError(error)}`;
       setRecordingsSaveError(message);
       setMediaError(message);
     }

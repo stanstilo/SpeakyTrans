@@ -1,5 +1,6 @@
+import type { SpokenTiming } from "../lib/captionTiming";
 import { AudioLines, Captions, Check, ChevronRight, CircleHelp, Combine, Download, FileAudio, Film, Globe2, ImagePlus, Pause, Play, PictureInPicture2, Sparkles, Trash2, Type, Upload, Volume2, VolumeX, WandSparkles, Crop, Gauge, Move3d } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { formatTimecode, sortCaptions } from "../lib/timeline";
 import { getTranslationLanguageCode, LANGUAGES, TRANSLATION_LANGUAGES } from "../lib/languages";
 import { getCaptionFont } from "../lib/captionText";
@@ -20,6 +21,7 @@ import type { VoiceCapture } from "../hooks/useVoiceCapture";
 import { VoiceoverStudio } from "./VoiceoverStudio";
 import type { SoundEffectPreset } from "../lib/generateSoundEffect";
 import { AiMediaStudio } from "./AiMediaStudio";
+import { CharacterGallery } from "./CharacterGallery";
 import type { AiMediaTask } from "../lib/mediaGeneration";
 import { EditorAgent } from "./EditorAgent";
 import type { EditorAgentAction, EditorAgentContext } from "../lib/editorAgent";
@@ -54,6 +56,7 @@ type Props = {
   onColorGradeEditStart: () => void;
   editorAgentContext: EditorAgentContext;
   editorAgentDisabledReason: string;
+  characterGallery: ComponentProps<typeof CharacterGallery>;
   onApplyEditorAgentActions: (actions: EditorAgentAction[]) => void;
   transcriptText: string;
   onExportTranscript: () => void;
@@ -66,7 +69,7 @@ type Props = {
   voicePreviewPlaying: boolean;
   canPreviewVoiceover: boolean;
   playhead: number;
-  onPreviewVoiceover: (audio: Blob | null, start: number) => Promise<void>;
+  onPreviewVoiceover: (audio: Blob | null, start: number, spoken?: SpokenTiming[]) => Promise<void>;
   onVoicePlaybackHandlerChange: (handler: (() => Promise<void>) | null) => void;
   onVoiceSelectionChange: (selection: VoiceoverSelection | null) => void;
   voiceoverTrack: VoiceoverTrack | null;
@@ -129,7 +132,7 @@ type Props = {
   onVoiceTrackPlaybackToggle: () => void;
   onVoiceoverDelete: () => void;
   onVoiceoverErrorDismiss: () => void;
-  onAiVoiceoverGenerated: (audio: Blob, voiceName: string, start: number, preserveBackground: boolean) => Promise<void>;
+  onAiVoiceoverGenerated: (audio: Blob, spoken: SpokenTiming[], voiceName: string, start: number, preserveBackground: boolean) => Promise<void>;
   onCaptionChange: (id: number, value: string) => void;
   onCaptionDelete: (id: number) => void;
   onCaptionBulkDelete: (ids: number[]) => void;
@@ -209,7 +212,7 @@ export function EditorPanel(props: Props) {
     onAddTextOverlay, onAddScene, selectedOverlayId, overlayEditRequest, overlaySelectRequest, onAddImageOverlay, onAddVideoOverlay, onUpdateOverlay, onDeleteOverlay, onOverlayEditStart, onAttachAiMedia,
     videoTransform, onVideoTransformChange, onTransformEditStart,
     colorGrade, videoRef, onColorGradeChange, onColorGradeEditStart,
-    editorAgentContext, editorAgentDisabledReason, onApplyEditorAgentActions,
+    editorAgentContext, editorAgentDisabledReason, onApplyEditorAgentActions, characterGallery,
     transcriptText, onExportTranscript, onExportSubtitles,
     videoEffects, effectsUnavailableReason, onVideoEffectsChange, effectsRequest, canImportMedia, onUploadVideo, onAddClips, outputFormat, onToolAction,
   } = props;
@@ -224,7 +227,7 @@ export function EditorPanel(props: Props) {
   const [selectedCaptionIds, setSelectedCaptionIds] = useState<Set<number>>(() => new Set());
   const [activeTab, setActiveTab] = useState<EditorTab>("captions");
   const [openGroups, setOpenGroups] = useState<Record<GroupedTab, string>>({
-    captions: "create", effects: "filters", audio: "record", overlays: "all", media: "library", ai: "edit",
+    captions: "create", effects: "filters", audio: "record", overlays: "all", media: "library", ai: "characters",
   });
   const panelRef = useRef<HTMLElement>(null);
   const videoFileRef = useRef<HTMLInputElement>(null);
@@ -1188,6 +1191,9 @@ export function EditorPanel(props: Props) {
 
       <div className="editor-tab-content" id="editor-panel-ai" role="tabpanel" aria-labelledby="editor-tab-ai" tabIndex={0} hidden={activeTab !== "ai"}>
         <GroupNav tab="ai" value={openGroups.ai} onChange={(group) => openGroup("ai", group)} />
+        <div className="editor-group" hidden={openGroups.ai !== "characters"}>
+          <CharacterGallery {...characterGallery} />
+        </div>
         <div className="editor-group" hidden={openGroups.ai !== "edit"}>
           <EditorAgent context={editorAgentContext} disabledReason={editorAgentDisabledReason} onApply={onApplyEditorAgentActions} />
         </div>

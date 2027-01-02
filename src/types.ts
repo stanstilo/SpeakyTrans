@@ -5,6 +5,8 @@ export type Caption = {
   translationLanguage?: string;
   start: number;
   end: number;
+  /** How far `start` and `end` were moved to follow an AI voice. Subtract it to get the time in the recording. */
+  voiceShift?: { start: number; end: number };
 };
 
 export type CaptionStyle = "classic" | "highlight" | "minimal";
@@ -130,6 +132,31 @@ export type VideoEffectId =
 
 export type EffectLevels = Partial<Record<VideoEffectId, number>>;
 
+/** "voice": the lips follow the sound and the rest moves by itself. "person": copies the head, eyes and lips in the video. */
+export type CharacterMovement = "voice" | "person";
+
+export type CharacterSwap = {
+  characterId: string;
+  mode: "animated" | "realistic";
+  /** What moves an animated character. Left out on older swaps, which copied the person. */
+  movement?: CharacterMovement;
+  blob: Blob;
+  durationSeconds: number;
+  /** Whether nothing else had replaced the recorded footage before the character did. */
+  fromOriginal: boolean;
+};
+
+/** Set while the picture is re-timed so the mouth follows an AI voice. */
+export type VoiceFit = {
+  /** The footage with its own timing, and with the character if there is one. */
+  blob: Blob;
+  durationSeconds: number;
+  points: { at: number; from: number }[];
+  fromOriginal: boolean;
+};
+/** What has been done to the footage being edited. Anything left out is undone. */
+export type FootageChanges = { character?: Omit<CharacterSwap, "fromOriginal">; voiceFit?: Omit<VoiceFit, "fromOriginal"> };
+
 export type RecordedVideo = {
   id: string;
   blob: Blob;
@@ -138,6 +165,9 @@ export type RecordedVideo = {
   sourcePreviewUrl?: string;
   /** The footage as first recorded. Set once added clips have replaced `sourceBlob`, so the recording can be reverted. */
   originalSource?: { blob?: Blob; durationSeconds?: number };
+  /** Set while an AI character stands in for the person. Keeps the footage from before, so they can be brought back. */
+  characterSwap?: CharacterSwap;
+  voiceFit?: VoiceFit;
   /** Captions, caption style and filter as recorded. Later changes are kept in `edits`. */
   captions?: Caption[];
   captionStyle?: CaptionStyle;

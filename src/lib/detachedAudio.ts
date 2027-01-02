@@ -130,6 +130,15 @@ async function renderAudio(
   }
 }
 
+/** Saves one channel of speech as an audio file. */
+export function encodeSpeech(samples: Float32Array, rate: number): Promise<Blob> {
+  return renderAudio(samples.length / rate, async (_context, place) => {
+    const buffer = new AudioBuffer({ length: samples.length, numberOfChannels: 1, sampleRate: rate });
+    buffer.getChannelData(0).set(samples);
+    place({ buffer, at: 0, offset: 0, duration: buffer.duration });
+  });
+}
+
 const decode = async (context: OfflineAudioContext, audio: Blob) => context.decodeAudioData(await audio.arrayBuffer());
 
 /** The extracted audio as it is cut on the timeline, starting at its first clip. */

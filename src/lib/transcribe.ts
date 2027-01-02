@@ -43,8 +43,39 @@ export function preloadTranscriber(): void {
 }
 
 /** Whisper expects 16 kHz mono samples. */
-async function decodeAudio(blob: Blob): Promise<Float32Array> {
-  const context = new AudioContext({ sampleRate: 16000 });
+const SPEECH_RATE = 16_000;
+const READ_SECONDS = 30;
+
+/**
+ * Reads the sound so that each sample is at the time it plays in the file. Recordings often have sound that starts
+ * after the picture or has gaps; the browser's own decoder drops those silences, which would put captions too early.
+ */
+export async function readSpeech(blob: Blob, rate = SPEECH_RATE): Promise<Float32Array> {
+  const [{ ALL_FORMATS, BlobSource, Input }, { readAudio }] = await Promise.all([import("mediabunny"), import("./joinVideos")]);
+  const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+  try {
+    const track = await input.getPrimaryAudioTrack();
+    if (!track || !await track.canDecode()) return await decodeWithBrowser(blob, rate);
+    const duration = await track.computeDuration();
+    const mono = new Float32Array(Math.ceil(duration * rate));
+    for (let at = 0; at < duration; at += READ_SECONDS) {
+      const buffer = await readAudio(track, at, Math.min(READ_SECONDS, duration - at), rate);
+      const first = at * rate;
+      const left = buffer.getChannelData(0);
+      const right = buffer.getChannelData(1);
+      for (let index = 0; index < left.length && first + index < mono.length; index += 1) mono[first + index] = (left[index] + right[index]) / 2;
+    }
+    return mono;
+  } catch (error) {
+    console.warn("Could not read the sound directly, so the browser's decoder is used:", error);
+    return await decodeWithBrowser(blob, rate);
+  } finally {
+    input.dispose();
+  }
+}
+
+async function decodeWithBrowser(blob: Blob, rate: number): Promise<Float32Array> {
+  const context = new AudioContext({ sampleRate: rate });
   try {
     const buffer = await context.decodeAudioData(await blob.arrayBuffer());
     const mono = new Float32Array(buffer.length);
@@ -81,8 +112,16 @@ function toCaptions(chunks: Chunk[], language: string): Caption[] {
   return captions;
 }
 
+export type HeardWord = { text: string; start: number; end: number };
+
+/** Every word that can be heard, with its time in the file. */
+export async function hearWords(blob: Blob, language: string): Promise<HeardWord[]> {
+  const chunks = await send(await readSpeech(blob), language.split("-")[0].toLowerCase());
+  return chunks.map(({ text, timestamp: [start, end] }) => ({ text, start, end: Math.max(start + 0.05, end ?? start + 0.3) }));
+}
+
 export async function transcribeRecording(blob: Blob, language: string): Promise<Caption[]> {
-  const audio = await decodeAudio(blob);
+  const audio = await readSpeech(blob);
   const chunks = await send(audio, language.split("-")[0].toLowerCase());
   return toCaptions(chunks, language);
 }

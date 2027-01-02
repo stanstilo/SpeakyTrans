@@ -23,7 +23,7 @@ export const EDITOR_TABS = [
     { id: "library", label: "Library" }, { id: "ai", label: "Create with AI" },
   ] },
   { id: "ai", label: "AI tools", groups: [
-    { id: "edit", label: "Edit assistant" }, { id: "insights", label: "Insights" },
+    { id: "characters", label: "AI characters" }, { id: "edit", label: "Edit assistant" }, { id: "insights", label: "Insights" },
   ] },
   { id: "settings", label: "Settings", groups: [] },
 ] as const;
@@ -90,6 +90,7 @@ export const TOOLS: Tool[] = [
   { name: "Edit captions", category: "Captions", section: "Edit", keywords: "srt txt transcript subtitles download", target: { tab: "captions", group: "edit", anchor: "tool-caption-list" } },
   { name: "Caption style", category: "Captions", section: "Style", keywords: "font color size highlight animation", target: { tab: "captions", group: "style" } },
 
+  { name: "AI characters", category: "AI tools", section: "Assistants", keywords: "avatar replace person swap face presenter gallery zaviela kaivorn maristelle thalorin ishvari azhariel noemira renjiro sunhwa mateovar odalynde bramwick", target: { tab: "ai", group: "characters", anchor: "tool-characters" } },
   { name: "AI edit assistant", category: "AI tools", section: "Assistants", keywords: "agent plan", target: { tab: "ai", group: "edit" } },
   { name: "Transcript insights", category: "AI tools", section: "Assistants", keywords: "summary takeaways analysis", target: { tab: "ai", group: "insights" } },
 

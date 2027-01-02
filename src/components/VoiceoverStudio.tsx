@@ -11,7 +11,6 @@ import {
   fetchVoicePresets,
   fetchVoiceProviders,
   fetchVoiceUsage,
-  generateVoiceover,
   MAX_CAPTION_SPEECH_SEGMENTS,
   previewVoice,
   type VoicePreset,
@@ -20,6 +19,8 @@ import {
   type VoiceUsage,
 } from "../lib/voiceApi";
 import { sortCaptions } from "../lib/timeline";
+import { generateSyncedVoiceover } from "../lib/syncVoiceover";
+import { atRecordedTime, type SpokenTiming } from "../lib/captionTiming";
 
 type Props = {
   captions: Caption[];
@@ -32,10 +33,10 @@ type Props = {
   playhead: number;
   canPreviewVoiceover: boolean;
   voicePreviewPlaying: boolean;
-  onPreviewVoiceover: (audio: Blob | null, start: number) => Promise<void>;
+  onPreviewVoiceover: (audio: Blob | null, start: number, spoken?: SpokenTiming[]) => Promise<void>;
   onPlaybackHandlerChange: (handler: (() => Promise<void>) | null) => void;
   onVoiceSelectionChange: (selection: VoiceoverSelection | null) => void;
-  onGenerated: (audio: Blob, voiceName: string, start: number, preserveBackground: boolean) => Promise<void>;
+  onGenerated: (audio: Blob, spoken: SpokenTiming[], voiceName: string, start: number, preserveBackground: boolean) => Promise<void>;
 };
 
 const VOICE_FILTERS = ["All", "Female", "Male", "Calm", "Energetic", "Narrator", "Conversational", "Custom"] as const;
@@ -65,7 +66,7 @@ function downloadBlob(blob: Blob, filename: string) {
 }
 
 export function VoiceoverStudio({
-  captions,
+  captions: shownCaptions,
   sourceLanguage,
   targetLanguage,
   translationEnabled,
@@ -80,6 +81,9 @@ export function VoiceoverStudio({
   onVoiceSelectionChange,
   onGenerated,
 }: Props) {
+  // The voice is timed to the recording. That time stays the same when a finished voice moves the captions.
+  const recordedCaptions = JSON.stringify(shownCaptions.map(atRecordedTime));
+  const captions = useMemo(() => JSON.parse(recordedCaptions) as Caption[], [recordedCaptions]);
   const [voices, setVoices] = useState<VoicePreset[]>([]);
   const [usage, setUsage] = useState<VoiceUsage | null>(null);
   const [history, setHistory] = useState<VoiceAssetHistory[]>([]);
@@ -105,7 +109,7 @@ export function VoiceoverStudio({
   const [recordedSample, setRecordedSample] = useState<File | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [generatedAudio, setGeneratedAudio] = useState<Blob | null>(null);
+  const [generatedAudio, setGeneratedAudio] = useState<{ audio: Blob; spoken: SpokenTiming[] } | null>(null);
   const [previewingVoice, setPreviewingVoice] = useState(false);
   const previewRequestIdRef = useRef(0);
   const voicePreviewActiveRef = useRef(false);
@@ -442,7 +446,7 @@ export function VoiceoverStudio({
     if (generatedAudio && isCurrentVoice) {
       voicePreviewActiveRef.current = true;
       try {
-        await onPreviewVoiceover(generatedAudio, previewStart);
+        await onPreviewVoiceover(generatedAudio.audio, previewStart, generatedAudio.spoken);
       } catch (caught) {
         voicePreviewActiveRef.current = false;
         setError(caught instanceof Error ? caught.message : "Could not preview the selected voice.");
@@ -455,7 +459,7 @@ export function VoiceoverStudio({
     setError("");
     setNotice("");
     try {
-      const result = await generateVoiceover({
+      const result = await generateSyncedVoiceover({
         provider: voice.provider,
         voiceId: voice.id,
         language: voice.language === "multilingual"
@@ -466,9 +470,9 @@ export function VoiceoverStudio({
         pace,
       });
       if (requestId !== previewRequestIdRef.current) return;
-      setGeneratedAudio(result.audio);
+      setGeneratedAudio({ audio: result.audio, spoken: result.spoken });
       voicePreviewActiveRef.current = true;
-      await onPreviewVoiceover(result.audio, previewStart);
+      await onPreviewVoiceover(result.audio, previewStart, result.spoken);
     } catch (caught) {
       voicePreviewActiveRef.current = false;
       if (requestId === previewRequestIdRef.current) {
@@ -497,7 +501,8 @@ export function VoiceoverStudio({
     setError("");
     setNotice("");
     try {
-      const result = await generateVoiceover({
+      // A preview of the same script and voice is already finished speech.
+      const result = generatedAudio ?? await generateSyncedVoiceover({
         provider,
         voiceId: selectedVoice.id,
         language: selectedVoice.language === "multilingual"
@@ -507,8 +512,8 @@ export function VoiceoverStudio({
         projectId,
         pace,
       });
-      await onGenerated(result.audio, selectedVoice.name, segments[0].start, preserveBackground);
-      setGeneratedAudio(result.audio);
+      await onGenerated(result.audio, result.spoken, selectedVoice.name, segments[0].start, preserveBackground);
+      setGeneratedAudio({ audio: result.audio, spoken: result.spoken });
       setNotice("AI voiceover generated and attached to the video timeline.");
       try {
         const [currentUsage, recentAssets] = await Promise.all([fetchVoiceUsage(), fetchVoiceHistory()]);
@@ -648,7 +653,7 @@ export function VoiceoverStudio({
       <div className="ai-voice-download-row">
         {usage && <small>{usage.charactersUsed.toLocaleString()} / {usage.characterLimit.toLocaleString()} characters this month{usage.estimatedCostUsd === null ? "" : ` · est. $${usage.estimatedCostUsd.toFixed(3)}`}</small>}
         {!canGenerate && <small>Load a video and finish recording before generating.</small>}
-        {generatedAudio && <button type="button" onClick={() => downloadBlob(generatedAudio, "speakytrans-ai-voiceover.mp3")}><Download size={12} /> Download generated audio</button>}
+        {generatedAudio && <button type="button" onClick={() => downloadBlob(generatedAudio.audio, `speakytrans-ai-voiceover.${generatedAudio.audio.type.includes("mp4") ? "m4a" : "mp3"}`)}><Download size={12} /> Download generated audio</button>}
       </div>
       {history.length > 0 && (
         <details className="ai-voice-history">

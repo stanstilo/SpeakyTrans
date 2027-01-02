@@ -9,6 +9,7 @@ export const AI_MEDIA_TASKS = [
   "scene-generation",
   "visual-enhancement",
   "b-roll-generation",
+  "character-swap",
 ] as const;
 
 export type AiMediaTask = (typeof AI_MEDIA_TASKS)[number];

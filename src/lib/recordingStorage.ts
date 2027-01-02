@@ -73,6 +73,8 @@ function toStoredRecording(recording: RecordedVideo): StoredRecording {
     blob: recording.blob,
     ...(recording.sourceBlob ? { sourceBlob: recording.sourceBlob } : {}),
     ...(recording.originalSource ? { originalSource: recording.originalSource } : {}),
+    ...(recording.characterSwap ? { characterSwap: recording.characterSwap } : {}),
+    ...(recording.voiceFit ? { voiceFit: recording.voiceFit } : {}),
     ...(recording.captions ? { captions: recording.captions } : {}),
     ...(recording.captionStyle ? { captionStyle: recording.captionStyle } : {}),
     ...(recording.videoFilter ? { videoFilter: recording.videoFilter } : {}),
